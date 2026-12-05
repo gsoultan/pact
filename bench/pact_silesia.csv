@@ -1,0 +1,10 @@
+Compressor name,Compression speed,Decompression speed,Original size,Compressed size,Ratio,Filename
+pact -1,141.68,300.85,211957760,75805047,35.76,silesia.tar
+pact -2,76.77,305.02,211957760,71415548,33.69,silesia.tar
+pact -3,60.27,330.17,211957760,67424706,31.81,silesia.tar
+pact -4,46.76,298.70,211957760,65989856,31.13,silesia.tar
+pact -5,35.56,305.77,211957760,64933586,30.64,silesia.tar
+pact -6,22.35,323.13,211957760,64361483,30.37,silesia.tar
+pact -7,17.08,271.12,211957760,63914082,30.15,silesia.tar
+pact -8,11.01,290.09,211957760,63793390,30.10,silesia.tar
+pact -9,8.72,232.39,211957760,63747032,30.08,silesia.tar

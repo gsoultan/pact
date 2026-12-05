@@ -1,0 +1,5 @@
+/pact
+/pactbench
+*.pact
+*.prof
+testdata/fuzz/
