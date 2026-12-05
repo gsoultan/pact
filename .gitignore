@@ -3,3 +3,4 @@
 *.pact
 *.prof
 testdata/fuzz/
+*.test
