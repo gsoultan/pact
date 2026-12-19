@@ -47,8 +47,10 @@ behind one bounds check; the decoders are fuzzed with cargo-fuzz.
 
 - **Container**: magic, version, then independent blocks with lengths and a
   checksum. See [docs/format.md](docs/format.md).
-- **Balanced engine** (`src/lz.rs`): LZ77 with three repeat
-  offsets, hash-chain match finding, lazy matching and backward extension.
+- **LZ engine** (`src/lz.rs`): LZ77 with three repeat offsets and backward
+  extension. Level 1 uses one hash table; levels 2 to 4 use a double-fast
+  finder (8-byte and 5-byte hash tables, greedy, immediate repeat checks);
+  levels 5 to 9 use hash chains with lazy matching.
 - **Entropy**: literals use canonical Huffman in four independent streams
   (`src/huff.rs`), so the decoder runs them in parallel. Sequences use
   tANS (`src/fse.rs`) with all three tables and their extra bits in one
@@ -76,23 +78,25 @@ the ratios match it exactly.
 |---|---:|---:|---:|
 | lz4 1.11.0 | 47.32 | 678 | 3389 |
 | zstd 1.6.0 -1 | 34.53 | 526 | 1465 |
-| **pact -1** | 35.75 | 261 | 808 |
+| **pact -1** | 35.75 | 266 | 858 |
+| **pact -2** | 32.84 | 235 | 810 |
+| **pact -3** | 32.18 | 206 | 794 |
 | zstd 1.6.0 -3 | 31.20 | 285 | 1315 |
-| **pact -3** | 31.80 | 109 | 786 |
-| **pact -4** | 31.12 | 83 | 710 |
+| **pact -4** | 31.79 | 142 | 749 |
+| **pact -5** | 31.12 | 83 | 716 |
 | zstd 1.6.0 -5 | 29.60 | 132 | 1193 |
-| **pact -5** | 30.63 | 47 | 748 |
-| **pact -9** | 30.07 | 17 | 773 |
+| **pact -9** | 30.07 | 14 | 778 |
 | zstd 1.6.0 -9 | 27.87 | 58 | 614 |
 | brotli 1.2.0 -5 | 28.10 | 45 | 348 |
 | zstd 1.6.0 -19 | 24.93 | 1.9 | 735 |
 | brotli 1.2.0 -11 | 23.82 | 0.6 | 374 |
 
-What this says today: pact's ratio sits about 1 point behind zstd at the same
-level. zstd still compresses 2 to 3 times faster and decompresses about 1.7
-times faster. Format v2 brought pact's decompression from 574 to about
-790 MB/s at level 3. pact decompresses faster than brotli at every level,
-and faster than zstd -9 and -19.
+What this says today: zstd is still ahead. At the same speed zstd's
+output is 1 to 1.5 points smaller, it compresses up to 2 times faster at
+the fast end, and it decompresses about 1.6 times faster. Format v2 and the
+double-fast levels moved pact from 90/574 MB/s at level 3 to 206/794 MB/s.
+pact decompresses faster than brotli at every level, and faster than zstd
+-9 and -19.
 
 ## Development
 
