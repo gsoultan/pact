@@ -58,10 +58,10 @@ behind one bounds check; the decoders are fuzzed with cargo-fuzz.
 
 Planned next:
 
-1. Faster decoding: four-stream Huffman for literals, wider copies, and
-   larger windows across blocks.
-2. Better ratio at the same speed: optimal parsing for the high levels and
-   repeat-offset aware lazy matching.
+1. Faster decoding: fewer refills in the sequence loop, a two-symbol
+   Huffman table, and CPU-specific builds (BMI2) picked at run time.
+2. Faster compression at level 1, and better ratio at levels 2 to 4 with a
+   sliding window across blocks.
 3. Format-aware transforms (delta, field split, executable filters) and a
    lossless image path for screen content.
 
