@@ -1,42 +1,55 @@
-# pact frame format, version 1 (draft)
+# pact frame format, version 2 (draft)
 
-All integers are little-endian. `varint` is unsigned LEB128, as Go's
-`encoding/binary.AppendUvarint` writes it. This format may change before v1.0.
+All integers are little-endian. `varint` is unsigned LEB128. This format may
+change before v1.0.
 
 ## Frame
 
-| Field     | Size | Meaning                                              |
-|-----------|------|------------------------------------------------------|
-| magic     | 4    | `PACT`                                               |
-| version   | 1    | `1`                                                  |
-| flags     | 1    | bit 0: blocks carry a CRC-32C; other bits must be 0  |
-| block log | 1    | log2 of the largest raw block, 16 to 26              |
-| blocks    | ...  | zero or more blocks                                  |
-| end       | 1    | `0xFF`                                               |
+| Field        | Size | Meaning                                             |
+|--------------|------|-----------------------------------------------------|
+| magic        | 4    | `PACT`                                              |
+| version      | 1    | `2`                                                 |
+| flags        | 1    | bit 0: blocks carry a CRC-32C; other bits must be 0 |
+| block log    | 1    | log2 of the largest raw block, 16 to 26             |
+| content size | 8    | total bytes the frame decompresses to               |
+| blocks       | ...  | zero or more blocks                                 |
+| end          | 1    | `0xFF`                                              |
 
 ## Block
 
-| Field    | Size   | Meaning                                         |
-|----------|--------|-------------------------------------------------|
-| type     | 1      | `0` raw, `1` lz                                 |
-| raw len  | varint | bytes this block expands to, at most 1<<blocklog |
-| body len | varint | bytes of body                                   |
-| body     | ...    | raw bytes, or an lz body                        |
-| crc      | 4      | CRC-32C (Castagnoli) of the raw bytes, if flagged |
+| Field    | Size | Meaning                                            |
+|----------|------|----------------------------------------------------|
+| type     | 1    | `0` raw, `1` lz                                    |
+| raw len  | 4    | bytes this block expands to, at most 1<<blocklog   |
+| body len | 4    | bytes of body; equals raw len for a raw block      |
+| body     | ...  | raw bytes, or an lz body                           |
+| crc      | 4    | CRC-32C (Castagnoli) of the raw bytes, if flagged  |
 
 Blocks are independent: no match reaches into an earlier block. Encoders and
-decoders may process blocks in parallel.
+decoders may process blocks in parallel. The raw lengths must sum to the
+content size.
+
+## Bit streams
+
+Every bit stream is backward. The writer appends bits LSB-first, last item
+first, then a single 1 bit as an end mark, then zero padding to a byte. The
+reader finds the highest set bit of the last byte and reads bits downward
+from just below it. A read of `n` bits returns them as an integer whose most
+significant bit is the highest-positioned bit. A stream is valid only if the
+reader ends exactly at bit 0.
 
 ## lz body
 
 ```
 varint  literal count
 varint  sequence count
-section literals
-section literal-length codes
-section match-length codes
-section offset codes
-u32     extra-bits length, then that many bytes of forward bit stream
+literal section
+if sequence count > 0:
+    table header  literal-length codes
+    table header  match-length codes
+    table header  offset codes
+    u32           sequence stream length
+    bytes         sequence stream
 ```
 
 Each sequence copies `litLen` literals, then `matchLen` bytes from `offset`
@@ -45,8 +58,6 @@ bytes back. After the last sequence the remaining literals are copied.
 Values are sent as a code plus extra bits. A value below 16 is its own code
 with no extra bits. Otherwise, with `hb` the index of the top set bit,
 `code = 16 + (hb-4)*2 + bit(hb-1)`, followed by the low `hb-1` bits.
-The extra-bits stream holds, per sequence, the extra bits of the literal
-length, the match length and the offset, in that order, read LSB-first.
 
 - Literal length: the value is the length.
 - Match length: the value is `matchLen - 4`.
@@ -55,18 +66,35 @@ length, the match length and the offset, in that order, read LSB-first.
   Using repeat 2 swaps the first two; repeat 3 moves the third to the front;
   a new offset is pushed to the front.
 
-## Section
+## Literal section
 
-| Mode | Byte | Contents                                                  |
-|------|------|-----------------------------------------------------------|
-| raw  | 0    | the symbols as bytes                                      |
-| rle  | 1    | one symbol, repeated for the whole count                  |
-| tANS | 2    | table log (5 to 12), max symbol, varint normalised counts, u32 stream length, backward bit stream |
+| Mode    | Byte | Contents                                               |
+|---------|------|--------------------------------------------------------|
+| raw     | 0    | the literals as bytes                                  |
+| rle     | 1    | one byte, repeated for the whole count                 |
+| huffman | 4    | max symbol, code lengths, 4 stream lengths, 4 streams  |
 
-The normalised counts sum to `1 << tableLog`. Symbols are spread over the
-table with step `(size>>1) + (size>>3) + 3`. The stream is written last
-symbol first with two interleaved states (symbol `i` uses state `i & 1`) and
-ends with a 1 bit that marks its end. The decoder reads state 0 then state 1
-(each `tableLog` bits) from that mark backward, then for each symbol reads
-`nbBits` from the table entry. Both states and the bit position must reach
-zero together.
+Huffman sections need at least 64 literals. Code lengths are 4 bits per
+symbol from 0 to max symbol, low nibble first; 0 means the symbol is absent
+and no length exceeds 11. The lengths must form a complete code. Codes are
+canonical: shorter codes first, ties by symbol value, assigned in increasing
+numeric order. The four stream lengths are u32. With `q = ceil(n/4)`, stream
+`j` holds literals `j*q` to `min((j+1)*q, n)`, each read as its code.
+
+## Table header and sequence stream
+
+A table header is the table log (5 to 9), the max symbol, then a varint
+normalised count for each symbol from 0 to max symbol. Counts sum to
+`1 << tableLog`. Symbols are spread over the table with step
+`(size>>1) + (size>>3) + 3`, starting at 0, symbol by symbol in increasing
+order. For each table position `u` holding symbol `s`, taking the counts of
+`s` in order starting from its normalised count `x`: `nbBits = tableLog -
+floor(log2(x))` and `newState = (x << nbBits) - size`.
+
+The sequence stream is read as: the literal-length state, the offset state
+and the match-length state (each `tableLog` bits of its table). Then for each
+sequence: look up the three codes from the current states; read the offset
+extra bits, the match-length extra bits and the literal-length extra bits;
+then read `nbBits` for the literal-length, match-length and offset states in
+that order, each new state being `newState + bits`. All three states must be
+0 at the end.
