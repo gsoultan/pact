@@ -124,16 +124,18 @@ const fn p(
     }
 }
 
+/// Levels 2 to 4 use the double-fast strategy (depth 0 with a second
+/// table); 5 and up use hash chains with lazy matching.
 const LEVELS: [Params; 10] = [
     p(15, 0, 0, 0, 6, 6), // 0 unused, same as 1
     p(15, 0, 0, 0, 6, 6),
-    p(16, 16, 2, 0, 5, 7),
-    p(17, 17, 4, 1, 5, 0),
+    p(16, 15, 0, 0, 0, 7),
+    p(17, 16, 0, 0, 0, 8),
+    p(18, 17, 0, 0, 0, 10),
     p(17, 18, 8, 1, 4, 0),
     p(18, 19, 16, 2, 4, 0),
     p(18, 20, 32, 2, 4, 0),
     p(19, 21, 128, 2, 4, 0),
-    p(20, 22, 256, 2, 4, 0),
     p(20, 22, 1024, 2, 4, 0),
 ];
 
@@ -262,6 +264,10 @@ impl Encoder {
         self.head.resize(hs, 0);
         if self.p.chain_log > 0 {
             self.chain.resize(1usize << self.p.chain_log, 0);
+            if self.p.depth == 0 {
+                // Double fast uses `chain` as a hash table: clear it too.
+                self.chain.fill(0);
+            }
         }
         self.lits.clear();
         self.seqs.clear();
@@ -341,9 +347,11 @@ impl Encoder {
     /// Appends the coded block for `src` to `dst`. Returns false, leaving
     /// `dst` as it was, if the block does not shrink.
     pub fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+        if self.p.depth == 0 && self.p.chain_log > 0 {
+            return self.encode_dfast(dst, src);
+        }
         match (self.p.hash_len, self.p.chain_log > 0) {
             (4, true) => self.encode_with::<4, true>(dst, src),
-            (5, true) => self.encode_with::<5, true>(dst, src),
             (5, false) => self.encode_with::<5, false>(dst, src),
             (6, false) => self.encode_with::<6, false>(dst, src),
             (hl, chain) => unreachable!("no level uses hash length {hl} with chain {chain}"),
@@ -392,20 +400,7 @@ impl Encoder {
                 i -= 1;
                 ml += 1;
             }
-            // Map the offset to a value, keeping the repeat list in order.
-            let ov = if off == rep[0] {
-                1
-            } else if off == rep[1] {
-                rep.swap(0, 1);
-                2
-            } else if off == rep[2] {
-                rep = [rep[2], rep[0], rep[1]];
-                3
-            } else {
-                rep = [off, rep[0], rep[1]];
-                off as u32 + 3
-            };
-            self.emit(src, anchor, i, (ml - MIN_MATCH) as u32, ov);
+            self.push_match(src, anchor, i, ml, off, &mut rep);
 
             // Index positions inside the match.
             let stop = i + ml;
@@ -421,6 +416,13 @@ impl Encoder {
             i = stop;
             anchor = i;
         }
+        self.finish(dst, src, anchor)
+    }
+
+    /// Codes the literals and sequences gathered for `src`, the last
+    /// literals starting at `anchor`.
+    fn finish(&mut self, dst: &mut Vec<u8>, src: &[u8], anchor: usize) -> bool {
+        let n = src.len();
         self.lits.extend_from_slice(&src[anchor..]);
 
         let start = dst.len();
@@ -464,10 +466,127 @@ impl Encoder {
         true
     }
 
+    /// Records a match at `i`, mapping its offset to a value and keeping the
+    /// repeat list in order.
+    #[inline(always)]
+    fn push_match(
+        &mut self,
+        src: &[u8],
+        anchor: usize,
+        i: usize,
+        ml: usize,
+        off: usize,
+        rep: &mut [usize; 3],
+    ) {
+        let ov = if off == rep[0] {
+            1
+        } else if off == rep[1] {
+            rep.swap(0, 1);
+            2
+        } else if off == rep[2] {
+            *rep = [rep[2], rep[0], rep[1]];
+            3
+        } else {
+            *rep = [off, rep[0], rep[1]];
+            off as u32 + 3
+        };
+        self.emit(src, anchor, i, (ml - MIN_MATCH) as u32, ov);
+    }
+
+    /// The "double fast" strategy: a table of 8-byte hashes for long matches
+    /// and one of 5-byte hashes for short ones, greedy, no chains. It uses
+    /// `head` for the long table and `chain` for the short one.
+    #[inline(never)]
+    fn encode_dfast(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+        self.reset();
+        let n = src.len();
+        let limit = n.saturating_sub(8);
+        let (ll, sl) = (self.p.hash_log, self.p.chain_log);
+        let hl =
+            |i: usize| (load64(src, i).wrapping_mul(0xCF1B_BCDC_B7A5_6463) >> (64 - ll)) as usize;
+        let hs =
+            |i: usize| ((load64(src, i) << 24).wrapping_mul(889_523_592_379) >> (64 - sl)) as usize;
+        let mut rep = [1usize, 4, 8];
+        let (mut anchor, mut i) = (0usize, 0usize);
+        while i < limit {
+            let (h_l, h_s) = (hl(i), hs(i));
+            let cl = self.head[h_l] as usize;
+            let cs = self.chain[h_s] as usize;
+            self.head[h_l] = (i + 1) as u32;
+            self.chain[h_s] = (i + 1) as u32;
+            let (mut ml, off);
+            let r = rep[0];
+            if i + 1 >= r && load32(src, i + 1 - r) == load32(src, i + 1) {
+                // Repeat offset one byte on: cheap and common.
+                i += 1;
+                ml = 4 + match_len(src, i - r + 4, i + 4, n);
+                off = r;
+            } else if cl > 0 && load64(src, cl - 1) == load64(src, i) {
+                ml = 8 + match_len(src, cl - 1 + 8, i + 8, n);
+                off = i + 1 - cl;
+            } else if cs > 0 && load32(src, cs - 1) == load32(src, i) {
+                // A short match; a long one starting a byte later wins.
+                let h1 = hl(i + 1);
+                let c1 = self.head[h1] as usize;
+                self.head[h1] = (i + 2) as u32;
+                if c1 > 0 && load64(src, c1 - 1) == load64(src, i + 1) {
+                    i += 1;
+                    ml = 8 + match_len(src, c1 - 1 + 8, i + 8, n);
+                    off = i + 1 - c1;
+                } else {
+                    ml = 4 + match_len(src, cs - 1 + 4, i + 4, n);
+                    off = i + 1 - cs;
+                }
+            } else {
+                i += 1 + ((i - anchor) >> self.p.skip.max(1));
+                continue;
+            }
+            while i > anchor && i - off > 0 && src[i - 1] == src[i - off - 1] {
+                i -= 1;
+                ml += 1;
+            }
+            self.push_match(src, anchor, i, ml, off, &mut rep);
+            let stop = i + ml;
+            // Index a few positions of the match so later data can find it.
+            for j in [i + 2, stop - 2, stop - 1] {
+                if j < limit && j > i {
+                    self.head[hl(j)] = (j + 1) as u32;
+                    self.chain[hs(j)] = (j + 1) as u32;
+                }
+            }
+            i = stop;
+            anchor = i;
+            // Matches often resume at the second offset right away.
+            while i < limit && i >= rep[1] && load32(src, i) == load32(src, i - rep[1]) {
+                let r = rep[1];
+                let ml = 4 + match_len(src, i - r + 4, i + 4, n);
+                self.push_match(src, anchor, i, ml, r, &mut rep);
+                let stop = i + ml;
+                for j in [i, stop - 2] {
+                    if j < limit {
+                        self.head[hl(j)] = (j + 1) as u32;
+                        self.chain[hs(j)] = (j + 1) as u32;
+                    }
+                }
+                i = stop;
+                anchor = i;
+            }
+        }
+        self.finish(dst, src, anchor)
+    }
+
     #[inline(always)]
     fn emit(&mut self, src: &[u8], from: usize, to: usize, mlv: u32, ov: u32) {
-        self.lits.extend_from_slice(&src[from..to]);
         let ll = (to - from) as u32;
+        if ll <= 16 && from + 16 <= src.len() {
+            // Short runs: copy a fixed 16 bytes, then drop the excess.
+            let chunk: &[u8; 16] = src[from..from + 16].try_into().unwrap();
+            let at = self.lits.len();
+            self.lits.extend_from_slice(chunk);
+            self.lits.truncate(at + ll as usize);
+        } else {
+            self.lits.extend_from_slice(&src[from..to]);
+        }
         let q = Seq {
             ll,
             ml: mlv,
