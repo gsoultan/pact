@@ -1,0 +1,82 @@
+//! Measures pact levels on files, single-threaded by default, and prints CSV
+//! in lzbench's column order so results line up with other codecs.
+//!
+//! ```text
+//! pactbench [-levels 1,3,5] [-runs 3] [-T 1] file...
+//! ```
+
+use std::time::{Duration, Instant};
+
+fn main() {
+    let (mut levels, mut runs, mut threads) = ("1,2,3,4,5,6,7,8,9".to_string(), 3, 1);
+    let mut files = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "-levels" => levels = args.next().expect("-levels needs a value"),
+            "-runs" => {
+                runs = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .expect("-runs needs a number")
+            }
+            "-T" => {
+                threads = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .expect("-T needs a number")
+            }
+            _ => files.push(a),
+        }
+    }
+    println!(
+        "Compressor name,Compression speed,Decompression speed,Original size,Compressed size,Ratio,Filename"
+    );
+    for f in &files {
+        let src = std::fs::read(f).expect("read input");
+        for l in levels.split(',') {
+            let level: u32 = l.trim().parse().expect("bad level");
+            let opt = pact::Options {
+                level,
+                threads,
+                checksum: false,
+                ..Default::default()
+            };
+            let mut enc = Vec::new();
+            let ct = best(runs, || {
+                enc.clear();
+                pact::compress_into(&mut enc, &src, &opt);
+            });
+            let mut out = Vec::with_capacity(src.len());
+            let dt = best(runs, || {
+                out.clear();
+                pact::decompress_into(&mut out, &enc, &opt).expect("decompress");
+            });
+            assert!(out == src, "round trip mismatch");
+            let mb = src.len() as f64 / 1e6;
+            let name = std::path::Path::new(f)
+                .file_name()
+                .unwrap()
+                .to_string_lossy();
+            println!(
+                "pact-rs -{level},{:.2},{:.2},{},{},{:.2},{name}",
+                mb / ct.as_secs_f64(),
+                mb / dt.as_secs_f64(),
+                src.len(),
+                enc.len(),
+                100.0 * enc.len() as f64 / src.len() as f64
+            );
+        }
+    }
+}
+
+fn best(n: usize, mut f: impl FnMut()) -> Duration {
+    (0..n.max(1))
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed()
+        })
+        .min()
+        .unwrap()
+}

@@ -1,6 +1,5 @@
-/pact
-/pactbench
+/target
 *.pact
-*.prof
-testdata/fuzz/
-*.test
+fuzz/target
+fuzz/corpus
+fuzz/artifacts

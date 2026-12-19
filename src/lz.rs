@@ -1,0 +1,626 @@
+//! pact's balanced engine: LZ77 with repeat offsets and lazy matching,
+//! entropy-coded with tANS.
+//!
+//! A block is coded on its own. Its body is:
+//!
+//! ```text
+//! varint literal count, varint sequence count
+//! literals                                         (fse section)
+//! literal-length, match-length and offset codes    (fse sections)
+//! u32 length, forward bit stream of extra bits
+//! ```
+//!
+//! A sequence copies `lit_len` literals, then `match_len` bytes from `offset`
+//! back. Offset values 1 to 3 name the three most recent offsets; larger
+//! values are the offset plus 3.
+
+use crate::Error;
+use crate::bitio::{BitWriter, peek};
+use crate::fse;
+use crate::varint;
+
+const MIN_MATCH: usize = 4;
+const LIT_MAX_LOG: u32 = 11;
+const CODE_MAX_LOG: u32 = 9;
+const WILD: usize = 16;
+
+/// Copies 16 bytes from `from` to `to` within `b`.
+#[inline(always)]
+fn copy16(b: &mut [u8], from: usize, to: usize) {
+    let t: [u8; WILD] = b[from..from + WILD].try_into().unwrap();
+    b[to..to + WILD].copy_from_slice(&t);
+}
+
+/// The strongest level.
+pub const MAX_LEVEL: u32 = 9;
+
+/// Match-finder settings for one level.
+#[derive(Clone, Copy)]
+struct Params {
+    hash_log: u32,
+    chain_log: u32, // 0 for none
+    depth: u32,
+    lazy: u32, // 0 greedy, 1 lazy, 2 lazy2
+    hash_len: u32,
+    skip: u32, // step = 1 + (i - anchor) >> skip; 0 for none
+}
+
+const fn p(
+    hash_log: u32,
+    chain_log: u32,
+    depth: u32,
+    lazy: u32,
+    hash_len: u32,
+    skip: u32,
+) -> Params {
+    Params {
+        hash_log,
+        chain_log,
+        depth,
+        lazy,
+        hash_len,
+        skip,
+    }
+}
+
+const LEVELS: [Params; 10] = [
+    p(15, 0, 0, 0, 6, 6), // 0 unused, same as 1
+    p(15, 0, 0, 0, 6, 6),
+    p(16, 16, 2, 0, 5, 7),
+    p(17, 17, 4, 1, 5, 0),
+    p(17, 18, 8, 1, 4, 0),
+    p(18, 19, 16, 2, 4, 0),
+    p(18, 20, 32, 2, 4, 0),
+    p(19, 21, 128, 2, 4, 0),
+    p(20, 22, 256, 2, 4, 0),
+    p(20, 22, 1024, 2, 4, 0),
+];
+
+// A value v is sent as a code and extra bits. Values below 16 are their own
+// code. Larger ones put the position of the top bit and the bit below it in
+// the code, and send the rest of the bits as extras.
+
+#[inline(always)]
+fn value_code(v: u32) -> u8 {
+    if v < 16 {
+        return v as u8;
+    }
+    let hb = 31 - v.leading_zeros();
+    (16 + (hb - 4) * 2 + ((v >> (hb - 1)) & 1)) as u8
+}
+
+/// The largest code a 32-bit value needs.
+const MAX_CODE: u8 = 16 + (31 - 4) * 2 + 1;
+
+/// The value of a code with zero extra bits, and how many extra bits follow.
+#[inline(always)]
+const fn code_base(code: u8) -> (u32, u32) {
+    if code < 16 {
+        return (code as u32, 0);
+    }
+    let c = (code - 16) as u32;
+    let hb = c / 2 + 4;
+    ((2 | (c & 1)) << (hb - 1), hb - 1)
+}
+
+/// `code_base` for every byte; codes above MAX_CODE map to a sentinel that
+/// the decoder rejects.
+const CODE_TABLE: [(u32, u32); 256] = {
+    let mut t = [(0, 32); 256];
+    let mut c = 0;
+    while c <= MAX_CODE as usize {
+        t[c] = code_base(c as u8);
+        c += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn load32(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+
+#[inline(always)]
+fn load64(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(b[i..i + 8].try_into().unwrap())
+}
+
+/// Counts equal bytes at `a` and `b` (`a < b`), stopping at `end`.
+#[inline(always)]
+fn match_len(src: &[u8], a: usize, b: usize, end: usize) -> usize {
+    let mut n = 0;
+    while b + n + 8 <= end {
+        let x = load64(src, a + n) ^ load64(src, b + n);
+        if x != 0 {
+            return n + (x.trailing_zeros() >> 3) as usize;
+        }
+        n += 8;
+    }
+    while b + n < end && src[a + n] == src[b + n] {
+        n += 1;
+    }
+    n
+}
+
+#[inline(always)]
+fn gain(ml: usize, off: usize) -> isize {
+    (ml * 4) as isize - (usize::BITS - off.leading_zeros()) as isize
+}
+
+/// Compresses blocks. Keep one per thread to reuse its tables.
+pub struct Encoder {
+    p: Params,
+    head: Vec<u32>,
+    chain: Vec<u32>,
+    lits: Vec<u8>,
+    ll_c: Vec<u8>,
+    ml_c: Vec<u8>,
+    of_c: Vec<u8>,
+    ll_v: Vec<u32>,
+    ml_v: Vec<u32>,
+    of_v: Vec<u32>,
+    fe: fse::Encoder,
+}
+
+impl Encoder {
+    /// An encoder for a level from 1 to [`MAX_LEVEL`]; others are clamped.
+    pub fn new(level: u32) -> Self {
+        Encoder {
+            p: LEVELS[level.clamp(1, MAX_LEVEL) as usize],
+            head: Vec::new(),
+            chain: Vec::new(),
+            lits: Vec::new(),
+            ll_c: Vec::new(),
+            ml_c: Vec::new(),
+            of_c: Vec::new(),
+            ll_v: Vec::new(),
+            ml_v: Vec::new(),
+            of_v: Vec::new(),
+            fe: fse::Encoder::default(),
+        }
+    }
+
+    #[inline(always)]
+    fn hash(&self, src: &[u8], i: usize) -> usize {
+        let hl = self.p.hash_log;
+        (match self.p.hash_len {
+            4 => (load32(src, i).wrapping_mul(2_654_435_761) >> (32 - hl)) as u64,
+            5 => (load64(src, i) << 24).wrapping_mul(889_523_592_379) >> (64 - hl),
+            _ => (load64(src, i) << 16).wrapping_mul(227_718_039_650_203) >> (64 - hl),
+        }) as usize
+    }
+
+    fn reset(&mut self) {
+        let hs = 1usize << self.p.hash_log;
+        self.head.clear();
+        self.head.resize(hs, 0);
+        if self.p.chain_log > 0 {
+            self.chain.resize(1usize << self.p.chain_log, 0);
+        }
+        self.lits.clear();
+        self.ll_c.clear();
+        self.ml_c.clear();
+        self.of_c.clear();
+        self.ll_v.clear();
+        self.ml_v.clear();
+        self.of_v.clear();
+    }
+
+    /// Adds position `i` to the tables and returns the previous head (pos+1,
+    /// 0 for none).
+    #[inline(always)]
+    fn insert(&mut self, src: &[u8], i: usize) -> u32 {
+        let h = self.hash(src, i);
+        let prev = self.head[h];
+        if !self.chain.is_empty() {
+            let m = self.chain.len() - 1;
+            self.chain[i & m] = prev;
+        }
+        self.head[h] = (i + 1) as u32;
+        prev
+    }
+
+    /// The best match at `i`, as (length, offset); inserts `i`.
+    #[inline(always)]
+    fn find(&mut self, src: &[u8], i: usize, end: usize, rep: usize) -> (usize, usize) {
+        let (mut ml, mut off) = (0, 0);
+        if i >= rep && load32(src, i) == load32(src, i - rep) {
+            ml = 4 + match_len(src, i - rep + 4, i + 4, end);
+            off = rep;
+        }
+        let mut cand = self.insert(src, i) as isize - 1;
+        let cur = load32(src, i);
+        if self.chain.is_empty() {
+            if cand >= 0 {
+                let c = cand as usize;
+                if load32(src, c) == cur {
+                    let l = 4 + match_len(src, c + 4, i + 4, end);
+                    if l > ml {
+                        ml = l;
+                        off = i - c;
+                    }
+                }
+            }
+            return (ml, off);
+        }
+        let window = self.chain.len();
+        let mask = window - 1;
+        let mut d = self.p.depth;
+        while d > 0 && cand >= 0 && i - (cand as usize) < window {
+            let c = cand as usize;
+            if (ml < 4 || (i + ml < end && src[c + ml] == src[i + ml])) && load32(src, c) == cur {
+                let l = 4 + match_len(src, c + 4, i + 4, end);
+                if l > ml {
+                    ml = l;
+                    off = i - c;
+                    if i + ml >= end {
+                        break;
+                    }
+                }
+            }
+            let next = self.chain[c & mask] as isize - 1;
+            if next >= cand {
+                break;
+            }
+            cand = next;
+            d -= 1;
+        }
+        (ml, off)
+    }
+
+    /// Appends the coded block for `src` to `dst`. Returns false, leaving
+    /// `dst` as it was, if the block does not shrink.
+    pub fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+        self.reset();
+        let n = src.len();
+        let end = n;
+        // Last position a match may start: leaves room for 8-byte loads.
+        let limit = n.saturating_sub(8);
+        let mut rep = [1usize, 4, 8];
+        let (mut anchor, mut i) = (0usize, 0usize);
+
+        while i < limit {
+            let (mut ml, mut off) = self.find(src, i, end, rep[0]);
+            if ml < MIN_MATCH {
+                let mut step = 1;
+                if self.p.skip > 0 {
+                    step += (i - anchor) >> self.p.skip;
+                }
+                i += step;
+                continue;
+            }
+            // Lazy evaluation: a better match one byte on wins.
+            let mut l = 0;
+            while l < self.p.lazy && i + 1 < limit {
+                let (ml2, off2) = self.find(src, i + 1, end, rep[0]);
+                if ml2 >= MIN_MATCH && gain(ml2, off2) > gain(ml, off) + 4 {
+                    i += 1;
+                    ml = ml2;
+                    off = off2;
+                    l += 1;
+                    continue;
+                }
+                break;
+            }
+            // Extend backward over the literals.
+            while i > anchor && i - off > 0 && src[i - 1] == src[i - off - 1] {
+                i -= 1;
+                ml += 1;
+            }
+            // Map the offset to a value, keeping the repeat list in order.
+            let ov = if off == rep[0] {
+                1
+            } else if off == rep[1] {
+                rep.swap(0, 1);
+                2
+            } else if off == rep[2] {
+                rep = [rep[2], rep[0], rep[1]];
+                3
+            } else {
+                rep = [off, rep[0], rep[1]];
+                off as u32 + 3
+            };
+            self.emit(src, anchor, i, (ml - MIN_MATCH) as u32, ov);
+
+            // Index positions inside the match.
+            let stop = i + ml;
+            if !self.chain.is_empty() {
+                let mut j = i + 1;
+                while j < stop && j < limit {
+                    self.insert(src, j);
+                    j += 1;
+                }
+            } else if stop - 2 < limit && stop - 2 > i {
+                self.insert(src, stop - 2);
+            }
+            i = stop;
+            anchor = i;
+        }
+        self.lits.extend_from_slice(&src[anchor..]);
+
+        let start = dst.len();
+        varint::put(dst, self.lits.len() as u64);
+        varint::put(dst, self.ll_c.len() as u64);
+        self.fe.encode(dst, &self.lits, LIT_MAX_LOG);
+        self.fe.encode(dst, &self.ll_c, CODE_MAX_LOG);
+        self.fe.encode(dst, &self.ml_c, CODE_MAX_LOG);
+        self.fe.encode(dst, &self.of_c, CODE_MAX_LOG);
+        let len_at = dst.len();
+        dst.extend_from_slice(&[0; 4]);
+        {
+            let mut w = BitWriter::new(dst);
+            for k in 0..self.ll_c.len() {
+                for (c, v) in [
+                    (self.ll_c[k], self.ll_v[k]),
+                    (self.ml_c[k], self.ml_v[k]),
+                    (self.of_c[k], self.of_v[k]),
+                ] {
+                    let (base, nb) = code_base(c);
+                    if nb > 0 {
+                        w.write((v - base) as u64, nb);
+                    }
+                }
+            }
+            w.close();
+        }
+        let xl = (dst.len() - len_at - 4) as u32;
+        dst[len_at..len_at + 4].copy_from_slice(&xl.to_le_bytes());
+        if dst.len() - start >= n {
+            dst.truncate(start);
+            return false;
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn emit(&mut self, src: &[u8], from: usize, to: usize, mlv: u32, ov: u32) {
+        self.lits.extend_from_slice(&src[from..to]);
+        let ll = (to - from) as u32;
+        self.ll_c.push(value_code(ll));
+        self.ll_v.push(ll);
+        self.ml_c.push(value_code(mlv));
+        self.ml_v.push(mlv);
+        self.of_c.push(value_code(ov));
+        self.of_v.push(ov);
+    }
+}
+
+/// Expands blocks. Keep one per thread to reuse its buffers.
+#[derive(Default)]
+pub struct Decoder {
+    fd: fse::Decoder,
+    lits: Vec<u8>,
+    ll_c: Vec<u8>,
+    ml_c: Vec<u8>,
+    of_c: Vec<u8>,
+    pad: Vec<u8>,
+}
+
+impl Decoder {
+    /// Decodes the block `src` into `out`, which must be exactly the block's
+    /// raw length.
+    pub fn decode(&mut self, out: &mut [u8], src: &[u8]) -> Result<(), Error> {
+        let raw_len = out.len();
+        let (n_lit, k) = varint::get(src).ok_or(Error::Corrupt)?;
+        if n_lit > raw_len as u64 {
+            return Err(Error::Corrupt);
+        }
+        let mut p = k;
+        let (n_seq, k) = varint::get(&src[p..]).ok_or(Error::Corrupt)?;
+        if n_seq > (raw_len / MIN_MATCH + 1) as u64 {
+            return Err(Error::Corrupt);
+        }
+        p += k;
+        let (n_lit, n_seq) = (n_lit as usize, n_seq as usize);
+        // Slack past the literals lets short copies move 16 bytes at once.
+        self.lits.resize(n_lit + WILD, 0);
+        p += self
+            .fd
+            .decode(&mut self.lits[..n_lit], &src[p..], LIT_MAX_LOG)?;
+        for buf in [&mut self.ll_c, &mut self.ml_c, &mut self.of_c] {
+            buf.resize(n_seq, 0);
+            if p > src.len() {
+                return Err(Error::Corrupt);
+            }
+            p += self.fd.decode(buf, &src[p..], CODE_MAX_LOG)?;
+        }
+        if src.len() < p + 4 {
+            return Err(Error::Corrupt);
+        }
+        let xl = u32::from_le_bytes(src[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        if xl != src.len() - p {
+            return Err(Error::Corrupt);
+        }
+        self.pad.clear();
+        self.pad.extend_from_slice(&src[p..]);
+        self.pad.extend_from_slice(&[0; 16]);
+        let xbuf = &self.pad[..];
+        let xend = xl * 8;
+        let mut xpos = 0usize;
+
+        let lits = &self.lits[..];
+        let mut rep = [1usize, 4, 8];
+        let (mut lp, mut op) = (0usize, 0usize);
+        for k in 0..n_seq {
+            let (lb, ln) = CODE_TABLE[self.ll_c[k] as usize];
+            let (mb, mn) = CODE_TABLE[self.ml_c[k] as usize];
+            let (ob, on) = CODE_TABLE[self.of_c[k] as usize];
+            // Each value has at most 30 extra bits, and the padding covers a
+            // read; 32 marks a code that is out of range.
+            if (ln | mn | on) >= 32 || xpos > xend {
+                return Err(Error::Corrupt);
+            }
+            let ll = (lb + (peek(xbuf, xpos) as u32 & ((1u32 << ln) - 1))) as usize;
+            xpos += ln as usize;
+            let ml = (mb + (peek(xbuf, xpos) as u32 & ((1u32 << mn) - 1))) as usize + MIN_MATCH;
+            xpos += mn as usize;
+            let ov = (ob + (peek(xbuf, xpos) as u32 & ((1u32 << on) - 1))) as usize;
+            xpos += on as usize;
+
+            if ll > n_lit - lp || ll > raw_len - op {
+                return Err(Error::Corrupt);
+            }
+            if ll <= WILD && op + WILD <= raw_len {
+                out[op..op + WILD].copy_from_slice(&lits[lp..lp + WILD]);
+            } else {
+                out[op..op + ll].copy_from_slice(&lits[lp..lp + ll]);
+            }
+            lp += ll;
+            op += ll;
+            let off = match ov {
+                0 => return Err(Error::Corrupt),
+                1 => rep[0],
+                2 => {
+                    rep.swap(0, 1);
+                    rep[0]
+                }
+                3 => {
+                    rep = [rep[2], rep[0], rep[1]];
+                    rep[0]
+                }
+                _ => {
+                    rep = [ov - 3, rep[0], rep[1]];
+                    rep[0]
+                }
+            };
+            if off > op || ml > raw_len - op {
+                return Err(Error::Corrupt);
+            }
+            let from = op - off;
+            if off >= WILD && op + ml + WILD <= raw_len {
+                // Whole 16-byte chunks; the tail past op+ml is overwritten later.
+                let mut j = 0;
+                while j < ml {
+                    copy16(out, from + j, op + j);
+                    j += WILD;
+                }
+            } else if off >= ml {
+                out.copy_within(from..from + ml, op);
+            } else {
+                // Overlapping copy: repeat the period, doubling each pass so
+                // every chunk is a whole number of periods.
+                let mut done = 0;
+                while done < ml {
+                    let c = (ml - done).min(done + off);
+                    out.copy_within(from..from + c, op + done);
+                    done += c;
+                }
+            }
+            op += ml;
+        }
+        if xpos > xend || n_lit - lp != raw_len - op {
+            return Err(Error::Corrupt);
+        }
+        out[op..].copy_from_slice(&lits[lp..n_lit]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testrng::Rng;
+
+    fn corpus() -> Vec<Vec<u8>> {
+        let mut r = Rng::new(5);
+        let rnd: Vec<u8> = (0..50_000).map(|_| r.next() as u8).collect();
+        let text = b"the quick brown fox jumps over the lazy dog. ".repeat(2000);
+        let words: [&[u8]; 10] = [
+            b"alpha", b"beta", b"gamma", b"delta", b"pact", b"zstd", b" ", b"\n", b"{", b"}",
+        ];
+        let mut mixed = Vec::new();
+        while mixed.len() < 200_000 {
+            mixed.extend_from_slice(words[r.below(10) as usize]);
+        }
+        vec![
+            vec![],
+            vec![1],
+            b"abc".to_vec(),
+            vec![7; 100_000],
+            rnd,
+            text,
+            mixed,
+            include_bytes!("lz.rs").to_vec(),
+        ]
+    }
+
+    #[test]
+    fn round_trips_every_level() {
+        let mut d = Decoder::default();
+        for level in 1..=MAX_LEVEL {
+            let mut e = Encoder::new(level);
+            for (ci, src) in corpus().iter().enumerate() {
+                let mut enc = Vec::new();
+                if !e.encode(&mut enc, src) {
+                    continue;
+                }
+                let mut out = vec![0; src.len()];
+                d.decode(&mut out, &enc)
+                    .unwrap_or_else(|_| panic!("level {level} case {ci}"));
+                assert_eq!(&out, src, "level {level} case {ci}");
+            }
+        }
+    }
+
+    #[test]
+    fn codes_invert() {
+        let mut v = 0u32;
+        while v < 1 << 22 {
+            let c = value_code(v);
+            let (base, nb) = code_base(c);
+            assert!(v - base < 1 << nb || nb == 0 && v == base, "v={v}");
+            v += 1 + v / 1000;
+        }
+    }
+
+    #[test]
+    fn garbage_never_panics() {
+        let mut r = Rng::new(11);
+        let mut e = Encoder::new(5);
+        let mut d = Decoder::default();
+        let seeds: Vec<(Vec<u8>, usize)> = corpus()[1..7]
+            .iter()
+            .filter_map(|s| {
+                let mut enc = Vec::new();
+                e.encode(&mut enc, s).then_some((enc, s.len()))
+            })
+            .collect();
+        for _ in 0..20_000 {
+            let (seed, n) = &seeds[r.below(seeds.len() as u32) as usize];
+            let mut src = seed.clone();
+            for _ in 0..1 + r.below(4) {
+                let at = r.below(src.len() as u32) as usize;
+                src[at] = r.next() as u8;
+            }
+            if r.below(4) == 0 {
+                src.truncate(r.below(src.len() as u32) as usize);
+            }
+            let mut out = vec![0; *n];
+            let _ = d.decode(&mut out, &src);
+        }
+    }
+
+    #[test]
+    fn random_round_trips() {
+        let mut r = Rng::new(13);
+        let mut d = Decoder::default();
+        for _ in 0..3000 {
+            let level = 1 + r.below(MAX_LEVEL);
+            let n = r.below(5000) as usize;
+            let alpha = 1 + r.below(8);
+            let mut src: Vec<u8> = (0..n).map(|_| r.below(alpha) as u8).collect();
+            if n > 100 && r.below(2) == 0 {
+                let (a, b) = (r.below(n as u32 / 2) as usize, n / 2);
+                src.copy_within(a..a + n / 4, b);
+            }
+            let mut enc = Vec::new();
+            if !Encoder::new(level).encode(&mut enc, &src) {
+                continue;
+            }
+            let mut out = vec![0; n];
+            d.decode(&mut out, &enc).expect("decode");
+            assert_eq!(out, src);
+        }
+    }
+}
