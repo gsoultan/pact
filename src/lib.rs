@@ -222,7 +222,14 @@ fn parse_block_header(h: &[u8], max_raw: usize) -> Result<(u8, usize, usize), Er
     }
     let raw = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
     let cl = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
-    if raw > max_raw || (typ == BLOCK_RAW && cl != raw) {
+    // A coded (lz or bwt) body is always smaller than its block (the encoders
+    // store the block raw otherwise), so no body is larger than `max_raw`. Checking it
+    // here keeps a forged length from making a streaming reader allocate it.
+    let fits = match typ {
+        BLOCK_RAW => cl == raw,
+        _ => cl < raw,
+    };
+    if raw > max_raw || !fits {
         return Err(Error::Corrupt);
     }
     Ok((typ, raw, cl))
@@ -725,6 +732,16 @@ mod tests {
             ..Options::default()
         };
         assert_eq!(decompress(&enc, &o), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn refuses_lz_bodies_not_smaller_than_their_block() {
+        let mut frame = compress(&b"abcd".repeat(10_000), &Options::level(1));
+        assert_eq!(frame[HEADER_LEN], BLOCK_LZ);
+        let raw = &frame[HEADER_LEN + 1..HEADER_LEN + 5];
+        let raw = u32::from_le_bytes(raw.try_into().unwrap());
+        frame[HEADER_LEN + 5..HEADER_LEN + 9].copy_from_slice(&raw.to_le_bytes());
+        assert_eq!(decompress(&frame, &Options::default()), Err(Error::Corrupt));
     }
 
     #[test]

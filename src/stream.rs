@@ -577,6 +577,21 @@ mod tests {
         assert!(d.get_ref().is_empty());
     }
 
+    /// A forged 26-byte frame whose lz block claimed a 4 GiB body once made
+    /// the decoder allocate all of it before reading. Found by fuzzing.
+    #[test]
+    fn forged_body_length_allocates_nothing() {
+        let forged: &[u8] = &[
+            80, 65, 67, 84, 2, 1, 18, 0, 0, 0, 0, 0, 0, 0, 147, 1, 0, 0, 0, 0, 0, 0, 232, 255, 151,
+            0,
+        ];
+        let mut d = Decoder::new(forged).max_block_log(20);
+        let err = d.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(d.body.capacity(), 0);
+        assert!(decompress(forged, &Options::default()).is_err());
+    }
+
     #[test]
     fn buffers_stop_growing() {
         let src = sample(300_000);
