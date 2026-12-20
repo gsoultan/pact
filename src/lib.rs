@@ -23,7 +23,7 @@
 //!
 //! A frame is the magic `PACT`, a version byte, a flags byte, the log2 of the
 //! largest block and the u64 content size, then blocks, then an end byte
-//! `0xFF`. Each block is a type byte (0 raw, 1 lz), its u32 raw length, its
+//! `0xFF`. Each block is a type byte (0 raw, 1 lz, 2 bwt), its u32 raw length, its
 //! u32 coded length, the coded bytes and, when flag bit 0 is set, the CRC-32C
 //! of the raw bytes. Blocks are independent, so both directions can run them
 //! on many threads. See `docs/format.md` for the full layout.
@@ -31,6 +31,8 @@
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 mod bitio;
+mod bwt;
+mod cm;
 mod fse;
 mod huff;
 mod lz;
@@ -46,18 +48,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const MIN_LEVEL: u32 = 1;
 /// The level used when a level of 0 is asked for.
 pub const DEFAULT_LEVEL: u32 = 3;
-/// The strongest level.
-pub const MAX_LEVEL: u32 = lz::MAX_LEVEL;
+/// The strongest level. Levels up to 9 use the fast LZ engine; level 10
+/// sorts each block (Burrows-Wheeler) and codes it with context mixing,
+/// which is much smaller and much slower, in both directions.
+pub const MAX_LEVEL: u32 = 10;
 
 const MAGIC: &[u8; 4] = b"PACT";
 const VERSION: u8 = 2;
 const FLAG_CHECKSUM: u8 = 1;
 const BLOCK_RAW: u8 = 0;
 const BLOCK_LZ: u8 = 1;
+const BLOCK_BWT: u8 = 2;
 const END_MARK: u8 = 0xFF;
 const HEADER_LEN: usize = 15;
 const BLOCK_HEADER_LEN: usize = 9;
 const DEFAULT_BLOCK_LOG: u32 = 22; // 4 MiB
+const MAX_LEVEL_BLOCK_LOG: u32 = 24; // 16 MiB, the default and cap at level 10
 const MIN_BLOCK_LOG: u32 = 16;
 const MAX_BLOCK_LOG: u32 = 26;
 
@@ -186,17 +192,65 @@ fn write_header(dst: &mut Vec<u8>, flags: u8, block_log: u32, size: usize) {
     dst.extend_from_slice(&(size as u64).to_le_bytes());
 }
 
+/// The block engine behind a level. A compressor holds one, so the unequal
+/// sizes cost nothing.
+#[allow(clippy::large_enum_variant)]
+enum Engine {
+    Lz(lz::Encoder),
+    Bwt(cm::Encoder),
+}
+
+impl Engine {
+    fn new(level: u32) -> Self {
+        if level >= MAX_LEVEL {
+            Engine::Bwt(cm::Encoder::new())
+        } else {
+            Engine::Lz(lz::Encoder::new(level))
+        }
+    }
+
+    /// Appends the coded form of `raw` and returns its block type, or None
+    /// if it would not shrink.
+    fn encode(&mut self, dst: &mut Vec<u8>, raw: &[u8]) -> Option<u8> {
+        match self {
+            Engine::Lz(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
+            Engine::Bwt(e) => e.encode(dst, raw).then_some(BLOCK_BWT),
+        }
+    }
+}
+
+/// The block size a level uses: `block_log` of 0 means its default.
+fn block_log_for(level: u32, block_log: u32) -> u32 {
+    if level < MAX_LEVEL {
+        block_log_or_default(block_log)
+    } else if block_log == 0 {
+        MAX_LEVEL_BLOCK_LOG
+    } else {
+        block_log.clamp(MIN_BLOCK_LOG, MAX_LEVEL_BLOCK_LOG)
+    }
+}
+
+/// How many raw bytes go in each block. Level 10 stops just short of
+/// 16 MiB, the most its transform can index.
+fn block_size(level: u32, block_log: u32) -> usize {
+    if level < MAX_LEVEL {
+        1 << block_log
+    } else {
+        (1usize << block_log).min(bwt::MAX_BLOCK)
+    }
+}
+
 /// Appends one block for `raw` to `dst`.
-fn write_block(e: &mut lz::Encoder, raw: &[u8], dst: &mut Vec<u8>, checksum: bool) {
+fn write_block(e: &mut Engine, raw: &[u8], dst: &mut Vec<u8>, checksum: bool) {
     let at = dst.len();
-    dst.push(BLOCK_LZ);
+    dst.push(BLOCK_RAW);
     dst.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     dst.extend_from_slice(&[0; 4]);
-    if e.encode(dst, raw) {
+    if let Some(typ) = e.encode(dst, raw) {
+        dst[at] = typ;
         let body = (dst.len() - at - BLOCK_HEADER_LEN) as u32;
         dst[at + 5..at + 9].copy_from_slice(&body.to_le_bytes());
     } else {
-        dst[at] = BLOCK_RAW;
         dst[at + 5..at + 9].copy_from_slice(&(raw.len() as u32).to_le_bytes());
         dst.extend_from_slice(raw);
     }
@@ -210,19 +264,22 @@ fn write_block(e: &mut lz::Encoder, raw: &[u8], dst: &mut Vec<u8>, checksum: boo
 /// Once a call has run with a block size and level, later calls allocate
 /// nothing, provided `dst` has [`compress_bound`] bytes of spare capacity.
 pub struct Compressor {
-    enc: lz::Encoder,
+    enc: Engine,
+    level: u32,
     checksum: bool,
     block_log: u32,
 }
 
 impl Compressor {
     /// A compressor for a level from 1 to [`MAX_LEVEL`] (0 for the default),
-    /// with checksums on and 4 MiB blocks.
+    /// with checksums on and 4 MiB blocks (16 MiB at level 10).
     pub fn new(level: u32) -> Self {
+        let level = level_or_default(level);
         Compressor {
-            enc: lz::Encoder::new(level_or_default(level)),
+            enc: Engine::new(level),
+            level,
             checksum: true,
-            block_log: DEFAULT_BLOCK_LOG,
+            block_log: block_log_for(level, 0),
         }
     }
 
@@ -235,7 +292,7 @@ impl Compressor {
     /// Sets the block size to `1 << log` bytes, 16 to 26; smaller blocks use
     /// less memory and suit small messages.
     pub fn block_log(mut self, log: u32) -> Self {
-        self.block_log = block_log_or_default(log);
+        self.block_log = block_log_for(self.level, log);
         self
     }
 
@@ -243,7 +300,7 @@ impl Compressor {
     pub fn compress_into(&mut self, src: &[u8], dst: &mut Vec<u8>) {
         let flags = if self.checksum { FLAG_CHECKSUM } else { 0 };
         write_header(dst, flags, self.block_log, src.len());
-        for raw in src.chunks(1 << self.block_log) {
+        for raw in src.chunks(block_size(self.level, self.block_log)) {
             write_block(&mut self.enc, raw, dst, self.checksum);
         }
         dst.push(END_MARK);
@@ -256,7 +313,15 @@ impl Compressor {
 /// allocates nothing.
 #[derive(Default)]
 pub struct Decompressor {
-    dec: lz::Decoder,
+    dec: Dec,
+}
+
+/// Per-thread decoding state. The level-10 decoder is large, so it is made
+/// on first use.
+#[derive(Default)]
+struct Dec {
+    lz: lz::Decoder,
+    bwt: Option<Box<cm::Decoder>>,
 }
 
 struct BlockRef<'a> {
@@ -296,7 +361,7 @@ impl<'a> Blocks<'a> {
             self.done = true;
             return Ok(None);
         }
-        if typ != BLOCK_RAW && typ != BLOCK_LZ {
+        if typ > BLOCK_BWT {
             return Err(Error::Corrupt);
         }
         let h = src
@@ -326,11 +391,16 @@ impl<'a> Blocks<'a> {
     }
 }
 
-fn decode_block(d: &mut lz::Decoder, b: &BlockRef, out: &mut [u8]) -> Result<(), Error> {
-    if b.typ == BLOCK_RAW {
-        out.copy_from_slice(b.body);
-    } else {
-        d.decode(out, b.body)?;
+fn decode_block(d: &mut Dec, b: &BlockRef, out: &mut [u8]) -> Result<(), Error> {
+    match b.typ {
+        BLOCK_RAW => out.copy_from_slice(b.body),
+        BLOCK_LZ => d.lz.decode(out, b.body)?,
+        _ => {
+            let dec = d.bwt.get_or_insert_with(|| Box::new(cm::Decoder::new()));
+            if !dec.decode(out, b.body) {
+                return Err(Error::Corrupt);
+            }
+        }
     }
     match b.crc {
         Some(c) if crc32c::crc32c(out) != c => Err(Error::Checksum),
@@ -433,9 +503,9 @@ pub fn compress(src: &[u8], opt: &Options) -> Vec<u8> {
 /// Appends the frame for `src` to `dst`, on several threads if `opt` allows.
 pub fn compress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) {
     let level = level_or_default(opt.level);
-    let block_log = block_log_or_default(opt.block_log);
+    let block_log = block_log_for(level, opt.block_log);
     let threads = opt.threads_or_default();
-    let n_blocks = src.len().div_ceil(1 << block_log);
+    let n_blocks = src.len().div_ceil(block_size(level, block_log));
     if threads <= 1 || n_blocks <= 1 {
         let mut c = Compressor::new(level)
             .checksum(opt.checksum)
@@ -449,12 +519,12 @@ pub fn compress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) {
         block_log,
         src.len(),
     );
-    let chunks: Vec<&[u8]> = src.chunks(1 << block_log).collect();
+    let chunks: Vec<&[u8]> = src.chunks(block_size(level, block_log)).collect();
     let outs: Vec<Mutex<Vec<u8>>> = chunks.iter().map(|_| Mutex::new(Vec::new())).collect();
     parallel(
         chunks.len(),
         threads,
-        || lz::Encoder::new(level),
+        || Engine::new(level),
         |e, i| {
             let mut out = Vec::with_capacity(chunks[i].len() / 2);
             write_block(e, chunks[i], &mut out, opt.checksum);
@@ -509,7 +579,7 @@ pub fn decompress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) -> Result<(
         rest = tail;
     }
     let errs: Vec<Mutex<Result<(), Error>>> = refs.iter().map(|_| Mutex::new(Ok(()))).collect();
-    parallel(refs.len(), threads, lz::Decoder::default, |d, i| {
+    parallel(refs.len(), threads, Dec::default, |d, i| {
         let mut out = outs[i].lock().unwrap();
         *errs[i].lock().unwrap() = decode_block(d, &refs[i], &mut out);
     });
@@ -551,6 +621,11 @@ mod tests {
                 level: 9,
                 checksum: false,
                 threads: 1,
+                ..Options::default()
+            },
+            Options {
+                level: 10,
+                block_log: 16,
                 ..Options::default()
             },
         ];

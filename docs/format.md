@@ -19,10 +19,10 @@ change before v1.0.
 
 | Field    | Size | Meaning                                            |
 |----------|------|----------------------------------------------------|
-| type     | 1    | `0` raw, `1` lz                                    |
+| type     | 1    | `0` raw, `1` lz, `2` bwt                           |
 | raw len  | 4    | bytes this block expands to, at most 1<<blocklog   |
 | body len | 4    | bytes of body; equals raw len for a raw block      |
-| body     | ...  | raw bytes, or an lz body                           |
+| body     | ...  | raw bytes, an lz body or a bwt body                |
 | crc      | 4    | CRC-32C (Castagnoli) of the raw bytes, if flagged  |
 
 Blocks are independent: no match reaches into an earlier block. Encoders and
@@ -98,3 +98,26 @@ extra bits, the match-length extra bits and the literal-length extra bits;
 then read `nbBits` for the literal-length, match-length and offset states in
 that order, each new state being `newState + bits`. All three states must be
 0 at the end.
+
+## bwt body
+
+A bwt block expands to at most 16,777,214 bytes.
+
+```
+u32    primary index, little endian, in 1..=raw len
+bytes  arithmetic-coded transform
+```
+
+The transform is the Burrows-Wheeler transform of the block: the last column
+of its sorted rotations, with the suffixes ordered as if the block ended in a
+symbol smaller than every byte. The primary index is the row that holds the
+whole block.
+
+The transform's bytes are coded most significant bit first with a 32-bit
+binary arithmetic coder (range `x1..=x2`, 12-bit probabilities, the split at
+`x1 + ((x2 - x1) >> 12) * p`, a 1 bit takes the lower part, bytes shifted out
+whenever the top bytes of `x1` and `x2` agree, and four bytes of `x1` at the
+end). The probability of each bit comes from an adaptive model that the
+decoder mirrors exactly. The model's tables, contexts, update rules and
+constants are part of the format; `src/cm.rs` is their definition until the
+format is frozen. A decoder rejects a body shorter than raw len / 4096.
