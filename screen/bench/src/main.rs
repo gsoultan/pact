@@ -316,7 +316,7 @@ fn main() {
             screen(&c, EncoderConfig { cache_tiles: 0, scroll: true, ..EncoderConfig::default() }, "pact-screen no cache"),
             screen(&c, EncoderConfig { picture_quality: 85, ..EncoderConfig::default() }, "pact-screen pictures q85"),
             screen(&c, EncoderConfig { picture_quality: 70, ..EncoderConfig::default() }, "pact-screen pictures q70"),
-            screen(&c, EncoderConfig { picture_quality: 85, sharpen_after: 10, ..EncoderConfig::default() }, "pact-screen pictures q85, exact after 10 frames"),
+            screen(&c, EncoderConfig { picture_quality: 85, sharpen_after: 10, ..EncoderConfig::default() }, "pact-screen pictures q85 then exact after 10 still frames"),
         ];
         if !quick {
             rows.push(argus(&c, "argus today (tiles + RLE + moves)", None));
