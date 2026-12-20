@@ -38,6 +38,12 @@
 //!    learns the screen's glyphs and colours as it goes (see `tile.rs`),
 //!    and is never larger than the raw pixels plus a few bytes.
 //!
+//! With [`EncoderConfig::fast`] the pixels of 4 are coded another way, for
+//! when CPU matters more than size: a row is the viewer's row there, the
+//! viewer's row a scroll away, the row above, or runs copied from pixels
+//! sent a little earlier. It is as exact; packets are a few times bigger
+//! and take about half the time to make.
+//!
 //! The encoder keeps 128-bit keyed hashes of rows and tiles, not pixels:
 //! about 1 MB for a full HD screen. Both sides keep 2 MB of neighbourhood
 //! tables. The decoder also holds the screen (RGBA), the previous screen
@@ -51,10 +57,13 @@
 //!
 //! # Packets
 //!
-//! A packet is a flags byte (bit 0: key, bit 1: has copies), then for a key
-//! packet the version (1), the width and height (u16 little-endian) and the
-//! number of cache slots (u16, 0 or a power of two up to 4096), then the
-//! range-coded tiles. A key packet resets the decoder and sends every tile;
+//! A packet is a flags byte (bit 0: key, bit 1: has copies, bit 2: motion
+//! vectors point into the screen before the packet, bit 3: has a side
+//! stream), then for a key packet the version (2), the width and height
+//! (u16 little-endian) and the number of cache slots (u16, 0 or a power of
+//! two up to 4096), then the range-coded tiles. With a side stream, the
+//! packet ends with its bytes and their count (u32): the fast mode's
+//! matches and pixels, which are plain bytes that cost no arithmetic. A key packet resets the decoder and sends every tile;
 //! the first packet of a stream is one. The packets after it need the ones
 //! before, in order, as on any reliable stream.
 
@@ -88,13 +97,17 @@ pub const MAX_CACHE_TILES: u32 = 4096;
 const VERSION: u8 = 2;
 const FLAG_KEY: u8 = 1;
 const FLAG_COPY: u8 = 2;
+/// Motion vectors point into the screen as it was before the packet.
+const FLAG_OLD: u8 = 4;
+/// The packet ends with a side stream of plain bytes and its length (u32).
+const FLAG_SIDE: u8 = 8;
 const KEY_HEADER: usize = 7;
 
 /// The largest packet a screen of this size can produce.
 pub fn max_packet_len(width: u32, height: u32) -> usize {
     let (w, h) = (width as usize, height as usize);
     let tiles = w.div_ceil(tile::TILE) * h.div_ceil(tile::TILE);
-    1 + KEY_HEADER + 16 + tiles * 32 + w * h * 3
+    1 + KEY_HEADER + 24 + tiles * 32 + w * h * 3
 }
 
 /// How a frame's pixels are laid out: four bytes each, the fourth unused.
