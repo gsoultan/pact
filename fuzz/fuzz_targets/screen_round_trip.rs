@@ -23,6 +23,7 @@ fuzz_target!(|data: &[u8]| {
         scroll: data[3] & 1 == 1,
         picture_quality: if lossy { 20 + data[3] as u8 % 80 } else { 0 },
         sharpen_after: 1,
+        fast: data[3] & 4 == 4,
     });
     let mut dec = Decoder::new();
     let mut out = Vec::new();

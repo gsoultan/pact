@@ -21,6 +21,9 @@ pub(crate) trait Coder {
     fn bit(&mut self, p: &mut u16, bit: u32) -> u32;
     /// Codes the low `n` bits of `v` (n <= 24) at even odds; returns them.
     fn direct(&mut self, v: u32, n: u32) -> u32;
+    /// Codes one byte as it is, in the packet's side stream, which costs
+    /// no arithmetic. `None` when the decoder has none left.
+    fn side(&mut self, v: u8) -> Option<u8>;
 }
 
 /// Codes the low `n` bits of `v`, most significant first, with a binary
@@ -41,6 +44,11 @@ pub(crate) struct RcEnc<'a> {
     cache: u8,
     pending: u64,
     out: &'a mut Vec<u8>,
+    side: &'a mut Vec<u8>,
+    /// Bytes past this length of `out` are counted, not written: what a
+    /// tile's first try may write before it is given up for raw pixels.
+    limit: usize,
+    dropped: usize,
 }
 
 /// A point the encoder can go back to.
@@ -51,22 +59,43 @@ pub(crate) struct RcMark {
     cache: u8,
     pending: u64,
     len: usize,
+    side: usize,
 }
 
 impl<'a> RcEnc<'a> {
-    pub(crate) fn new(out: &'a mut Vec<u8>) -> Self {
+    pub(crate) fn new(out: &'a mut Vec<u8>, side: &'a mut Vec<u8>) -> Self {
         RcEnc {
             low: 0,
             range: u32::MAX,
             cache: 0,
             pending: 1,
             out,
+            side,
+            limit: usize::MAX,
+            dropped: 0,
         }
     }
 
     /// Bytes written so far, the ones still held back included.
     pub(crate) fn len(&self) -> usize {
-        self.out.len() + self.pending as usize
+        self.out.len() + self.dropped + self.pending as usize + self.side.len()
+    }
+
+    /// Lets `out` grow by `n` more bytes at most, until `reset_to` or
+    /// `unlimit`. The caller must `reset_to` if it `overflowed`.
+    pub(crate) fn limit(&mut self, n: usize) {
+        self.limit = self.out.len() + n;
+    }
+
+    /// Whether the limit was reached: what was coded since is not all in
+    /// `out`, and only `reset_to` makes the stream whole again.
+    pub(crate) fn overflowed(&self) -> bool {
+        self.dropped > 0
+    }
+
+    pub(crate) fn unlimit(&mut self) {
+        debug_assert_eq!(self.dropped, 0);
+        self.limit = usize::MAX;
     }
 
     pub(crate) fn mark(&self) -> RcMark {
@@ -76,6 +105,7 @@ impl<'a> RcEnc<'a> {
             cache: self.cache,
             pending: self.pending,
             len: self.out.len(),
+            side: self.side.len(),
         }
     }
 
@@ -87,6 +117,9 @@ impl<'a> RcEnc<'a> {
         self.cache = m.cache;
         self.pending = m.pending;
         self.out.truncate(m.len);
+        self.dropped = 0;
+        self.limit = usize::MAX;
+        self.side.truncate(m.side);
     }
 
     #[inline]
@@ -95,7 +128,11 @@ impl<'a> RcEnc<'a> {
             let carry = (self.low >> 32) as u8;
             let mut b = self.cache;
             while self.pending > 0 {
-                self.out.push(b.wrapping_add(carry));
+                if self.out.len() < self.limit {
+                    self.out.push(b.wrapping_add(carry));
+                } else {
+                    self.dropped += 1;
+                }
                 b = 0xFF;
                 self.pending -= 1;
             }
@@ -133,18 +170,28 @@ impl Coder for RcEnc<'_> {
         bit
     }
 
+    #[inline]
     fn direct(&mut self, v: u32, n: u32) -> u32 {
-        for i in (0..n).rev() {
-            self.range >>= 1;
-            if (v >> i) & 1 == 1 {
-                self.low += self.range as u64;
-            }
+        // Up to eight bits at a time: the range is at least 2^24 here, so
+        // it keeps 16 bits of precision.
+        let mut left = n;
+        while left > 0 {
+            let k = if left % 8 == 0 { 8 } else { left % 8 };
+            left -= k;
+            self.range >>= k;
+            self.low += ((v >> left) & ((1 << k) - 1)) as u64 * self.range as u64;
             while self.range < TOP {
                 self.range <<= 8;
                 self.shift_low();
             }
         }
         v & ((1u32 << n) - 1)
+    }
+
+    #[inline(always)]
+    fn side(&mut self, v: u8) -> Option<u8> {
+        self.side.push(v);
+        Some(v)
     }
 }
 
@@ -153,15 +200,17 @@ pub(crate) struct RcDec<'a> {
     pos: usize,
     range: u32,
     code: u32,
+    side: &'a [u8],
 }
 
 impl<'a> RcDec<'a> {
-    pub(crate) fn new(src: &'a [u8]) -> Self {
+    pub(crate) fn new(src: &'a [u8], side: &'a [u8]) -> Self {
         let mut d = RcDec {
             src,
             pos: 0,
             range: u32::MAX,
             code: 0,
+            side,
         };
         for _ in 0..5 {
             d.code = (d.code << 8) | d.byte() as u32;
@@ -206,23 +255,31 @@ impl Coder for RcDec<'_> {
         b
     }
 
+    #[inline]
     fn direct(&mut self, _v: u32, n: u32) -> u32 {
         let mut v = 0;
-        for _ in 0..n {
-            self.range >>= 1;
-            let b = if self.code >= self.range {
-                self.code -= self.range;
-                1
-            } else {
-                0
-            };
-            v = (v << 1) | b;
+        let mut left = n;
+        while left > 0 {
+            let k = if left % 8 == 0 { 8 } else { left % 8 };
+            left -= k;
+            self.range >>= k;
+            // Only a damaged stream reaches the bounds.
+            let q = (self.code / self.range).min((1 << k) - 1);
+            self.code = (self.code - q * self.range).min(self.range - 1);
+            v = (v << k) | q;
             while self.range < TOP {
                 self.range <<= 8;
                 self.code = (self.code << 8) | self.byte() as u32;
             }
         }
         v
+    }
+
+    #[inline(always)]
+    fn side(&mut self, _v: u8) -> Option<u8> {
+        let (&b, rest) = self.side.split_first()?;
+        self.side = rest;
+        Some(b)
     }
 }
 
@@ -241,18 +298,21 @@ mod tests {
         }
         let mut probs = [PROB_INIT; 2];
         {
-            let mut e = RcEnc::new(&mut out);
+            let mut side = Vec::new();
+            let mut e = RcEnc::new(&mut out, &mut side);
             for (i, &b) in bits.iter().enumerate() {
                 e.bit(&mut probs[i & 1], b);
                 e.direct(i as u32, 5);
+                e.direct((i as u32).wrapping_mul(2654435761) >> 8, 24);
             }
             e.finish();
         }
         let mut probs = [PROB_INIT; 2];
-        let mut d = RcDec::new(&out);
+        let mut d = RcDec::new(&out, &[]);
         for (i, &b) in bits.iter().enumerate() {
             assert_eq!(d.bit(&mut probs[i & 1], 0), b);
             assert_eq!(d.direct(0, 5), i as u32 & 31);
+            assert_eq!(d.direct(0, 24), (i as u32).wrapping_mul(2654435761) >> 8);
         }
         assert!(!d.overran());
     }

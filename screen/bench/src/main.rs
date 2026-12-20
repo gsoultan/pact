@@ -313,6 +313,7 @@ fn main() {
         let raw = c.w * c.h * 3 * c.frames.len();
         let mut rows = vec![
             screen(&c, EncoderConfig::default(), "pact-screen"),
+            screen(&c, EncoderConfig { fast: true, ..EncoderConfig::default() }, "pact-screen fast"),
             screen(&c, EncoderConfig { cache_tiles: 0, scroll: true, ..EncoderConfig::default() }, "pact-screen no cache"),
             screen(&c, EncoderConfig { picture_quality: 85, ..EncoderConfig::default() }, "pact-screen pictures q85"),
             screen(&c, EncoderConfig { picture_quality: 70, ..EncoderConfig::default() }, "pact-screen pictures q70"),
