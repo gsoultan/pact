@@ -1,0 +1,56 @@
+scenario,codec,frames,raw_bytes,bytes,ratio,enc_ms_frame,worst_enc_ms,dec_ms_frame
+dashboard,pact-screen,40,248832000,676649,367.7,9.06,71.38,7.12
+dashboard,pact-screen no cache,40,248832000,690902,360.2,10.23,82.43,7.80
+dashboard,pact-screen cache 512,40,248832000,683255,364.2,9.28,68.01,7.03
+dashboard,argus today (tiles + RLE + moves),40,248832000,2332673,106.7,13.72,17.14,0.00
+dashboard,argus today + zstd-3,40,248832000,1536763,161.9,14.33,24.07,0.00
+dashboard,zstd-1 per frame,40,248832000,28835301,8.6,4.78,5.92,3.16
+dashboard,zstd-3 per frame,40,248832000,24527437,10.1,8.39,10.52,2.55
+dashboard,zstd-19 per frame,40,248832000,19373903,12.8,349.55,447.48,3.92
+dashboard,lz4 per frame,40,248832000,35013188,7.1,3.85,6.61,2.82
+dashboard,pact-3 per frame,40,248832000,24428747,10.2,12.28,13.85,3.71
+dashboard,zstd-3 on frame XOR previous,40,248832000,1957766,127.1,2.62,10.76,0.00
+scroll,pact-screen,60,373248000,136396,2736.5,4.53,25.62,3.55
+scroll,pact-screen no cache,60,373248000,137364,2717.2,5.01,30.57,3.59
+scroll,pact-screen cache 512,60,373248000,136405,2736.3,4.40,23.98,3.25
+scroll,argus today (tiles + RLE + moves),60,373248000,1489146,250.6,14.22,16.10,0.00
+scroll,argus today + zstd-3,60,373248000,768540,485.7,14.40,16.56,0.00
+scroll,zstd-1 per frame,60,373248000,9177405,40.7,2.89,3.36,1.58
+scroll,zstd-3 per frame,60,373248000,7296882,51.2,3.06,3.43,1.43
+scroll,zstd-19 per frame,60,373248000,5270008,70.8,397.83,467.07,1.51
+scroll,lz4 per frame,60,373248000,18454422,20.2,3.07,4.82,3.29
+scroll,pact-3 per frame,60,373248000,7548824,49.4,3.63,4.21,2.00
+scroll,zstd-3 on frame XOR previous,60,373248000,18131711,20.6,5.52,6.57,0.00
+switching,pact-screen,45,279936000,534312,523.9,14.00,32.79,11.72
+switching,pact-screen no cache,45,279936000,1150225,243.4,28.35,35.16,25.45
+switching,pact-screen cache 512,45,279936000,1145616,244.4,25.26,30.60,22.81
+switching,argus today (tiles + RLE + moves),45,279936000,18712518,15.0,21.26,22.94,0.00
+switching,argus today + zstd-3,45,279936000,3781945,74.0,22.55,25.11,0.00
+switching,zstd-1 per frame,45,279936000,6178465,45.3,2.65,3.14,1.49
+switching,zstd-3 per frame,45,279936000,4000397,70.0,2.67,3.55,1.21
+switching,zstd-19 per frame,45,279936000,2857746,98.0,287.84,398.92,1.37
+switching,lz4 per frame,45,279936000,15339368,18.2,3.34,5.30,3.37
+switching,pact-3 per frame,45,279936000,4266403,65.6,2.96,3.77,1.74
+switching,zstd-3 on frame XOR previous,45,279936000,11288993,24.8,5.25,6.48,0.00
+terminal,pact-screen,60,373248000,235896,1582.3,5.41,28.38,4.74
+terminal,pact-screen no cache,60,373248000,386118,966.7,7.53,29.85,6.55
+terminal,pact-screen cache 512,60,373248000,274630,1359.1,6.07,28.37,5.19
+terminal,argus today (tiles + RLE + moves),60,373248000,12731624,29.3,15.48,21.19,0.00
+terminal,argus today + zstd-3,60,373248000,1948981,191.5,16.09,19.93,0.00
+terminal,zstd-1 per frame,60,373248000,9420813,39.6,2.94,3.44,1.28
+terminal,zstd-3 per frame,60,373248000,3890771,95.9,2.26,2.66,0.77
+terminal,zstd-19 per frame,60,373248000,2634025,141.7,282.10,407.67,1.28
+terminal,lz4 per frame,60,373248000,31188313,12.0,5.07,6.87,5.38
+terminal,pact-3 per frame,60,373248000,4467595,83.5,2.58,3.76,1.37
+terminal,zstd-3 on frame XOR previous,60,373248000,7395248,50.5,4.25,8.64,0.00
+typing,pact-screen,60,373248000,42868,8706.9,2.50,21.00,0.73
+typing,pact-screen no cache,60,373248000,43006,8679.0,2.54,24.42,0.68
+typing,pact-screen cache 512,60,373248000,42868,8706.9,2.52,21.37,0.69
+typing,argus today (tiles + RLE + moves),60,373248000,351696,1061.3,15.16,18.99,0.00
+typing,argus today + zstd-3,60,373248000,199639,1869.6,14.36,18.08,0.00
+typing,zstd-1 per frame,60,373248000,6168381,60.5,2.25,2.96,1.50
+typing,zstd-3 per frame,60,373248000,4850247,77.0,2.63,3.98,1.41
+typing,zstd-19 per frame,60,373248000,3598226,103.7,222.73,320.65,1.46
+typing,lz4 per frame,60,373248000,11895593,31.4,2.22,4.83,1.88
+typing,pact-3 per frame,60,373248000,5108585,73.1,2.90,4.73,1.95
+typing,zstd-3 on frame XOR previous,60,373248000,131150,2846.0,2.02,3.87,0.00

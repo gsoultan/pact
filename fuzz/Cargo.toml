@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 pact = { path = ".." }
+pact-screen = { path = "../screen" }
 
 [[bin]]
 name = "decompress"
@@ -21,6 +22,20 @@ bench = false
 [[bin]]
 name = "round_trip"
 path = "fuzz_targets/round_trip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "screen_decode"
+path = "fuzz_targets/screen_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "screen_round_trip"
+path = "fuzz_targets/screen_round_trip.rs"
 test = false
 doc = false
 bench = false

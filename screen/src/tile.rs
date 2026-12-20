@@ -1,0 +1,430 @@
+//! Coding one tile's pixels, shared by the encoder and the decoder.
+//!
+//! Pixels are `0x00RRGGBB`. A tile is coded in one of three modes:
+//!
+//! - **solid**: one colour (often the same as the last solid tile).
+//! - **pixels**: each pixel in turn, as below.
+//! - **raw**: 24 bits a pixel, which the encoder falls back to whenever
+//!   `pixels` would come out larger, so no tile ever costs more than its
+//!   pixels plus a few bytes.
+//!
+//! In `pixels` mode each pixel is first compared with a short list of
+//! guesses, one adaptive bit each, until one is right: its left and upper
+//! neighbours, the pixel that followed the same six-pixel and four-pixel
+//! neighbourhood the last time either was seen (anywhere, in any earlier
+//! tile or frame: this is what learns the glyphs of a font and the icons of
+//! a toolbar), then its upper-right and upper-left neighbours. Each guess's
+//! bit has a context made of how the neighbours relate, whether the
+//! guesses agree and how often the neighbourhood guess was right before.
+//! On a screen nearly every pixel is one of the guesses, and costs a small
+//! fraction of a bit.
+//!
+//! A pixel that is none of them is looked up in a colour cache (the last
+//! colour of each of 1024 hash buckets, kept across tiles and frames: the
+//! anti-aliased shades of text come back all the time) and costs its
+//! bucket, or failing that is coded as three residuals of a median
+//! prediction in a green-difference colour space, each in a context of how
+//! busy its neighbourhood is.
+//!
+//! Probabilities, neighbourhood tables and the colour cache last as long as
+//! the stream (until the next key packet), so each packet starts from what
+//! the ones before it learned.
+
+use crate::rc::{Coder, PROB_INIT, tree};
+
+pub(crate) const TILE: usize = 64;
+pub(crate) const TILE_PX: usize = TILE * TILE;
+
+pub(crate) const MODE_SOLID: u32 = 0;
+/// Mode 1 is not used (it was a per-tile palette, before the colour cache).
+pub(crate) const MODE_PIXELS: u32 = 2;
+pub(crate) const MODE_RAW: u32 = 3;
+
+/// Every adaptive probability of a stream. It lives as long as the stream
+/// (until the next key packet), so each packet starts from what the ones
+/// before it learned.
+#[derive(Clone)]
+pub(crate) struct Model {
+    pub changed: [u16; 4],
+    pub is_copy: [u16; 2],
+    pub is_cached: [u16; 2],
+    pub dy_same: [u16; 2],
+    pub slot_next: [u16; 2],
+    pub slot_class: [u16; 16],
+    pub mode: [u16; 4],
+    pub solid_same: [u16; 2],
+    pub color: [[u16; 256]; 3],
+    pub cc_hit: [u16; 4],
+    pub cc_idx: [u16; 1 << CC_BITS],
+    pub eq: [[u16; 256]; 6],
+    pub tc_class: [[u16; 16]; 81],
+    pub tc_mant: [[[u16; 8]; 9]; 3],
+}
+
+impl Model {
+    pub(crate) fn new() -> Model {
+        Model {
+            changed: [PROB_INIT; 4],
+            is_copy: [PROB_INIT; 2],
+            is_cached: [PROB_INIT; 2],
+            dy_same: [PROB_INIT; 2],
+            slot_next: [PROB_INIT; 2],
+            slot_class: [PROB_INIT; 16],
+            mode: [PROB_INIT; 4],
+            solid_same: [PROB_INIT; 2],
+            color: [[PROB_INIT; 256]; 3],
+            cc_hit: [PROB_INIT; 4],
+            cc_idx: [PROB_INIT; 1 << CC_BITS],
+            eq: [[PROB_INIT; 256]; 6],
+            tc_class: [[PROB_INIT; 16]; 81],
+            tc_mant: [[[PROB_INIT; 8]; 9]; 3],
+        }
+    }
+}
+
+const PRED_BITS: u32 = 18;
+const PRED_SIZE: usize = 1 << PRED_BITS;
+/// The colour cache: the last colour seen of each of 1024 hash buckets.
+const CC_BITS: u32 = 10;
+const CC_BASE: usize = 2 * PRED_SIZE;
+
+#[inline]
+fn cc_slot(p: u32) -> usize {
+    (p.wrapping_mul(0x1E35_A7BD) >> (32 - CC_BITS)) as usize
+}
+const NONE: u32 = 0xFF00_0000;
+const VALID: u32 = 1 << 26;
+
+/// Pixels seen after a neighbourhood, to predict the next pixel after the
+/// same neighbourhood: on a screen the same glyphs and icons come back all
+/// the time, at any position, and a pixel's neighbours then say what it is.
+/// Two tables, one keyed by four neighbours and one by six. Each entry is a
+/// colour and, in its top byte, how many times in a row it was right.
+pub(crate) struct Pred {
+    t: Vec<u32>,
+    /// Entries changed since `begin`, to put back on `undo`.
+    log: Vec<(u32, u32)>,
+}
+
+impl Pred {
+    pub(crate) fn new() -> Pred {
+        Pred {
+            t: vec![0; 2 * PRED_SIZE + (1 << CC_BITS)],
+            log: Vec::with_capacity(3 * TILE_PX),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.t.fill(0);
+        self.log.clear();
+    }
+
+    pub(crate) fn begin(&mut self) {
+        self.log.clear();
+    }
+
+    pub(crate) fn undo(&mut self) {
+        for &(i, v) in self.log.iter().rev() {
+            self.t[i as usize] = v;
+        }
+        self.log.clear();
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize, v: u32, log: bool) {
+        if log {
+            self.log.push((i as u32, self.t[i]));
+        }
+        self.t[i] = v;
+    }
+
+    #[inline]
+    fn learn(&mut self, i: usize, p: u32, log: bool) {
+        let old = self.t[i];
+        if log {
+            self.log.push((i as u32, old));
+        }
+        let conf = if old & 0xFF_FFFF == p && old != 0 {
+            ((old >> 24) + 1).min(3)
+        } else {
+            0
+        };
+        self.t[i] = p | conf << 24 | VALID;
+    }
+}
+
+#[inline]
+fn hkey(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let x = (a as u64 | (b as u64) << 32).wrapping_mul(K) ^ (c as u64 | (d as u64) << 32);
+    let x = x.wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (e as u64 | (f as u64) << 32);
+    x.wrapping_mul(K)
+}
+
+/// State a stream carries besides its probabilities.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Session {
+    pub last_solid: u32,
+    pub last_dy: i32,
+    pub last_slot: u32,
+}
+
+/// The tile data was not something an encoder writes.
+pub(crate) struct Bad;
+
+fn code_color<C: Coder>(c: &mut C, m: &mut Model, prev: u32, v: u32) -> u32 {
+    let mut out = 0;
+    for ch in 0..3 {
+        let sh = 16 - 8 * ch as u32;
+        let p = (prev >> sh) as u8;
+        let d = ((v >> sh) as u8).wrapping_sub(p);
+        let d = tree(c, &mut m.color[ch], 8, d as u32) as u8;
+        out |= (p.wrapping_add(d) as u32) << sh;
+    }
+    out
+}
+
+/// Codes a tile in `mode`. In the encoder `px` holds the pixels and `pal`
+/// the palette (for the palette mode); in the decoder both are filled in.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn code_tile<C: Coder>(
+    c: &mut C,
+    m: &mut Model,
+    pr: &mut Pred,
+    s: &mut Session,
+    px: &mut [u32],
+    w: usize,
+    h: usize,
+    mode: u32,
+) -> Result<u32, Bad> {
+    let px = &mut px[..w * h];
+    let mode = tree(c, &mut m.mode, 2, mode);
+    match mode {
+        MODE_SOLID => {
+            let same = c.bit(&mut m.solid_same[0], (px[0] == s.last_solid) as u32);
+            let v = if same == 1 {
+                s.last_solid
+            } else {
+                code_color(c, m, s.last_solid, px[0])
+            };
+            s.last_solid = v;
+            px.fill(v);
+        }
+        MODE_RAW => {
+            for p in px.iter_mut() {
+                *p = c.direct(*p, 24);
+            }
+        }
+        MODE_PIXELS => code_pixels(c, m, pr, px, w, h)?,
+        _ => return Err(Bad),
+    }
+    Ok(mode)
+}
+
+/// The neighbours of a pixel that are inside the tile.
+#[derive(Clone, Copy)]
+pub(crate) struct Near {
+    l: Option<u32>,
+    u: Option<u32>,
+    ul: Option<u32>,
+}
+
+#[inline]
+fn code_pixels<C: Coder>(
+    c: &mut C,
+    m: &mut Model,
+    pr: &mut Pred,
+    px: &mut [u32],
+    w: usize,
+    h: usize,
+) -> Result<(), Bad> {
+    // Only the encoder can be asked to undo a tile.
+    let log = C::ENCODER;
+    let mut last = 3usize;
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let get = |ok: bool, j: usize| if ok { px[j] } else { NONE };
+            let l = get(x > 0, i.wrapping_sub(1));
+            let u = get(y > 0, i.wrapping_sub(w));
+            let ul = get(x > 0 && y > 0, i.wrapping_sub(w + 1));
+            let ur = get(y > 0 && x + 1 < w, i.wrapping_sub(w).wrapping_add(1));
+            let ll = get(x > 1, i.wrapping_sub(2));
+            let uu = get(y > 1, i.wrapping_sub(2 * w));
+            let k4 = (hkey(l, u, ul, ur, 0, 0) >> (64 - PRED_BITS)) as usize;
+            let k6 = PRED_SIZE + (hkey(l, u, ul, ur, ll, uu) >> (64 - PRED_BITS)) as usize;
+            let (e4, e6) = (pr.t[k4], pr.t[k6]);
+            let p4 = if e4 & VALID != 0 {
+                e4 & 0xFF_FFFF
+            } else {
+                NONE
+            };
+            let p6 = if e6 & VALID != 0 {
+                e6 & 0xFF_FFFF
+            } else {
+                NONE
+            };
+            let conf = |e: u32| ((e >> 24) & 3) as usize;
+            let eq = |a: u32, b: u32| a != NONE && a == b;
+            let near = eq(l, u) as usize
+                | (eq(u, ur) as usize) << 1
+                | (eq(l, ul) as usize) << 2
+                | (eq(u, ul) as usize) << 3;
+            let sure6 = (p6 != NONE && conf(e6) > 0) as usize;
+            let nctx = |v: u32| near | (eq(v, p6) as usize) << 4 | sure6 << 5;
+            let pctx = |e: u32| conf(e) | (eq(p4, p6) as usize) << 2 | (eq(l, u) as usize) << 3;
+            let cands = [
+                (l, nctx(l)),
+                (u, nctx(u)),
+                (p6, pctx(e6)),
+                (p4, pctx(e4)),
+                (ur, nctx(ur)),
+                (ul, nctx(ul)),
+            ];
+            let p = px[i];
+            let mut found = NONE;
+            for k in 0..cands.len() {
+                let (v, ctx) = cands[k];
+                if v == NONE || cands[..k].iter().any(|c| c.0 == v) {
+                    continue;
+                }
+                if c.bit(&mut m.eq[k][ctx | last << 6], (p == v) as u32) == 1 {
+                    found = v;
+                    last = k.min(2);
+                    break;
+                }
+            }
+            let v = if found != NONE {
+                found
+            } else {
+                // A colour seen before, anywhere, costs its bucket; any
+                // other is predicted from the neighbours.
+                let slot = cc_slot(p);
+                let known = C::ENCODER && pr.t[CC_BASE + slot] == p | VALID;
+                let lctx = (last == 3) as usize | (sure6 << 1);
+                last = 3;
+                if c.bit(&mut m.cc_hit[lctx], known as u32) == 1 {
+                    let slot = tree(c, &mut m.cc_idx, CC_BITS, slot as u32) as usize;
+                    let e = pr.t[CC_BASE + slot];
+                    if e & VALID == 0 {
+                        return Err(Bad);
+                    }
+                    e & 0xFF_FFFF
+                } else {
+                    let near = Near {
+                        l: (l != NONE).then_some(l),
+                        u: (u != NONE).then_some(u),
+                        ul: (ul != NONE).then_some(ul),
+                    };
+                    let v = code_true(c, m, near, p)?;
+                    pr.set(CC_BASE + cc_slot(v), v | VALID, log);
+                    v
+                }
+            };
+            px[i] = v;
+            pr.learn(k4, v, log);
+            pr.learn(k6, v, log);
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn split(p: u32) -> [u8; 3] {
+    let r = (p >> 16) as u8;
+    let g = (p >> 8) as u8;
+    let b = p as u8;
+    [g, r.wrapping_sub(g), b.wrapping_sub(g)]
+}
+
+#[inline]
+fn med(a: u8, b: u8, c: u8) -> u8 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    if c >= hi {
+        lo
+    } else if c <= lo {
+        hi
+    } else {
+        (a as i32 + b as i32 - c as i32) as u8
+    }
+}
+
+#[inline]
+fn bucket(a: u32) -> usize {
+    match a {
+        0 => 0,
+        1..=2 => 1,
+        3..=6 => 2,
+        7..=14 => 3,
+        15..=30 => 4,
+        31..=62 => 5,
+        63..=126 => 6,
+        _ => 7,
+    }
+}
+
+/// Codes one pixel's colour as three residuals.
+fn code_true<C: Coder>(c: &mut C, m: &mut Model, n: Near, p: u32) -> Result<u32, Bad> {
+    let v = split(p);
+    let (l, u, ul) = (n.l.map(split), n.u.map(split), n.ul.map(split));
+    let mut out = [0u8; 3];
+    let mut gclass = 0usize;
+    for ch in 0..3 {
+        let (pred, act) = match (l, u, ul) {
+            (Some(l), Some(u), Some(ul)) => {
+                let d = |a: u8, b: u8| (a as i32 - b as i32).unsigned_abs();
+                (
+                    med(l[ch], u[ch], ul[ch]),
+                    bucket(d(l[ch], ul[ch]) + d(u[ch], ul[ch])),
+                )
+            }
+            (Some(l), _, _) => (l[ch], 8),
+            (_, Some(u), _) => (u[ch], 8),
+            _ => (0, 8),
+        };
+        let e = v[ch].wrapping_sub(pred) as i8 as i32;
+        let z = if e >= 0 {
+            (e * 2) as u32
+        } else {
+            (-e * 2 - 1) as u32
+        };
+        let ctx = if ch == 0 {
+            act
+        } else {
+            9 + (ch - 1) * 36 + act * 4 + gclass
+        };
+        let k = tree(c, &mut m.tc_class[ctx], 4, 32 - z.leading_zeros());
+        let z = match k {
+            0 => 0,
+            1 => 1,
+            2..=8 => {
+                let probs = &mut m.tc_mant[ch][k as usize];
+                let mut x = 0;
+                for b in (0..k - 1).rev() {
+                    x = (x << 1) | c.bit(&mut probs[b as usize], (z >> b) & 1);
+                }
+                (1 << (k - 1)) | x
+            }
+            _ => return Err(Bad),
+        };
+        if z > 255 {
+            return Err(Bad);
+        }
+        let e = if z & 1 == 0 {
+            (z / 2) as i32
+        } else {
+            -((z as i32 + 1) / 2)
+        };
+        out[ch] = pred.wrapping_add(e as u8);
+        if ch == 0 {
+            gclass = match z {
+                0 => 0,
+                1..=2 => 1,
+                3..=8 => 2,
+                _ => 3,
+            };
+        }
+    }
+    let g = out[0];
+    Ok((out[1].wrapping_add(g) as u32) << 16 | (g as u32) << 8 | out[2].wrapping_add(g) as u32)
+}
