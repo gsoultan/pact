@@ -109,7 +109,80 @@ fn sizes() {
                 ..EncoderConfig::default()
             },
         );
+        for cache_tiles in [0, 2048] {
+            check_stream(
+                &frames,
+                w,
+                h,
+                EncoderConfig {
+                    cache_tiles,
+                    fast: true,
+                    ..EncoderConfig::default()
+                },
+            );
+        }
     }
+}
+
+/// The fast mode is exact too: on scrolls by any distance, on a few changed
+/// rows, on new windows and on noise, with the window of old pixels sliding
+/// many times, and it never grows the packet buffer.
+#[test]
+fn fast_mode_is_exact() {
+    let (w, h) = (640, 480);
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    for i in 0..10 {
+        frames.push(draw(w, h, 9, i * 37));
+    }
+    // A few rows change, as when typing.
+    for i in 0..6 {
+        let mut f = frames.last().unwrap().clone();
+        let y = 100 + i * 3;
+        for x in 40..(300 + i * 20) {
+            let o = (y * w + x) * 4;
+            f[o] = (x * 7 + i) as u8;
+            f[o + 1] ^= 0x55;
+        }
+        frames.push(f);
+    }
+    // New windows, a scroll by more than a tile, by one row, and back.
+    frames.push(draw(w, h, 21, 0));
+    frames.push(draw(w, h, 22, 300));
+    frames.push(draw(w, h, 22, 301));
+    frames.push(draw(w, h, 22, 100));
+    frames.push(draw(w, h, 9, 0));
+    // Noise, which no match helps with.
+    let mut r = Rng(5);
+    frames.push((0..w * h * 4).map(|_| r.next() as u8).collect());
+    for i in 0..12 {
+        frames.push(draw(w, h, 30 + i as u64, i * 5));
+    }
+    let fast = EncoderConfig {
+        fast: true,
+        ..EncoderConfig::default()
+    };
+    let small = check_stream(&frames, w, h, EncoderConfig::default());
+    let big = check_stream(&frames, w, h, fast);
+    assert!(big > small, "the fast mode trades size for time");
+    check_stream(
+        &frames,
+        w,
+        h,
+        EncoderConfig {
+            scroll: false,
+            cache_tiles: 0,
+            ..fast
+        },
+    );
+    // Scrolled rows are found in the screen the viewer had.
+    let mut enc = Encoder::new(fast);
+    let mut out = Vec::new();
+    let mut moved = 0;
+    for f in &frames[..10] {
+        let frame = Frame::new(f, w as u32, h as u32, w * 4, PixelFormat::Bgrx);
+        moved += enc.encode(&frame, &mut out).unwrap().moved;
+    }
+    assert!(moved > 0, "no tile took rows from a scroll");
 }
 
 #[test]
@@ -261,9 +334,18 @@ fn damaged_packets_do_not_panic() {
     let frames: Vec<_> = (0..4)
         .map(|i| draw(w, h, 1 + (i % 2), i as usize * 13))
         .collect();
-    let mut enc = Encoder::new(EncoderConfig::default());
+    for fast in [false, true] {
+        damage(&frames, w, h, fast);
+    }
+}
+
+fn damage(frames: &[Vec<u8>], w: usize, h: usize, fast: bool) {
+    let mut enc = Encoder::new(EncoderConfig {
+        fast,
+        ..EncoderConfig::default()
+    });
     let mut packets = Vec::new();
-    for f in &frames {
+    for f in frames {
         let mut out = Vec::new();
         enc.encode(
             &Frame::new(f, w as u32, h as u32, w * 4, PixelFormat::Bgrx),
@@ -294,5 +376,37 @@ fn damaged_packets_do_not_panic() {
             }
             let _ = dec.decode(&p);
         }
+    }
+}
+
+/// Small screens made of a few repeating bytes, as the fuzzer makes them:
+/// every mix of options comes out exact.
+#[test]
+fn random_small_screens() {
+    let mut r = Rng(2024);
+    for round in 0..400 {
+        let w = 1 + r.next() as usize % 150;
+        let h = 1 + r.next() as usize % 150;
+        let seed: Vec<u8> = (0..1 + r.next() as usize % 600)
+            .map(|_| (r.next() % [2, 7, 256][round % 3]) as u8)
+            .collect();
+        let frames: Vec<Vec<u8>> = (0..5)
+            .map(|k| {
+                (0..w * h * 4)
+                    .map(|i| seed[(i + k * 7 * (round % 4)) % seed.len()])
+                    .collect()
+            })
+            .collect();
+        check_stream(
+            &frames,
+            w,
+            h,
+            EncoderConfig {
+                cache_tiles: [0, 1, 16, 2048][round % 4],
+                scroll: round % 5 != 0,
+                fast: round % 2 == 0,
+                ..EncoderConfig::default()
+            },
+        );
     }
 }

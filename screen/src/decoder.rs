@@ -1,6 +1,9 @@
 use crate::rc::{Coder, RcDec, tree};
 use crate::tile::{self, MODE_PIXELS, MODE_RAW, Model, Pred, Session, TILE, TILE_PX};
-use crate::{Error, FLAG_COPY, FLAG_KEY, KEY_HEADER, MAX_CACHE_TILES, VERSION, check_size};
+use crate::{
+    Error, FLAG_COPY, FLAG_KEY, FLAG_OLD, FLAG_SIDE, KEY_HEADER, MAX_CACHE_TILES, VERSION,
+    check_size,
+};
 
 /// What one packet changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,17 +100,18 @@ impl Decoder {
 
     fn decode_inner(&mut self, packet: &[u8]) -> Result<DecodeInfo, Error> {
         let (&flags, rest) = packet.split_first().ok_or(Error::Corrupt)?;
-        if flags & !(FLAG_KEY | FLAG_COPY) != 0 {
+        if flags & !(FLAG_KEY | FLAG_COPY | FLAG_OLD | FLAG_SIDE) != 0 {
             return Err(Error::Corrupt);
         }
         let key = flags & FLAG_KEY != 0;
         let has_copy = flags & FLAG_COPY != 0;
+        let has_old = flags & FLAG_OLD != 0;
         let mut info = DecodeInfo {
             key,
             ..DecodeInfo::default()
         };
         let body = if key {
-            if rest.len() < KEY_HEADER || rest[0] != VERSION || has_copy {
+            if rest.len() < KEY_HEADER || rest[0] != VERSION || has_copy || has_old {
                 return Err(Error::Corrupt);
             }
             let w = u16::from_le_bytes([rest[1], rest[2]]) as u32;
@@ -124,7 +128,7 @@ impl Decoder {
             }
             rest
         };
-        if has_copy {
+        if has_copy || has_old {
             if self.prev.len() != self.fb.len() {
                 self.prev = vec![0; self.fb.len()];
             }
@@ -133,7 +137,15 @@ impl Decoder {
         self.ready = true;
 
         let n = self.cache_dims.len() as u32;
-        let mut rc = RcDec::new(body);
+        let (body, side) = if flags & FLAG_SIDE != 0 {
+            let at = body.len().checked_sub(4).ok_or(Error::Corrupt)?;
+            let n = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
+            let from = at.checked_sub(n as usize).ok_or(Error::Corrupt)?;
+            (&body[..from], &body[from..at])
+        } else {
+            (body, &body[..0])
+        };
+        let mut rc = RcDec::new(body, side);
         let m = &mut *self.model;
         for i in 0..self.cols * self.rows {
             let (c, ty) = (i % self.cols, i / self.cols);
@@ -201,7 +213,8 @@ impl Decoder {
                     tile::code_mv(&mut rc, m, &mut self.sess, None).map_err(|_| Error::Corrupt)?
                 };
                 if let Some(v) = mv {
-                    let (fw, fh, fb) = (self.width, self.height, &self.fb);
+                    let (fw, fh) = (self.width, self.height);
+                    let fb = if has_old { &self.prev } else { &self.fb };
                     let at = |x: usize, y: usize| {
                         let o = (y * fw + x) * 4;
                         (fb[o] as u32) << 16 | (fb[o + 1] as u32) << 8 | fb[o + 2] as u32
