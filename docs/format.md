@@ -21,7 +21,7 @@ change before v1.0.
 |----------|------|----------------------------------------------------|
 | type     | 1    | `0` raw, `1` lz, `2` bwt                           |
 | raw len  | 4    | bytes this block expands to, at most 1<<blocklog   |
-| body len | 4    | bytes of body; equals raw len for a raw block      |
+| body len | 4    | bytes of body; equals raw len for a raw block, and is less than raw len for an lz or bwt block |
 | body     | ...  | raw bytes, an lz body or a bwt body                |
 | crc      | 4    | CRC-32C (Castagnoli) of the raw bytes, if flagged  |
 

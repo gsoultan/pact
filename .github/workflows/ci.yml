@@ -22,5 +22,6 @@ jobs:
       - run: cargo install cargo-fuzz --locked
       - run: cargo fuzz run decompress -- -max_total_time=60
       - run: cargo fuzz run round_trip -- -max_total_time=60
+      - run: cargo fuzz run stream -- -max_total_time=60
       - run: cargo fuzz run screen_decode -- -max_total_time=60
       - run: cargo fuzz run screen_round_trip -- -max_total_time=60
