@@ -61,13 +61,16 @@ pub(crate) struct Model {
     pub color: [[u16; 256]; 3],
     pub cc_hit: [u16; 4],
     pub cc_idx: [u16; 1 << CC_BITS],
-    pub eq: [[u16; 256]; 8],
+    pub eq: [[u16; 256]; 6],
     pub mv_has: [u16; 2],
     pub mv_same: [u16; 2],
     pub mv_val: [[u16; 16]; 2],
     pub pic: PicModel,
     pub tc_class: [[u16; 16]; 90],
     pub plain: [u16; 1],
+    pub use_old: [u16; 1],
+    pub row: [[u16; 4]; 3],
+    pub flat: [u16; 12],
     pub tc_mant: [[[u16; 8]; 9]; 3],
 }
 
@@ -86,13 +89,16 @@ impl Model {
             color: [[PROB_INIT; 256]; 3],
             cc_hit: [PROB_INIT; 4],
             cc_idx: [PROB_INIT; 1 << CC_BITS],
-            eq: [[PROB_INIT; 256]; 8],
+            eq: [[PROB_INIT; 256]; 6],
             mv_has: [PROB_INIT; 2],
             mv_same: [PROB_INIT; 2],
             mv_val: [[PROB_INIT; 16]; 2],
             pic: PicModel::new(),
             tc_class: [[PROB_INIT; 16]; 90],
             plain: [PROB_INIT; 1],
+            use_old: [PROB_INIT; 1],
+            row: [[PROB_INIT; 4]; 3],
+            flat: [PROB_INIT; 12],
             tc_mant: [[[PROB_INIT; 8]; 9]; 3],
         }
     }
@@ -256,6 +262,16 @@ pub(crate) fn code_tile<C: Coder>(
             if c.bit(&mut m.plain[0], s.plain as u32) == 1 {
                 code_plain(c, m, px, w, h)?
             } else {
+                // Whether the old pixels are worth guessing from: not when
+                // the tile now shows something else altogether.
+                let prev = match prev {
+                    Some(pv) => {
+                        let alike = C::ENCODER
+                            && px.iter().zip(pv).filter(|(a, b)| a == b).count() * 8 >= px.len();
+                        (c.bit(&mut m.use_old[0], alike as u32) == 1).then_some(pv)
+                    }
+                    None => None,
+                };
                 code_pixels(c, m, pr, px, prev, moved, w, h)?
             }
         }
@@ -275,6 +291,8 @@ pub(crate) struct Near {
     mv: Option<u32>,
 }
 
+// The last guess of a pixel has no later guess to tell what it was.
+#[allow(unused_assignments)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn code_pixels<C: Coder>(
@@ -290,7 +308,47 @@ fn code_pixels<C: Coder>(
     // Only the encoder can be asked to undo a tile.
     let log = C::ENCODER;
     let mut last = 3usize;
+    // What the last row was: 0 coded, 1 the old row, 2 the moved row, 3 the
+    // row above.
+    let mut rsym = 0usize;
     for y in 0..h {
+        // A whole row that is what the viewer had there, or had at the
+        // motion vector, or has just above, costs one bit.
+        let row = y * w..(y + 1) * w;
+        let mut sym = 0;
+        if let Some(pv) = prev {
+            if c.bit(
+                &mut m.row[0][rsym],
+                (px[row.clone()] == pv[row.clone()]) as u32,
+            ) == 1
+            {
+                px[row.clone()].copy_from_slice(&pv[row.clone()]);
+                sym = 1;
+            }
+        }
+        if let (0, Some(mv)) = (sym, moved) {
+            let ok = C::ENCODER && px[row.clone()] == mv[row.clone()];
+            if c.bit(&mut m.row[1][rsym], ok as u32) == 1 {
+                if mv[row.clone()].contains(&NONE) {
+                    return Err(Bad);
+                }
+                px[row.clone()].copy_from_slice(&mv[row.clone()]);
+                sym = 2;
+            }
+        }
+        if sym == 0 && y > 0 {
+            let (up, cur) = px[(y - 1) * w..(y + 1) * w].split_at_mut(w);
+            if c.bit(&mut m.row[2][rsym], (C::ENCODER && up == cur) as u32) == 1 {
+                cur.copy_from_slice(up);
+                sym = 3;
+            }
+        }
+        rsym = sym;
+        if sym != 0 {
+            last = 3;
+            continue;
+        }
+        let mut fl = 0usize;
         for x in 0..w {
             let i = y * w + x;
             let get = |ok: bool, j: usize| if ok { px[j] } else { NONE };
@@ -298,6 +356,22 @@ fn code_pixels<C: Coder>(
             let u = get(y > 0, i.wrapping_sub(w));
             let ul = get(x > 0 && y > 0, i.wrapping_sub(w + 1));
             let ur = get(y > 0 && x + 1 < w, i.wrapping_sub(w).wrapping_add(1));
+            // In the middle of one colour the pixel is nearly always that
+            // colour again: one bit, and nothing to look up or learn.
+            let flat = l != NONE && l == u && l == ul && (ur == l || ur == NONE);
+            if flat {
+                let tl = prev.is_some_and(|pv| pv[i] == l) as usize;
+                let ml = moved.is_some_and(|mv| mv[i] == l) as usize;
+                if c.bit(&mut m.flat[tl | ml << 1 | fl << 2], (px[i] == l) as u32) == 1 {
+                    px[i] = l;
+                    fl = 1;
+                    last = 2;
+                    continue;
+                }
+                fl = 2;
+            } else {
+                fl = 0;
+            }
             let ll = get(x > 1, i.wrapping_sub(2));
             let uu = get(y > 1, i.wrapping_sub(2 * w));
             let k4 = (hkey(l, u, ul, ur, 0, 0) >> (64 - PRED_BITS)) as usize;
@@ -315,67 +389,66 @@ fn code_pixels<C: Coder>(
             };
             let conf = |e: u32| ((e >> 24) & 3) as usize;
             let eq = |a: u32, b: u32| a != NONE && a == b;
-            let near = eq(l, u) as usize
-                | (eq(u, ur) as usize) << 1
-                | (eq(l, ul) as usize) << 2
-                | (eq(u, ul) as usize) << 3;
-            let sure6 = (p6 != NONE && conf(e6) > 0) as usize;
-            let nctx = |v: u32| near | (eq(v, p6) as usize) << 4 | sure6 << 5;
-            let pctx = |e: u32| conf(e) | (eq(p4, p6) as usize) << 2 | (eq(l, u) as usize) << 3;
-            // What the viewer showed here before, and whether the pixels
-            // around it are still what they were.
-            let (t, tctx) = match prev {
-                Some(pv) => {
-                    let same = |ok: bool, j: usize| ok && px[j] == pv[j];
-                    let c = same(x > 0, i.wrapping_sub(1)) as usize
-                        | (same(y > 0, i.wrapping_sub(w)) as usize) << 1
-                        | (same(y > 0 && x + 1 < w, i.wrapping_sub(w).wrapping_add(1)) as usize)
-                            << 2
-                        | (eq(pv[i], l) as usize) << 3
-                        | (eq(pv[i], u) as usize) << 4
-                        | (eq(pv[i], p6) as usize) << 5;
-                    (pv[i], c)
-                }
-                None => (NONE, 0),
-            };
-            // What the viewer showed at the tile's motion vector.
-            let (mvp, mctx) = match moved {
-                Some(mv) => {
-                    let same = |ok: bool, j: usize| ok && px[j] == mv[j];
-                    let c = same(x > 0, i.wrapping_sub(1)) as usize
-                        | (same(y > 0, i.wrapping_sub(w)) as usize) << 1
-                        | (same(y > 0 && x + 1 < w, i.wrapping_sub(w).wrapping_add(1)) as usize)
-                            << 2
-                        | (eq(mv[i], t) as usize) << 3
-                        | (eq(mv[i], l) as usize) << 4
-                        | (eq(mv[i], u) as usize) << 5;
-                    (mv[i], c)
-                }
-                None => (NONE, 0),
-            };
-            let cands = [
-                (mvp, mctx),
-                (t, tctx),
-                (l, nctx(l)),
-                (u, nctx(u)),
-                (p6, pctx(e6)),
-                (p4, pctx(e4)),
-                (ur, nctx(ur)),
-                (ul, nctx(ul)),
-            ];
             let p = px[i];
-            let mut found = NONE;
-            for k in 0..cands.len() {
-                let (v, ctx) = cands[k];
-                if v == NONE || cands[..k].iter().any(|c| c.0 == v) {
-                    continue;
+            let t = prev.map_or(NONE, |pv| pv[i]);
+            let mvp = moved.map_or(NONE, |mv| mv[i]);
+            let sure6 = (p6 != NONE && conf(e6) > 0) as usize;
+            // The guesses in turn; each one's context is worked out only
+            // if the ones before it were wrong.
+            let found = 'found: {
+                let mut seen = [NONE; 8];
+                let mut ns = 0;
+                macro_rules! guess {
+                    ($k:expr, $v:expr, $ctx:expr) => {{
+                        let v: u32 = $v;
+                        if v != NONE && !(flat && v == l) && !seen[..ns].contains(&v) {
+                            let ctx: usize = $ctx;
+                            if c.bit(&mut m.eq[$k][ctx | last << 6], (p == v) as u32) == 1 {
+                                last = ($k as usize).min(2);
+                                break 'found v;
+                            }
+                            seen[ns] = v;
+                            ns += 1;
+                        }
+                    }};
                 }
-                if c.bit(&mut m.eq[k][ctx | last << 6], (p == v) as u32) == 1 {
-                    found = v;
-                    last = k.min(2);
-                    break;
-                }
-            }
+                // What the viewer showed at the tile's motion vector, and
+                // whether the pixels around it are still what they were.
+                guess!(0, mvp, {
+                    let mv = moved.unwrap_or(&[]);
+                    let same = |ok: bool, j: usize| ok && px[j] == mv[j];
+                    same(x > 0, i.wrapping_sub(1)) as usize
+                        | (same(y > 0, i.wrapping_sub(w)) as usize) << 1
+                        | (same(y > 0 && x + 1 < w, i.wrapping_sub(w).wrapping_add(1)) as usize)
+                            << 2
+                        | (eq(mvp, t) as usize) << 3
+                        | (eq(mvp, l) as usize) << 4
+                        | (eq(mvp, u) as usize) << 5
+                });
+                // What the viewer showed here before.
+                guess!(1, t, {
+                    let pv = prev.unwrap_or(&[]);
+                    let same = |ok: bool, j: usize| ok && px[j] == pv[j];
+                    same(x > 0, i.wrapping_sub(1)) as usize
+                        | (same(y > 0, i.wrapping_sub(w)) as usize) << 1
+                        | (same(y > 0 && x + 1 < w, i.wrapping_sub(w).wrapping_add(1)) as usize)
+                            << 2
+                        | (eq(t, l) as usize) << 3
+                        | (eq(t, u) as usize) << 4
+                        | (eq(t, p6) as usize) << 5
+                });
+                let near = eq(l, u) as usize
+                    | (eq(u, ur) as usize) << 1
+                    | (eq(l, ul) as usize) << 2
+                    | (eq(u, ul) as usize) << 3;
+                let nctx = |v: u32| near | (eq(v, p6) as usize) << 4 | sure6 << 5;
+                let pctx = |e: u32| conf(e) | (eq(p4, p6) as usize) << 2 | (eq(l, u) as usize) << 3;
+                guess!(4, p6, pctx(e6));
+                guess!(2, l, nctx(l));
+                guess!(3, u, nctx(u));
+                guess!(5, p4, pctx(e4));
+                NONE
+            };
             let v = if found != NONE {
                 found
             } else {
@@ -588,16 +661,18 @@ pub(crate) fn fetch(
     mv: (i32, i32),
     out: &mut [u32],
 ) {
+    out[..w * h].fill(NONE);
+    // The columns of the block that fall on the screen.
+    let c0 = (-(x0 as i64 + mv.0 as i64)).clamp(0, w as i64) as usize;
+    let c1 = (width as i64 - (x0 as i64 + mv.0 as i64)).clamp(0, w as i64) as usize;
     for r in 0..h {
         let y = (y0 + r) as i64 + mv.1 as i64;
-        let row_in = y >= 0 && (y as usize) < height;
-        for col in 0..w {
-            let x = (x0 + col) as i64 + mv.0 as i64;
-            out[r * w + col] = if row_in && x >= 0 && (x as usize) < width {
-                at(x as usize, y as usize)
-            } else {
-                NONE
-            };
+        if y < 0 || y >= height as i64 {
+            continue;
+        }
+        for col in c0..c1 {
+            let x = (x0 as i64 + col as i64 + mv.0 as i64) as usize;
+            out[r * w + col] = at(x, y as usize);
         }
     }
 }
