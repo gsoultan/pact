@@ -1,15 +1,19 @@
 # pact-screen
 
-Lossless compression for screen sharing, made for Argus. Each captured frame
+Compression for screen sharing, made for Argus. Each captured frame
 becomes one packet at once, with no lookahead and no buffering, and the
 viewer gets back exactly the pixels that were on the screen: text stays as
 sharp as it was, nothing is smoothed, and a recording shows what was there.
+Photos and video on the screen can optionally be sent lossily, while text
+stays exact.
 
-On five recorded full HD sessions it sends **27 times fewer bytes than zstd
-level 3** on the same frames (31 times by geometric mean), **5 times fewer
-than what Argus sends for exact pixels today** even after zstd, and 1,014
-times fewer than the raw pixels, encoding a frame in 6.6 ms on one core on
-average. Once warmed up it allocates nothing, and it has no `unsafe` code.
+On five recorded full HD sessions it sends **32 times fewer bytes than zstd
+level 3** on the same frames (38 times by geometric mean), **6 times fewer
+than what Argus sends for exact pixels today** even after zstd, 4.4 times
+fewer than SVT-AV1's lossy screen-content mode while staying lossless, and
+1,184 times fewer than the raw pixels, encoding a frame in 12.8 ms on one
+core on average. Once warmed up it allocates nothing, and it has no `unsafe`
+code.
 
 ```rust
 use pact_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat};
@@ -51,6 +55,18 @@ cheapest of:
    as a prediction residual. A tile never costs more than its raw pixels plus
    a few bytes.
 
+   A changed tile is also predicted from what the viewer showed there
+   before, and, when its content moved (a chart sliding sideways, a window
+   dragged, a terminal scrolling by a line), from where it moved from: the
+   encoder searches up to 128 pixels each way for the shift that explains the
+   tile's changed pixels and sends that vector with the tile.
+5. **A picture**, only when `EncoderConfig::picture_quality` is set: a tile
+   that looks like a photo or video (most pixels unlike their neighbours,
+   hundreds of colours) is sent as 8x8 DCT blocks in YCbCr 4:2:0, like a JPEG
+   at that quality. Text, icons and lines never are. With
+   `sharpen_after`, a picture that has held still that many frames is sent
+   again exactly.
+
 All the learning carries over from packet to packet until the next key
 packet, so the hundredth frame of a session is cheaper than the first. The
 packet format is described in `src/lib.rs`.
@@ -60,7 +76,7 @@ packet format is described in `src/lib.rs`.
 Five sessions recorded at 1920x1080 in Chromium (`bench/corpus.js`):
 typing in a code editor, scrolling a document 48 pixels at a time,
 build output scrolling in a terminal, switching between those three windows,
-and a dashboard with a picture, live charts and counters. 285 frames.
+and a dashboard with a picture, live charts and counters. 265 frames.
 Every codec gets the same frames in the same order. Ratios are against the
 raw 24-bit pixels; higher is better. Encode time is CPU time per frame on one
 core of the benchmark machine (ffmpeg codecs: total CPU across their threads,
@@ -68,42 +84,43 @@ less the time to read the PNG frames).
 
 | codec | typing | scroll | terminal | switching | dashboard | all | quality | encode ms/frame |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
-| **pact-screen** | 8,707x | 2,737x | 1,582x | 524x | 368x | 1,014x | lossless | 6.6 |
-| pact-screen no cache | 8,679x | 2,717x | 967x | 243x | 360x | 685x | lossless | 9.8 |
-| argus today (tiles + RLE + moves) | 1,061x | 251x | 29x | 15x | 107x | 46x | lossless | 15.8 |
-| argus today + zstd-3 | 1,870x | 486x | 192x | 74x | 162x | 200x | lossless | 16.1 |
-| zstd-1 per frame | 61x | 41x | 40x | 45x | 9x | 28x | lossless | 3.0 |
-| zstd-3 per frame | 77x | 51x | 96x | 70x | 10x | 37x | lossless | 3.5 |
-| zstd-19 per frame | 104x | 71x | 142x | 98x | 13x | 49x | lossless | 306.0 |
-| lz4 per frame | 31x | 20x | 12x | 18x | 7x | 15x | lossless | 3.5 |
-| pact-3 per frame | 73x | 49x | 84x | 66x | 10x | 36x | lossless | 4.4 |
+| **pact-screen** | 9,495x | 2,811x | 3,277x | 612x | 384x | 1,184x | lossless | 12.8 |
+| pact-screen no cache | 9,461x | 2,797x | 2,507x | 234x | 379x | 758x | lossless | 19.4 |
+| pact-screen pictures q85 | 9,495x | 2,811x | 3,277x | 612x | 623x | 1,443x | lossy pictures (51.1 dB), rest exact | 11.2 |
+| pact-screen pictures q70 | 9,495x | 2,811x | 3,277x | 612x | 636x | 1,453x | lossy pictures (48.5 dB), rest exact | 11.2 |
+| pact-screen pictures q85 then exact after 10 still frames | 9,495x | 2,811x | 3,277x | 612x | 365x | 1,157x | lossy pictures (57.1 dB), rest exact | 12.2 |
+| argus today (tiles + RLE + moves) | 1,061x | 251x | 29x | 15x | 107x | 46x | lossless | 16.6 |
+| argus today + zstd-3 | 1,870x | 486x | 192x | 74x | 162x | 200x | lossless | 16.9 |
+| zstd-1 per frame | 61x | 41x | 40x | 45x | 9x | 28x | lossless | 3.1 |
+| zstd-3 per frame | 77x | 51x | 96x | 70x | 10x | 37x | lossless | 3.9 |
+| zstd-19 per frame | 104x | 71x | 142x | 98x | 13x | 49x | lossless | 305.3 |
+| lz4 per frame | 31x | 20x | 12x | 18x | 7x | 15x | lossless | 3.1 |
+| pact-3 per frame | 73x | 49x | 84x | 66x | 10x | 36x | lossless | 4.6 |
 | zstd-3 on frame XOR previous | 2,846x | 21x | 50x | 25x | 127x | 42x | lossless | 4.0 |
 | png (each frame) | 43x | 26x | 16x | 24x | 10x | 20x | lossless | 41.0 |
 | qoi (each frame) | 33x | 17x | 10x | 16x | 11x | 15x | lossless | 16.6 |
 | webp (each frame) | 135x | 87x | 158x | 120x | 30x | 82x | lossless | 159.3 |
 | zmbv (DOSBox screen codec) | 803x | 25x | 20x | 17x | 120x | 31x | lossless | 1171.6 |
-| ffv1 | 43x | 21x | 18x | 23x | 23x | 23x | lossless | 48.4 |
 | h264 lossless rgb (x264 ultrafast) | 401x | 16x | 12x | 7x | 159x | 17x | lossless | 14.5 |
 | h264 lossless rgb (x264 veryslow) | 1,348x | 269x | 319x | 16x | 394x | 77x | lossless | 135.1 |
 | vp9 lossless (realtime) | 243x | 8x | 12x | 9x | 83x | 15x | lossless | 92.8 |
+| ffv1 | 43x | 21x | 18x | 23x | 23x | 23x | lossless | 48.4 |
 | h264 crf23 zerolatency (lossy) | 4,290x | 151x | 150x | 76x | 1,389x | 185x | lossy, 32.5 dB to 44.1 dB PSNR | 26.4 |
 | h264 crf18 444 zerolatency (lossy) | 3,437x | 109x | 100x | 54x | 998x | 130x | lossy, 37.4 dB to 48.0 dB PSNR | 33.6 |
 | h265 crf28 ultrafast (lossy) | 2,274x | 72x | 163x | 81x | 1,081x | 146x | lossy, 29.1 dB to 42.5 dB PSNR | 72.1 |
 | vp9 realtime crf32 (lossy) | 3,786x | 58x | 67x | 45x | 1,261x | 89x | lossy, 35.3 dB to 44.8 dB PSNR | 39.9 |
 | av1 svt preset10 crf35 screen tools (lossy) | 7,360x | 1,074x | 1,799x | 52x | 2,935x | 270x | lossy, 35.6 dB to 49.2 dB PSNR | 104.7 |
-pact-screen against the others, as how many times more bytes they send:
 
 | pact-screen is smaller than | typing | scroll | terminal | switching | dashboard | all bytes | geometric mean |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| zstd-3 per frame | 113.1x | 53.5x | 16.5x | 7.5x | 36.2x | 27.4x | 30.7x |
-| zstd-19 per frame | 83.9x | 38.6x | 11.2x | 5.3x | 28.6x | 20.7x | 22.3x |
-| argus today (tiles + RLE + moves) | 8.2x | 10.9x | 54.0x | 35.0x | 3.4x | 21.9x | 14.2x |
-| argus today + zstd-3 | 4.7x | 5.6x | 8.3x | 7.1x | 2.3x | 5.1x | 5.1x |
-| webp (each frame) | 64.5x | 31.4x | 10.0x | 4.4x | 12.4x | 12.4x | 16.2x |
-| h264 lossless rgb (x264 veryslow) | 6.5x | 10.2x | 5.0x | 33.4x | 0.9x | 13.1x | 6.3x |
-| h264 crf23 zerolatency (lossy) | 2.0x | 18.1x | 10.6x | 6.9x | 0.3x | 5.5x | 3.7x |
-| av1 svt preset10 crf35 screen tools (lossy) | 1.2x | 2.5x | 0.9x | 10.1x | 0.1x | 3.7x | 1.3x |
-What the table says:
+| zstd-3 per frame | 123.4x | 55.0x | 34.2x | 8.8x | 37.8x | 32.0x | 37.7x |
+| zstd-19 per frame | 91.5x | 39.7x | 23.1x | 6.3x | 29.9x | 24.2x | 27.5x |
+| argus today (tiles + RLE + moves) | 8.9x | 11.2x | 111.1x | 40.9x | 3.6x | 25.5x | 17.5x |
+| argus today + zstd-3 | 5.1x | 5.8x | 17.1x | 8.3x | 2.4x | 5.9x | 6.3x |
+| webp (each frame) | 70.4x | 32.3x | 20.8x | 5.1x | 12.9x | 14.5x | 19.9x |
+| h264 lossless rgb (x264 veryslow) | 7.0x | 10.5x | 10.3x | 39.1x | 1.0x | 15.3x | 7.8x |
+| h264 crf23 zerolatency (lossy) | 2.2x | 18.6x | 21.9x | 8.0x | 0.3x | 6.4x | 4.6x |
+| av1 svt preset10 crf35 screen tools (lossy) | 1.3x | 2.6x | 1.8x | 11.8x | 0.1x | 4.4x | 1.6x |
 
 - Against **general compressors** on whole frames (zstd, LZ4, pact itself),
   pact-screen is 7 to 113 times smaller depending on the session, and 27
@@ -113,40 +130,45 @@ What the table says:
   changes and pact-screen sends almost nothing.
 - Against **what Argus sends today** for exact pixels (changed tiles as RDP
   interleaved RLE, scrolls as moves; modelled generously in the benchmark),
-  it is 3.4 to 54 times smaller (22 times overall), and 2.3 to 8.3 times
-  smaller (5 times overall) when Argus's packets are compressed again with
+  it is 3.6 to 111 times smaller (26 times overall), and 2.4 to 17 times
+  smaller (6 times overall) when Argus's packets are compressed again with
   zstd.
 - Against **lossless image and video codecs** (PNG, QOI, WebP, FFV1, ZMBV,
-  lossless H.264 and VP9) it is 12 to 68 times smaller overall. The one
-  place one comes close is the dashboard, where x264's slowest lossless preset is
-  10% smaller, at fifteen times the CPU.
+  lossless H.264 and VP9) it is 14 to 79 times smaller overall. The one
+  place one comes close is the dashboard, where x264's slowest lossless
+  preset ties, at ten times the CPU.
 - Against **lossy video codecs** set up for real-time screen sharing,
-  pact-screen is 5 to 11 times smaller than H.264, H.265 and VP9 overall,
-  and 3.7 times smaller than SVT-AV1 with its screen content tools (1.3
-  times by geometric mean; AV1 wins on the dashboard and nearly ties on the
-  terminal), while spending a sixteenth of AV1's CPU and losing nothing: those codecs reach 30 to 49 dB PSNR, which
-  shows as soft or smeared text. Where lossy video does win is moving
-  pictures: on the dashboard's photo and redrawn charts AV1 is ten times
-  smaller. That is why Argus already sends motion as H.264 and settles on
-  exact pixels when it stops; pact-screen is meant to replace the exact
-  pixels, not the video.
+  pact-screen is 6 to 13 times smaller than H.264, H.265 and VP9 overall,
+  and 4.4 times smaller than SVT-AV1 with its screen content tools, smaller
+  on four of the five sessions, while spending an eighth of AV1's CPU and
+  losing nothing: those codecs reach 30 to 49 dB PSNR, which shows as soft
+  or smeared text.
+- Where lossy video still wins is the **dashboard**: AV1 sends it in 85 KB.
+  pact-screen sends 649 KB exactly, or 391 KB with lossy pictures at quality
+  70 (48.5 dB). The rest is the live chart, redrawn a fraction of a pixel to
+  the side every frame, which an exact coder has to spell out each time and
+  which looks worse, not smaller, as JPEG-style blocks. Sending such regions
+  as video, as Argus already does for motion, remains the better tool there.
 
-Decoding takes 0.7 to 12 ms a frame. The worst single frame to encode is the
-first (a key packet with every tile): 21 to 71 ms for full HD.
+Decoding takes 1.2 to 20 ms a frame. The worst single frame to encode is the
+first (a key packet with every tile): 32 to 84 ms for full HD.
 
 Reproduce:
 
 ```sh
 cd screen/bench
 node corpus.js /tmp/corpus some-source-file.rs some-readme.md
-cargo run --release -- /tmp/corpus > results/rust.csv
+cargo run --release -- /tmp/corpus > results/rust.csv 2> results/bench.log
 ./ffmpeg.sh /tmp/corpus > results/ffmpeg.csv
+python3 tables.py  # results/table.md and results/adv.md
 ```
 
 ## Guarantees and limits
 
-- **Lossless**: every benchmark frame is checked pixel by pixel after
-  decoding.
+- **Lossless** unless `picture_quality` is set, and then only for picture
+  tiles: every benchmark frame is checked pixel by pixel after decoding, and
+  `tests/lossy.rs` checks that text stays exact and settled pictures come
+  back exact.
 - **No allocation** once the first frame of a size is done and the buffer
   passed to `encode` has `max_packet_len` of capacity: `tests/alloc.rs`
   counts every allocation.

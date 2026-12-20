@@ -1,10 +1,10 @@
 | pact-screen is smaller than | typing | scroll | terminal | switching | dashboard | all bytes | geometric mean |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| zstd-3 per frame | 113.1x | 53.5x | 16.5x | 7.5x | 36.2x | 27.4x | 30.7x |
-| zstd-19 per frame | 83.9x | 38.6x | 11.2x | 5.3x | 28.6x | 20.7x | 22.3x |
-| argus today (tiles + RLE + moves) | 8.2x | 10.9x | 54.0x | 35.0x | 3.4x | 21.9x | 14.2x |
-| argus today + zstd-3 | 4.7x | 5.6x | 8.3x | 7.1x | 2.3x | 5.1x | 5.1x |
-| webp (each frame) | 64.5x | 31.4x | 10.0x | 4.4x | 12.4x | 12.4x | 16.2x |
-| h264 lossless rgb (x264 veryslow) | 6.5x | 10.2x | 5.0x | 33.4x | 0.9x | 13.1x | 6.3x |
-| h264 crf23 zerolatency (lossy) | 2.0x | 18.1x | 10.6x | 6.9x | 0.3x | 5.5x | 3.7x |
-| av1 svt preset10 crf35 screen tools (lossy) | 1.2x | 2.5x | 0.9x | 10.1x | 0.1x | 3.7x | 1.3x |
+| zstd-3 per frame | 123.4x | 55.0x | 34.2x | 8.8x | 37.8x | 32.0x | 37.7x |
+| zstd-19 per frame | 91.5x | 39.7x | 23.1x | 6.3x | 29.9x | 24.2x | 27.5x |
+| argus today (tiles + RLE + moves) | 8.9x | 11.2x | 111.1x | 40.9x | 3.6x | 25.5x | 17.5x |
+| argus today + zstd-3 | 5.1x | 5.8x | 17.1x | 8.3x | 2.4x | 5.9x | 6.3x |
+| webp (each frame) | 70.4x | 32.3x | 20.8x | 5.1x | 12.9x | 14.5x | 19.9x |
+| h264 lossless rgb (x264 veryslow) | 7.0x | 10.5x | 10.3x | 39.1x | 1.0x | 15.3x | 7.8x |
+| h264 crf23 zerolatency (lossy) | 2.2x | 18.6x | 21.9x | 8.0x | 0.3x | 6.4x | 4.6x |
+| av1 svt preset10 crf35 screen tools (lossy) | 1.3x | 2.6x | 1.8x | 11.8x | 0.1x | 4.4x | 1.6x |
