@@ -617,6 +617,7 @@ impl Encoder {
                     }
                     let mode = if picture { MODE_PICTURE } else { MODE_PIXELS };
                     self.sess.quality = self.cfg.picture_quality;
+                    self.sess.plain = !picture && is_picture(f, x0, y0, w, h);
                     let prev = if key {
                         None
                     } else {

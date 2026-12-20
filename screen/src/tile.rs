@@ -67,6 +67,7 @@ pub(crate) struct Model {
     pub mv_val: [[u16; 16]; 2],
     pub pic: PicModel,
     pub tc_class: [[u16; 16]; 90],
+    pub plain: [u16; 1],
     pub tc_mant: [[[u16; 8]; 9]; 3],
 }
 
@@ -91,6 +92,7 @@ impl Model {
             mv_val: [[PROB_INIT; 16]; 2],
             pic: PicModel::new(),
             tc_class: [[PROB_INIT; 16]; 90],
+            plain: [PROB_INIT; 1],
             tc_mant: [[[PROB_INIT; 8]; 9]; 3],
         }
     }
@@ -188,6 +190,8 @@ pub(crate) struct Session {
     pub quality: u8,
     /// Whether the encoder means a raw tile to be cached.
     pub raw_keep: bool,
+    /// Encoder only: whether the tile being coded looks like a photo.
+    pub plain: bool,
     /// The last motion vector sent.
     pub last_mv: (i32, i32),
 }
@@ -247,7 +251,14 @@ pub(crate) fn code_tile<C: Coder>(
                 return Ok(MODE_RAW_UNCACHED);
             }
         }
-        MODE_PIXELS => code_pixels(c, m, pr, px, prev, moved, w, h)?,
+        MODE_PIXELS => {
+            // A photo: no guessing, each pixel straight from its neighbours.
+            if c.bit(&mut m.plain[0], s.plain as u32) == 1 {
+                code_plain(c, m, px, w, h)?
+            } else {
+                code_pixels(c, m, pr, px, prev, moved, w, h)?
+            }
+        }
         MODE_PICTURE => code_picture(c, &mut m.pic, &mut pr.pic, px, w, h, s.quality)?,
         _ => return Err(Bad),
     }
@@ -406,7 +417,12 @@ fn split(p: u32) -> [u8; 3] {
     let r = (p >> 16) as u8;
     let g = (p >> 8) as u8;
     let b = p as u8;
-    [g, r.wrapping_sub(g), b.wrapping_sub(g)]
+    // Offset so that small differences either way stay next to each other.
+    [
+        g,
+        r.wrapping_sub(g).wrapping_add(128),
+        b.wrapping_sub(g).wrapping_add(128),
+    ]
 }
 
 #[inline]
@@ -500,7 +516,34 @@ fn code_true<C: Coder>(c: &mut C, m: &mut Model, n: Near, p: u32) -> Result<u32,
         }
     }
     let g = out[0];
-    Ok((out[1].wrapping_add(g) as u32) << 16 | (g as u32) << 8 | out[2].wrapping_add(g) as u32)
+    let (r, b) = (
+        out[1].wrapping_add(g).wrapping_sub(128),
+        out[2].wrapping_add(g).wrapping_sub(128),
+    );
+    Ok((r as u32) << 16 | (g as u32) << 8 | b as u32)
+}
+
+/// Codes a photo-like tile: every pixel as residuals from its neighbours.
+fn code_plain<C: Coder>(
+    c: &mut C,
+    m: &mut Model,
+    px: &mut [u32],
+    w: usize,
+    h: usize,
+) -> Result<(), Bad> {
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let near = Near {
+                l: (x > 0).then(|| px[i - 1]),
+                u: (y > 0).then(|| px[i - w]),
+                ul: (x > 0 && y > 0).then(|| px[i - w - 1]),
+                mv: None,
+            };
+            px[i] = code_true(c, m, near, px[i])?;
+        }
+    }
+    Ok(())
 }
 
 /// Codes a tile's motion vector: whether it has one, then the vector.
