@@ -1,18 +1,18 @@
 | codec | typing | scroll | terminal | switching | dashboard | all | quality | encode ms/frame |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
-| **pact-screen** | 9,502x | 2,812x | 3,276x | 612x | 444x | 1,264x | lossless | 11.5 |
-| pact-screen no cache | 9,467x | 2,797x | 2,506x | 234x | 437x | 790x | lossless | 17.4 |
-| pact-screen pictures q85 | 9,502x | 2,812x | 3,276x | 612x | 623x | 1,443x | lossy pictures (51.1 dB), rest exact | 11.1 |
-| pact-screen pictures q70 | 9,502x | 2,812x | 3,276x | 612x | 636x | 1,453x | lossy pictures (48.5 dB), rest exact | 12.1 |
-| pact-screen pictures q85 then exact after 10 still frames | 9,502x | 2,812x | 3,276x | 612x | 427x | 1,243x | lossy pictures (57.1 dB), rest exact | 12.3 |
-| argus today (tiles + RLE + moves) | 1,061x | 251x | 30x | 15x | 107x | 46x | lossless | 15.2 |
-| argus today + zstd-3 | 1,870x | 486x | 192x | 74x | 162x | 200x | lossless | 15.9 |
-| zstd-1 per frame | 61x | 41x | 40x | 45x | 9x | 28x | lossless | 2.9 |
-| zstd-3 per frame | 77x | 51x | 96x | 70x | 10x | 37x | lossless | 3.4 |
-| zstd-19 per frame | 104x | 71x | 142x | 98x | 13x | 49x | lossless | 288.0 |
-| lz4 per frame | 31x | 20x | 12x | 18x | 7x | 15x | lossless | 3.1 |
-| pact-3 per frame | 73x | 49x | 84x | 66x | 10x | 36x | lossless | 3.9 |
-| zstd-3 on frame XOR previous | 2,846x | 21x | 50x | 25x | 127x | 42x | lossless | 3.8 |
+| **pact-screen** | 9,559x | 2,859x | 3,183x | 623x | 445x | 1,273x | lossless | 7.1 |
+| pact-screen no cache | 9,549x | 2,867x | 2,506x | 242x | 439x | 808x | lossless | 9.2 |
+| pact-screen pictures q85 | 9,559x | 2,859x | 3,183x | 623x | 626x | 1,454x | lossy pictures (51.1 dB), rest exact | 7.3 |
+| pact-screen pictures q70 | 9,559x | 2,859x | 3,183x | 623x | 639x | 1,464x | lossy pictures (48.5 dB), rest exact | 7.8 |
+| pact-screen pictures q85 then exact after 10 still frames | 9,559x | 2,859x | 3,183x | 623x | 428x | 1,252x | lossy pictures (57.1 dB), rest exact | 7.6 |
+| argus today (tiles + RLE + moves) | 1,061x | 251x | 30x | 15x | 107x | 46x | lossless | 17.5 |
+| argus today + zstd-3 | 1,870x | 486x | 192x | 74x | 162x | 200x | lossless | 17.6 |
+| zstd-1 per frame | 61x | 41x | 40x | 45x | 9x | 28x | lossless | 3.3 |
+| zstd-3 per frame | 77x | 51x | 96x | 70x | 10x | 37x | lossless | 4.1 |
+| zstd-19 per frame | 104x | 71x | 142x | 98x | 13x | 49x | lossless | 352.4 |
+| lz4 per frame | 31x | 20x | 12x | 18x | 7x | 15x | lossless | 3.9 |
+| pact-3 per frame | 73x | 49x | 84x | 66x | 10x | 36x | lossless | 5.0 |
+| zstd-3 on frame XOR previous | 2,846x | 21x | 50x | 25x | 127x | 42x | lossless | 5.1 |
 | png (each frame) | 43x | 26x | 16x | 24x | 10x | 20x | lossless | 41.0 |
 | qoi (each frame) | 33x | 17x | 10x | 16x | 11x | 15x | lossless | 16.6 |
 | webp (each frame) | 135x | 87x | 158x | 120x | 30x | 82x | lossless | 159.3 |

@@ -411,6 +411,7 @@ impl Encoder {
         let samples = n.min(6);
         let mut k = 0;
         let mut seen = 0;
+        let mut misses = 0;
         for y in 0..h {
             if !telling(y) {
                 continue;
@@ -430,7 +431,9 @@ impl Encoder {
                         break;
                     }
                 }
-                if k == samples {
+                misses = if found == 0 { misses + 1 } else { 0 };
+                // Nothing like a scroll here: a new window, a redrawn page.
+                if k == samples || misses == 2 {
                     break;
                 }
             }
@@ -495,6 +498,8 @@ impl Encoder {
                 .count() as u32;
             (self.cache.next + n - literal % n) % n
         };
+        // Tiles in a row that found no motion: after a few, stop searching.
+        let mut mv_miss = 0u32;
         let mut rc = RcEnc::new(out);
         let m = &mut *self.model;
         for i in 0..self.actions.len() {
@@ -526,8 +531,10 @@ impl Encoder {
                     st.copied += 1;
                     let (x0, y0) = (c * TILE, ty * TILE);
                     let (w, h) = (TILE.min(self.width - x0), TILE.min(self.height - y0));
-                    load(f, x0, y0, w, h, &mut self.px[..]);
-                    show(&mut self.screen, self.width, &self.px[..], x0, y0, w, h);
+                    for r in 0..h {
+                        let o = (y0 + r) * self.width + x0;
+                        load(f, x0, y0 + r, w, 1, &mut self.screen[o..o + w]);
+                    }
                     self.lossy[i] = false;
                     if rc.bit(&mut m.dy_same[0], (dy == self.sess.last_dy) as u32) == 0 {
                         let z = ((dy << 1) ^ (dy >> 31)) as u32;
@@ -539,8 +546,10 @@ impl Encoder {
                     st.cached += 1;
                     let (x0, y0) = (c * TILE, ty * TILE);
                     let (w, h) = (TILE.min(self.width - x0), TILE.min(self.height - y0));
-                    load(f, x0, y0, w, h, &mut self.px[..]);
-                    show(&mut self.screen, self.width, &self.px[..], x0, y0, w, h);
+                    for r in 0..h {
+                        let o = (y0 + r) * self.width + x0;
+                        load(f, x0, y0 + r, w, 1, &mut self.screen[o..o + w]);
+                    }
                     self.lossy[i] = false;
                     if rc.bit(
                         &mut m.slot_next[0],
@@ -577,8 +586,12 @@ impl Encoder {
                                 y0,
                                 w,
                                 h,
+                                mv_miss < 8,
                             )
                         };
+                        if !(solid || picture) {
+                            mv_miss = if mv.is_some() { 0 } else { mv_miss + 1 };
+                        }
                         let mv = tile::code_mv(&mut rc, m, &mut self.sess, mv).unwrap_or(None);
                         st.moved += mv.is_some() as u32;
                         if let Some(v) = mv {
@@ -617,7 +630,10 @@ impl Encoder {
                     }
                     let mode = if picture { MODE_PICTURE } else { MODE_PIXELS };
                     self.sess.quality = self.cfg.picture_quality;
-                    self.sess.plain = !picture && is_picture(f, x0, y0, w, h);
+                    self.sess.plain = !picture && {
+                        let px = &self.px[..w * h];
+                        pictureish(|x, y| px[y * w + x], w, h)
+                    };
                     let prev = if key {
                         None
                     } else {
@@ -702,13 +718,20 @@ fn is_solid(f: &Frame, x0: usize, y0: usize, w: usize, h: usize) -> bool {
 /// lines: at least half its pixels differ from both their left and upper
 /// neighbours, and it has hundreds of colours.
 fn is_picture(f: &Frame, x0: usize, y0: usize, w: usize, h: usize) -> bool {
+    pictureish(
+        |x, y| {
+            let o = (y0 + y) * f.stride + (x0 + x) * 4;
+            u32::from_le_bytes([f.data[o], f.data[o + 1], f.data[o + 2], 0])
+        },
+        w,
+        h,
+    )
+}
+
+fn pictureish(at: impl Fn(usize, usize) -> u32, w: usize, h: usize) -> bool {
     if w < 8 || h < 8 {
         return false;
     }
-    let at = |x: usize, y: usize| {
-        let o = (y0 + y) * f.stride + (x0 + x) * 4;
-        u32::from_le_bytes([f.data[o], f.data[o + 1], f.data[o + 2], 0])
-    };
     let mut new = 0;
     let mut total = 0;
     let mut seen = [0u64; 64];
@@ -733,15 +756,16 @@ fn load(f: &Frame, x0: usize, y0: usize, w: usize, h: usize, px: &mut [u32]) {
         let o = (y0 + y) * f.stride + x0 * 4;
         let row = &f.data[o..o + w * 4];
         let dst = &mut px[y * w..(y + 1) * w];
+        // Little-endian B, G, R, X is 0xXXRRGGBB already.
         match f.format {
             PixelFormat::Bgrx => {
                 for (d, p) in dst.iter_mut().zip(row.chunks_exact(4)) {
-                    *d = (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32;
+                    *d = u32::from_le_bytes([p[0], p[1], p[2], p[3]]) & 0xFF_FFFF;
                 }
             }
             PixelFormat::Rgbx => {
                 for (d, p) in dst.iter_mut().zip(row.chunks_exact(4)) {
-                    *d = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+                    *d = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) >> 8;
                 }
             }
         }
@@ -762,38 +786,28 @@ fn find_mv(
     y0: usize,
     w: usize,
     h: usize,
+    search: bool,
 ) -> Option<(i32, i32)> {
     const RANGE: i32 = 128;
-    const PROBES: usize = 48;
+    const PROBES: usize = 32;
     let (sw, sh) = (width as i64, height as i64);
     let at = |x: i64, y: i64| -> Option<u32> {
         (x >= 0 && y >= 0 && x < sw && y < sh).then(|| screen[(y * sw + x) as usize])
     };
-    let old = |r: usize, col: usize| screen[(y0 + r) * width + x0 + col];
     // Changed pixels on a grid, and the edges among them for the search.
+    const SAMPLES: usize = 1024;
     let mut probes = [(0u8, 0u8); PROBES];
-    let (mut np, mut changed) = (0, 0u32);
-    let score = |mv: (i32, i32)| -> u32 {
-        let mut n = 0;
-        for r in (0..h).step_by(2) {
-            for col in (0..w).step_by(2) {
-                let p = px[r * w + col];
-                if p != old(r, col) {
-                    let (x, y) = (
-                        (x0 + col) as i64 + mv.0 as i64,
-                        (y0 + r) as i64 + mv.1 as i64,
-                    );
-                    n += (at(x, y) == Some(p)) as u32;
-                }
-            }
-        }
-        n
-    };
+    let mut samples = [(0u8, 0u8); SAMPLES];
+    let (mut np, mut changed) = (0, 0usize);
     for r in (0..h).step_by(2) {
+        let line = &screen[(y0 + r) * width + x0..][..w];
         for col in (0..w).step_by(2) {
             let p = px[r * w + col];
-            if p == old(r, col) {
+            if p == line[col] {
                 continue;
+            }
+            if changed < SAMPLES {
+                samples[changed] = (r as u8, col as u8);
             }
             changed += 1;
             if col > 0 && p != px[r * w + col - 1] && np < PROBES && changed % 3 == 1 {
@@ -802,49 +816,78 @@ fn find_mv(
             }
         }
     }
+    // At most a few hundred of them, spread over the tile.
+    let step = changed.div_ceil(256).max(1);
+    let samples = &samples[..changed.min(SAMPLES)];
+    let changed = samples.iter().step_by(step).count() as u32;
+    // How many of the changed pixels a vector explains.
+    let score = |mv: (i32, i32)| -> u32 {
+        samples
+            .iter()
+            .step_by(step)
+            .filter(|&&(r, col)| {
+                let (r, col) = (r as usize, col as usize);
+                let (x, y) = (
+                    (x0 + col) as i64 + mv.0 as i64,
+                    (y0 + r) as i64 + mv.1 as i64,
+                );
+                at(x, y) == Some(px[r * w + col])
+            })
+            .count() as u32
+    };
     if changed < 4 || np == 0 {
         return None;
     }
-    // Votes for each shift along each axis.
-    let mut top = [(0u32, (0i32, 0i32)); 4];
-    for axis in 0..2 {
-        for d in -RANGE..=RANGE {
-            if d == 0 {
-                continue;
-            }
-            let mv = if axis == 0 { (d, 0) } else { (0, d) };
-            let n = probes[..np]
-                .iter()
-                .filter(|&&(r, col)| {
-                    let (r, col) = (r as usize, col as usize);
-                    at(
-                        (x0 + col) as i64 + d as i64 * (axis == 0) as i64,
-                        (y0 + r) as i64 + d as i64 * (axis == 1) as i64,
-                    ) == Some(px[r * w + col])
-                })
-                .count() as u32;
-            let slot = axis * 2;
-            if n > top[slot + 1].0 {
-                top[slot + 1] = (n, mv);
-                if top[slot + 1].0 > top[slot].0 {
-                    top.swap(slot, slot + 1);
-                }
-            }
-        }
-    }
     let mut best = (changed / 3, None);
-    let mut consider = |mv: (i32, i32)| {
+    let consider = |best: &mut (u32, Option<(i32, i32)>), mv: (i32, i32)| {
         if mv != (0, 0) {
             let s = score(mv);
             if s > best.0 {
-                best = (s, Some(mv));
+                *best = (s, Some(mv));
             }
         }
     };
-    consider(last_mv);
-    for (n, mv) in top {
-        if n * 4 >= np as u32 {
-            consider(mv);
+    // Tiles of one moving thing share its vector.
+    consider(&mut best, last_mv);
+    if best.0 * 8 >= changed * 7 || !search {
+        return best.1;
+    }
+    // Votes for each shift along each axis: every place a probe's colour
+    // is found on its row and on its column of the viewer's screen.
+    const SPAN: usize = 2 * RANGE as usize + 1;
+    let mut votes = [[0u8; SPAN]; 2];
+    for &(r, col) in &probes[..np] {
+        let (r, col) = (r as usize, col as usize);
+        let p = px[r * w + col];
+        let (x, y) = (x0 + col, y0 + r);
+        let lo = x.saturating_sub(RANGE as usize);
+        let hi = (x + RANGE as usize + 1).min(width);
+        let line = &screen[y * width + lo..y * width + hi];
+        let off = RANGE as usize - (x - lo);
+        for (v, &q) in votes[0][off..off + line.len()].iter_mut().zip(line) {
+            *v += (q == p) as u8;
+        }
+        let lo = y.saturating_sub(RANGE as usize);
+        let hi = (y + RANGE as usize + 1).min(height);
+        let off = RANGE as usize - (y - lo);
+        for (v, yy) in votes[1][off..off + hi - lo].iter_mut().zip(lo..hi) {
+            *v += (screen[yy * width + x] == p) as u8;
+        }
+    }
+    for (axis, votes) in votes.iter_mut().enumerate() {
+        votes[RANGE as usize] = 0; // no shift at all is not a vector
+        for _ in 0..2 {
+            let (d, &n) = votes
+                .iter()
+                .enumerate()
+                .max_by_key(|v| *v.1)
+                .unwrap_or((0, &0));
+            if n as usize * 4 < np {
+                break;
+            }
+            votes[d] = 0;
+            let d = d as i32 - RANGE;
+            consider(&mut best, if axis == 0 { (d, 0) } else { (0, d) });
         }
     }
     best.1

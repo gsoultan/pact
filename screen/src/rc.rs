@@ -115,7 +115,7 @@ impl<'a> RcEnc<'a> {
 impl Coder for RcEnc<'_> {
     const ENCODER: bool = true;
 
-    #[inline]
+    #[inline(always)]
     fn bit(&mut self, p: &mut u16, bit: u32) -> u32 {
         let bound = (self.range >> PROB_BITS) * *p as u32;
         if bit == 0 {
@@ -186,7 +186,7 @@ impl<'a> RcDec<'a> {
 impl Coder for RcDec<'_> {
     const ENCODER: bool = false;
 
-    #[inline]
+    #[inline(always)]
     fn bit(&mut self, p: &mut u16, _bit: u32) -> u32 {
         let bound = (self.range >> PROB_BITS) * *p as u32;
         let b = if self.code < bound {

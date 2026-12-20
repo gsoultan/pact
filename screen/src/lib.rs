@@ -85,7 +85,7 @@ pub const MAX_PIXELS: u64 = 1 << 25;
 /// The most cache slots, each a tile of up to 16 KB on the viewer's side.
 pub const MAX_CACHE_TILES: u32 = 4096;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const FLAG_KEY: u8 = 1;
 const FLAG_COPY: u8 = 2;
 const KEY_HEADER: usize = 7;
