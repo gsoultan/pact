@@ -1,0 +1,623 @@
+//! Streaming compression over [`std::io`], for data that arrives in pieces:
+//! network transfer, pipes, logs, or anything too large to hold in memory.
+//!
+//! [`Encoder`] wraps a [`Write`] and [`Decoder`] wraps a [`Read`]. Both keep
+//! at most one block in memory (4 MiB by default), and neither allocates
+//! after its first block.
+//!
+//! ```
+//! use std::io::{Read, Write};
+//!
+//! let mut enc = pact::stream::Encoder::new(Vec::new(), 3);
+//! enc.write_all(b"first message ")?;
+//! enc.flush()?; // everything written so far can now be decoded
+//! enc.write_all(b"second message")?;
+//! let frame = enc.finish()?;
+//!
+//! let mut out = String::new();
+//! pact::stream::Decoder::new(&frame[..]).read_to_string(&mut out)?;
+//! assert_eq!(out, "first message second message");
+//! # Ok::<(), std::io::Error>(())
+//! ```
+//!
+//! The encoder writes an ordinary pact frame, so [`crate::decompress`] reads
+//! it too. Unless a size is pledged with [`Encoder::pledged_size`], the
+//! frame header marks its content size as unknown, which the format allows.
+//!
+//! For real-time links, call [`Write::flush`] at each message boundary: it
+//! ends the current block so the receiver can decode everything sent so far.
+//! Blocks are independent, so very small flushed blocks compress less well
+//! than full ones.
+
+use std::io::{self, Read, Write};
+
+use crate::{
+    BLOCK_HEADER_LEN, BlockRef, Dec, END_MARK, Engine, Error, FLAG_CHECKSUM, HEADER_LEN,
+    MAX_BLOCK_LOG, block_log_for, block_size, decode_block, level_or_default, parse_block_header,
+    parse_header, write_block, write_header,
+};
+
+fn invalid(e: Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e)
+}
+
+/// Compresses everything written to it into one pact frame on `W`.
+///
+/// Input is gathered into blocks and each full block is compressed and
+/// written as it fills. [`flush`](Write::flush) compresses and writes the
+/// partial block too. Call [`finish`](Self::finish) at the end: it writes the
+/// last block and the frame's end mark. Dropping an encoder without calling
+/// it leaves the frame unterminated, and decoders will report it as cut off.
+pub struct Encoder<W: Write> {
+    w: W,
+    enc: Engine,
+    level: u32,
+    checksum: bool,
+    block_log: u32,
+    pledged: Option<u64>,
+    started: bool,
+    consumed: u64,
+    buf: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl<W: Write> Encoder<W> {
+    /// An encoder for a level from 1 to [`crate::MAX_LEVEL`] (0 for the
+    /// default), with checksums on and 4 MiB blocks (16 MiB at level 10).
+    pub fn new(w: W, level: u32) -> Self {
+        let level = level_or_default(level);
+        Encoder {
+            w,
+            enc: Engine::new(level),
+            level,
+            checksum: true,
+            block_log: block_log_for(level, 0),
+            pledged: None,
+            started: false,
+            consumed: 0,
+            buf: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    /// Turns per-block checksums on or off. Takes effect only before the
+    /// first write.
+    pub fn checksum(mut self, on: bool) -> Self {
+        self.checksum = on;
+        self
+    }
+
+    /// Sets the block size to `1 << log` bytes, 16 to 26. Smaller blocks use
+    /// less memory on both ends and reach the receiver sooner, at some cost
+    /// in ratio. Takes effect only before the first write.
+    pub fn block_log(mut self, log: u32) -> Self {
+        self.block_log = block_log_for(self.level, log);
+        self
+    }
+
+    /// Promises that exactly `n` bytes will be written, so the frame header
+    /// stores the size and receivers can size their buffers. Writing more,
+    /// or finishing with fewer, is an error. Takes effect only before the
+    /// first write.
+    pub fn pledged_size(mut self, n: u64) -> Self {
+        self.pledged = Some(n);
+        self
+    }
+
+    /// The writer underneath.
+    pub fn get_ref(&self) -> &W {
+        &self.w
+    }
+
+    /// The writer underneath. Writing to it directly corrupts the frame.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.w
+    }
+
+    /// The number of uncompressed bytes taken so far in this frame.
+    pub fn total_in(&self) -> u64 {
+        self.consumed
+    }
+
+    fn start(&mut self) -> io::Result<()> {
+        if !self.started {
+            self.started = true;
+            self.out.clear();
+            write_header(&mut self.out, self.checksum, self.block_log, self.pledged);
+            self.w.write_all(&self.out)?;
+        }
+        Ok(())
+    }
+
+    /// Compresses `raw` as one block and writes it.
+    fn emit(&mut self, raw: &[u8]) -> io::Result<()> {
+        self.out.clear();
+        write_block(&mut self.enc, raw, &mut self.out, self.checksum);
+        self.w.write_all(&self.out)
+    }
+
+    fn emit_buffered(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let buf = std::mem::take(&mut self.buf);
+        let res = self.emit(&buf);
+        self.buf = buf;
+        self.buf.clear();
+        res
+    }
+
+    /// Writes the last block and the end mark, flushes, and returns the
+    /// writer.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.end_frame()?;
+        Ok(self.w)
+    }
+
+    /// Ends the current frame like [`finish`](Self::finish) but keeps the
+    /// encoder, so the next write starts a new frame on the same writer
+    /// with the same settings and warm buffers. Useful for sending one frame
+    /// per message on a long-lived connection. A pledged size applies to
+    /// the first frame only.
+    pub fn end_frame(&mut self) -> io::Result<()> {
+        self.start()?;
+        self.emit_buffered()?;
+        if let Some(n) = self.pledged.take() {
+            if n != self.consumed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "pact: fewer bytes written than pledged",
+                ));
+            }
+        }
+        self.w.write_all(&[END_MARK])?;
+        self.started = false;
+        self.consumed = 0;
+        self.w.flush()
+    }
+}
+
+impl<W: Write> Write for Encoder<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.start()?;
+        if let Some(n) = self.pledged {
+            if self.consumed + data.len() as u64 > n {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "pact: more bytes written than pledged",
+                ));
+            }
+        }
+        let block = block_size(self.level, self.block_log);
+        if self.buf.is_empty() && data.len() >= block {
+            // A whole block is at hand: compress it without copying.
+            self.emit(&data[..block])?;
+            self.consumed += block as u64;
+            return Ok(block);
+        }
+        if self.buf.capacity() < block {
+            self.buf.reserve_exact(block - self.buf.len());
+        }
+        let n = data.len().min(block - self.buf.len());
+        self.buf.extend_from_slice(&data[..n]);
+        self.consumed += n as u64;
+        if self.buf.len() == block {
+            self.emit_buffered()?;
+        }
+        Ok(n)
+    }
+
+    /// Compresses and writes any partial block, then flushes the writer, so
+    /// that a decoder can read everything written so far.
+    fn flush(&mut self) -> io::Result<()> {
+        self.start()?;
+        self.emit_buffered()?;
+        self.w.flush()
+    }
+}
+
+/// A block's type, raw length, body length and checksum.
+type BlockInfo = (u8, usize, usize, Option<u32>);
+
+/// Decompresses one pact frame read from `R`, a block at a time.
+///
+/// Reads stop at the frame's end mark, and the reader is left just past it,
+/// so a frame can be followed by other data. Frame headers asking for
+/// blocks larger than [`max_block_log`](Self::max_block_log) are refused,
+/// which bounds the memory a sender can make the decoder use.
+///
+/// The reader is read in small pieces (block headers are 9 bytes); wrap an
+/// unbuffered source such as a socket in a [`std::io::BufReader`].
+pub struct Decoder<R: Read> {
+    r: R,
+    dec: Dec,
+    max_block_log: u32,
+    started: bool,
+    done: bool,
+    checksum: bool,
+    max_raw: usize,
+    size: Option<u64>,
+    produced: u64,
+    body: Vec<u8>,
+    out: Vec<u8>,
+    out_len: usize,
+    pos: usize,
+}
+
+impl<R: Read> Decoder<R> {
+    /// A decoder that accepts any block size the format allows (up to
+    /// 64 MiB).
+    pub fn new(r: R) -> Self {
+        Decoder {
+            r,
+            dec: Dec::default(),
+            max_block_log: MAX_BLOCK_LOG,
+            started: false,
+            done: false,
+            checksum: false,
+            max_raw: 0,
+            size: None,
+            produced: 0,
+            body: Vec::new(),
+            out: Vec::new(),
+            out_len: 0,
+            pos: 0,
+        }
+    }
+
+    /// Refuses frames whose blocks may exceed `1 << log` bytes. Use it on
+    /// untrusted input to cap memory; the default allows the format's
+    /// largest, 26.
+    pub fn max_block_log(mut self, log: u32) -> Self {
+        self.max_block_log = log.min(MAX_BLOCK_LOG);
+        self
+    }
+
+    /// The content size stored in the frame header, if the sender stored
+    /// one. Known once the first read has returned.
+    pub fn content_size(&self) -> Option<u64> {
+        self.size
+    }
+
+    /// The reader underneath.
+    pub fn get_ref(&self) -> &R {
+        &self.r
+    }
+
+    /// The reader underneath. Reading from it directly corrupts the frame.
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.r
+    }
+
+    /// Prepares to read another frame from the same reader once this one
+    /// has been read to its end, keeping the warm buffers. Returns false,
+    /// and changes nothing, if the current frame is not finished.
+    pub fn next_frame(&mut self) -> bool {
+        if !self.done {
+            return false;
+        }
+        self.started = false;
+        self.done = false;
+        self.produced = 0;
+        self.size = None;
+        true
+    }
+
+    /// Returns the reader, positioned just past the frame if it was read to
+    /// the end.
+    pub fn into_inner(self) -> R {
+        self.r
+    }
+
+    fn start(&mut self) -> io::Result<()> {
+        let mut h = [0u8; HEADER_LEN];
+        self.r.read_exact(&mut h)?;
+        let (flags, block_log, size) = parse_header(&h).map_err(invalid)?;
+        if block_log > self.max_block_log {
+            return Err(invalid(Error::Corrupt));
+        }
+        self.checksum = flags & FLAG_CHECKSUM != 0;
+        self.max_raw = 1 << block_log;
+        self.size = size;
+        self.started = true;
+        Ok(())
+    }
+
+    /// Reads the next block header and body. Returns `None` at the end mark.
+    fn next_block(&mut self) -> io::Result<Option<BlockInfo>> {
+        let mut h = [0u8; BLOCK_HEADER_LEN];
+        self.r.read_exact(&mut h[..1])?;
+        if h[0] == END_MARK {
+            if self.size.is_some_and(|s| s != self.produced) {
+                return Err(invalid(Error::Corrupt));
+            }
+            self.done = true;
+            return Ok(None);
+        }
+        self.r.read_exact(&mut h[1..])?;
+        let (typ, raw, cl) = parse_block_header(&h, self.max_raw).map_err(invalid)?;
+        if self.size.is_some_and(|s| raw as u64 > s - self.produced) {
+            return Err(invalid(Error::Corrupt));
+        }
+        if self.body.len() < cl {
+            self.body.resize(cl, 0);
+        }
+        self.r.read_exact(&mut self.body[..cl])?;
+        let crc = if self.checksum {
+            let mut c = [0u8; 4];
+            self.r.read_exact(&mut c)?;
+            Some(u32::from_le_bytes(c))
+        } else {
+            None
+        };
+        Ok(Some((typ, raw, cl, crc)))
+    }
+}
+
+impl<R: Read> Read for Decoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos < self.out_len {
+                let n = buf.len().min(self.out_len - self.pos);
+                buf[..n].copy_from_slice(&self.out[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if self.done {
+                return Ok(0);
+            }
+            if !self.started {
+                self.start()?;
+            }
+            let Some((typ, raw, cl, crc)) = self.next_block()? else {
+                return Ok(0);
+            };
+            let b = BlockRef {
+                typ,
+                raw,
+                body: &self.body[..cl],
+                crc,
+            };
+            self.produced += raw as u64;
+            if buf.len() >= raw {
+                // The caller has room: decode straight into its buffer.
+                decode_block(&mut self.dec, &b, &mut buf[..raw]).map_err(invalid)?;
+                if raw > 0 {
+                    return Ok(raw);
+                }
+                continue;
+            }
+            if self.out.len() < raw {
+                self.out.resize(raw, 0);
+            }
+            decode_block(&mut self.dec, &b, &mut self.out[..raw]).map_err(invalid)?;
+            self.out_len = raw;
+            self.pos = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testrng::Rng;
+    use crate::{Options, compress, content_size, decompress};
+
+    fn sample(n: usize) -> Vec<u8> {
+        let mut r = Rng::new(11);
+        let mut src: Vec<u8> = (0..n)
+            .map(|_| b"pact stream "[r.below(12) as usize])
+            .collect();
+        if n > 40_000 {
+            src.copy_within(..20_000, n / 2);
+        }
+        src
+    }
+
+    fn encode(src: &[u8], chunk: usize, level: u32) -> Vec<u8> {
+        let mut e = Encoder::new(Vec::new(), level).block_log(16);
+        for c in src.chunks(chunk.max(1)) {
+            e.write_all(c).unwrap();
+        }
+        e.finish().unwrap()
+    }
+
+    fn decode(frame: &[u8], chunk: usize) -> io::Result<Vec<u8>> {
+        let mut d = Decoder::new(frame);
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; chunk];
+        loop {
+            match d.read(&mut buf)? {
+                0 => return Ok(out),
+                n => out.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    #[test]
+    fn round_trips_in_any_chunking() {
+        for n in [0, 1, 100, 65_536, 65_537, 300_000] {
+            let src = sample(n);
+            for (wc, rc) in [(1, 1), (7, 1000), (4096, 65_536), (1 << 20, 1 << 20)] {
+                if n > 70_000 && wc == 1 {
+                    continue; // slow in debug builds, and covered by smaller n
+                }
+                let frame = encode(&src, wc, 3);
+                assert_eq!(decode(&frame, rc).unwrap(), src, "n={n} wc={wc} rc={rc}");
+                // A streamed frame is an ordinary frame.
+                assert_eq!(content_size(&frame), Ok(n as u64));
+                for threads in [1, 4] {
+                    let o = Options {
+                        threads,
+                        ..Options::default()
+                    };
+                    assert_eq!(decompress(&frame, &o).unwrap(), src);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flush_makes_everything_so_far_readable() {
+        let mut e = Encoder::new(Vec::new(), 1);
+        let mut d_pos = 0;
+        let mut d = None::<Decoder<io::Cursor<Vec<u8>>>>;
+        for i in 0..20 {
+            let msg = format!("message {i}: {}", "abc".repeat(i));
+            e.write_all(msg.as_bytes()).unwrap();
+            e.flush().unwrap();
+            // Only the bytes sent so far are visible to the receiver.
+            let sent = e.get_ref()[d_pos..].to_vec();
+            d_pos += sent.len();
+            let dec = d.get_or_insert_with(|| Decoder::new(io::Cursor::new(Vec::new())));
+            let cur = dec.get_mut();
+            let at = cur.position();
+            cur.get_mut().extend_from_slice(&sent);
+            cur.set_position(at);
+            let mut got = vec![0u8; msg.len()];
+            dec.read_exact(&mut got).unwrap();
+            assert_eq!(got, msg.as_bytes());
+        }
+        let frame = e.finish().unwrap();
+        let all: String = (0..20)
+            .map(|i| format!("message {i}: {}", "abc".repeat(i)))
+            .collect();
+        assert_eq!(
+            decompress(&frame, &Options::default()).unwrap(),
+            all.as_bytes()
+        );
+    }
+
+    #[test]
+    fn pledged_size_is_stored_and_enforced() {
+        let src = sample(100_000);
+        let mut e = Encoder::new(Vec::new(), 3).pledged_size(src.len() as u64);
+        e.write_all(&src).unwrap();
+        let frame = e.finish().unwrap();
+        assert_eq!(frame[5] & crate::FLAG_UNKNOWN_SIZE, 0);
+        assert_eq!(content_size(&frame), Ok(src.len() as u64));
+        let mut d = Decoder::new(&frame[..]);
+        let mut out = Vec::new();
+        d.read_to_end(&mut out).unwrap();
+        assert_eq!(d.content_size(), Some(src.len() as u64));
+        assert_eq!(out, src);
+
+        let mut e = Encoder::new(Vec::new(), 3).pledged_size(10);
+        assert!(e.write_all(&src[..11]).is_err());
+        let mut e = Encoder::new(Vec::new(), 3).pledged_size(10);
+        e.write_all(&src[..9]).unwrap();
+        assert!(e.finish().is_err());
+    }
+
+    #[test]
+    fn reads_one_shot_frames_and_stops_at_the_end() {
+        let src = sample(200_000);
+        let mut frame = compress(&src, &Options::default());
+        frame.extend_from_slice(b"trailer");
+        let mut d = Decoder::new(&frame[..]);
+        let mut out = Vec::new();
+        d.read_to_end(&mut out).unwrap();
+        assert_eq!(out, src);
+        assert_eq!(d.into_inner(), b"trailer");
+    }
+
+    #[test]
+    fn refuses_bad_input() {
+        let src = sample(150_000);
+        let frame = encode(&src, 5000, 3);
+        // Cut off anywhere: an error, never a short success.
+        for cut in [0, 5, 15, 16, 30, frame.len() / 2, frame.len() - 1] {
+            assert!(decode(&frame[..cut], 4096).is_err(), "cut at {cut}");
+        }
+        // Blocks larger than the receiver allows.
+        let big = Encoder::new(Vec::new(), 1).block_log(20);
+        let big = {
+            let mut e = big;
+            e.write_all(&src).unwrap();
+            e.finish().unwrap()
+        };
+        let mut out = Vec::new();
+        assert!(
+            Decoder::new(&big[..])
+                .max_block_log(16)
+                .read_to_end(&mut out)
+                .is_err()
+        );
+        // Random damage never panics.
+        let mut r = Rng::new(5);
+        for _ in 0..3000 {
+            let mut bad = frame[..frame.len().min(20_000)].to_vec();
+            for _ in 0..1 + r.below(4) {
+                let at = r.below(bad.len() as u32) as usize;
+                bad[at] = r.next() as u8;
+            }
+            let _ = decode(&bad, 4096);
+        }
+    }
+
+    #[test]
+    fn one_frame_per_message() {
+        let mut e = Encoder::new(Vec::new(), 3);
+        let msgs: Vec<Vec<u8>> = (0..5).map(|i| sample(1000 * i + 1)).collect();
+        for m in &msgs {
+            e.write_all(m).unwrap();
+            e.end_frame().unwrap();
+        }
+        let wire = e.finish().unwrap(); // a sixth, empty frame
+        let mut d = Decoder::new(&wire[..]);
+        for m in msgs.iter().chain([&Vec::new()]) {
+            let mut out = Vec::new();
+            d.read_to_end(&mut out).unwrap();
+            assert_eq!(&out, m);
+            assert!(d.next_frame());
+        }
+        assert!(d.get_ref().is_empty());
+    }
+
+    #[test]
+    fn buffers_stop_growing() {
+        let src = sample(300_000);
+        let mut e = Encoder::new(Vec::new(), 3).block_log(16);
+        e.write_all(&src[..70_000]).unwrap();
+        let caps = (e.buf.capacity(), e.out.capacity());
+        e.write_all(&src[70_000..]).unwrap();
+        assert_eq!((e.buf.capacity(), e.out.capacity()), caps);
+        let frame = e.finish().unwrap();
+        // Two frames on one connection: the second reuses the first's buffers.
+        let two = [&frame[..], &frame[..]].concat();
+        let mut d = Decoder::new(&two[..]);
+        let mut out = Vec::with_capacity(src.len());
+        let mut small = [0u8; 100];
+        let mut read_frame = |d: &mut Decoder<&[u8]>| {
+            out.clear();
+            d.read_exact(&mut small).unwrap();
+            out.extend_from_slice(&small);
+            d.read_to_end(&mut out).unwrap();
+            assert_eq!(out, src);
+        };
+        assert!(!d.next_frame());
+        read_frame(&mut d);
+        let caps = (d.body.capacity(), d.out.capacity());
+        assert!(d.next_frame());
+        read_frame(&mut d);
+        assert_eq!((d.body.capacity(), d.out.capacity()), caps);
+        assert!(d.next_frame());
+        assert_eq!(
+            d.read(&mut small).map_err(|e| e.kind()),
+            Err(io::ErrorKind::UnexpectedEof)
+        );
+    }
+
+    #[test]
+    fn level_10_streams() {
+        let src = sample(150_000);
+        let frame = encode(&src, 7001, 10);
+        let mut out = Vec::new();
+        Decoder::new(&frame[..]).read_to_end(&mut out).unwrap();
+        assert!(out == src);
+        assert!(decompress(&frame, &Options::default()).unwrap() == src);
+    }
+}

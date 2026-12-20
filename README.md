@@ -31,10 +31,33 @@ let mut d = pact::Decompressor::new();
 let n = d.decompress_to_slice(&frame, &mut out)?;
 ```
 
+Streaming, for network transfer, pipes or data too large to hold in
+memory, wraps any `std::io::Write` or `Read` and keeps one block in memory:
+
+```rust
+use std::io::{Read, Write};
+
+let mut enc = pact::stream::Encoder::new(socket, 3).block_log(16);
+enc.write_all(&message)?;
+enc.flush()?;               // the receiver can now decode everything so far
+let socket = enc.finish()?; // or enc.end_frame()? to start a new frame
+
+let mut dec = pact::stream::Decoder::new(BufReader::new(socket)).max_block_log(20);
+dec.read_to_end(&mut data)?;
+```
+
+`flush` ends the current block early, so a real-time sender can push each
+message as soon as it is written. `end_frame` and `next_frame` send and read
+one frame after another on a long-lived connection, reusing the buffers.
+`max_block_log` caps how much memory an untrusted sender can make the
+receiver use. Streamed frames are ordinary frames, so `pact::decompress`
+reads them too.
+
 ```sh
 cargo install --git https://github.com/gsoultan/pact
 pact -l 3 file          # writes file.pact
 pact -d file.pact       # writes file
+tar c dir | pact - | ssh host 'pact -d - | tar x'   # streams, like gzip
 ```
 
 Levels 1 (fastest) to 9 use the LZ engine and decompress at 700 to 850 MB/s.
