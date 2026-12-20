@@ -9,9 +9,9 @@ change before v1.0.
 |--------------|------|-----------------------------------------------------|
 | magic        | 4    | `PACT`                                              |
 | version      | 1    | `2`                                                 |
-| flags        | 1    | bit 0: blocks carry a CRC-32C; other bits must be 0 |
+| flags        | 1    | bit 0: blocks carry a CRC-32C; bit 1: content size unknown; other bits must be 0 |
 | block log    | 1    | log2 of the largest raw block, 16 to 26             |
-| content size | 8    | total bytes the frame decompresses to               |
+| content size | 8    | total bytes the frame decompresses to; 0 when bit 1 is set |
 | blocks       | ...  | zero or more blocks                                 |
 | end          | 1    | `0xFF`                                              |
 
@@ -26,8 +26,14 @@ change before v1.0.
 | crc      | 4    | CRC-32C (Castagnoli) of the raw bytes, if flagged  |
 
 Blocks are independent: no match reaches into an earlier block. Encoders and
-decoders may process blocks in parallel. The raw lengths must sum to the
-content size.
+decoders may process blocks in parallel. When the content size is known, the
+raw lengths must sum to it.
+
+A streaming encoder that does not know the total in advance sets flags bit 1
+and writes 0 as the content size; the content size is then the sum of the
+raw lengths. Any block may be shorter than `1 << blocklog`, so a streaming
+encoder can end a block early to flush what it has. A decoder may stop
+reading at the end byte, so frames can be sent back to back on one stream.
 
 ## Bit streams
 

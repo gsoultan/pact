@@ -21,9 +21,13 @@
 //! assert_eq!(&out[..n], &data[..]);
 //! ```
 //!
+//! For data that arrives in pieces, such as a network transfer, the
+//! [`stream`] module wraps any [`std::io::Write`] or [`std::io::Read`].
+//!
 //! A frame is the magic `PACT`, a version byte, a flags byte, the log2 of the
-//! largest block and the u64 content size, then blocks, then an end byte
-//! `0xFF`. Each block is a type byte (0 raw, 1 lz, 2 bwt), its u32 raw length, its
+//! largest block and the u64 content size (or a flag saying it is unknown),
+//! then blocks, then an end byte `0xFF`. Each block is a type byte (0 raw, 1 lz,
+//! 2 bwt), its u32 raw length, its
 //! u32 coded length, the coded bytes and, when flag bit 0 is set, the CRC-32C
 //! of the raw bytes. Blocks are independent, so both directions can run them
 //! on many threads. See `docs/format.md` for the full layout.
@@ -36,6 +40,7 @@ mod cm;
 mod fse;
 mod huff;
 mod lz;
+pub mod stream;
 #[cfg(test)]
 mod testrng;
 mod varint;
@@ -56,6 +61,7 @@ pub const MAX_LEVEL: u32 = 10;
 const MAGIC: &[u8; 4] = b"PACT";
 const VERSION: u8 = 2;
 const FLAG_CHECKSUM: u8 = 1;
+const FLAG_UNKNOWN_SIZE: u8 = 2;
 const BLOCK_RAW: u8 = 0;
 const BLOCK_LZ: u8 = 1;
 const BLOCK_BWT: u8 = 2;
@@ -166,30 +172,60 @@ pub const fn compress_bound(n: usize) -> usize {
     HEADER_LEN + 1 + n + (n / (1 << MIN_BLOCK_LOG) + 1) * (BLOCK_HEADER_LEN + 4)
 }
 
-/// The number of bytes a frame decompresses to, read from its header.
+/// The number of bytes a frame decompresses to.
+///
+/// Frames from [`compress`] and [`Compressor`] store it in their header.
+/// Frames written by a [`stream::Encoder`] without a pledged size do not, so
+/// for those the whole frame must be given and its block headers are summed.
 pub fn content_size(frame: &[u8]) -> Result<u64, Error> {
-    Ok(parse_header(frame)?.2)
+    Ok(Blocks::new(frame)?.1)
 }
 
-fn parse_header(src: &[u8]) -> Result<(u8, u32, u64), Error> {
+/// The flags, block log and stored content size (`None` if not stored).
+fn parse_header(src: &[u8]) -> Result<(u8, u32, Option<u64>), Error> {
     if src.len() < HEADER_LEN || &src[..4] != MAGIC || src[4] != VERSION {
         return Err(Error::Corrupt);
     }
     let (flags, block_log) = (src[5], src[6] as u32);
-    if flags & !FLAG_CHECKSUM != 0 || !(MIN_BLOCK_LOG..=MAX_BLOCK_LOG).contains(&block_log) {
+    if flags & !(FLAG_CHECKSUM | FLAG_UNKNOWN_SIZE) != 0
+        || !(MIN_BLOCK_LOG..=MAX_BLOCK_LOG).contains(&block_log)
+    {
         return Err(Error::Corrupt);
     }
-    Ok((
-        flags,
-        block_log,
-        u64::from_le_bytes(src[7..15].try_into().unwrap()),
-    ))
+    let size = u64::from_le_bytes(src[7..15].try_into().unwrap());
+    if flags & FLAG_UNKNOWN_SIZE != 0 {
+        if size != 0 {
+            return Err(Error::Corrupt);
+        }
+        return Ok((flags, block_log, None));
+    }
+    Ok((flags, block_log, Some(size)))
 }
 
-fn write_header(dst: &mut Vec<u8>, flags: u8, block_log: u32, size: usize) {
+/// Writes a frame header; `size` of `None` marks the content size unknown.
+fn write_header(dst: &mut Vec<u8>, checksum: bool, block_log: u32, size: Option<u64>) {
+    let mut flags = if checksum { FLAG_CHECKSUM } else { 0 };
+    if size.is_none() {
+        flags |= FLAG_UNKNOWN_SIZE;
+    }
     dst.extend_from_slice(MAGIC);
     dst.extend_from_slice(&[VERSION, flags, block_log as u8]);
-    dst.extend_from_slice(&(size as u64).to_le_bytes());
+    dst.extend_from_slice(&size.unwrap_or(0).to_le_bytes());
+}
+
+/// Checks a block header (type, raw length, body length) and returns the
+/// type, raw length and body length. The type must not be the end mark.
+fn parse_block_header(h: &[u8], max_raw: usize) -> Result<(u8, usize, usize), Error> {
+    let typ = h[0];
+    if typ > BLOCK_BWT {
+        return Err(Error::Corrupt);
+    }
+    let raw = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
+    let cl = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
+    if raw > max_raw || (typ == BLOCK_RAW && cl != raw) {
+        return Err(Error::Corrupt);
+    }
+    Ok((typ, raw, cl))
 }
 
 /// The block engine behind a level. A compressor holds one, so the unequal
@@ -298,8 +334,7 @@ impl Compressor {
 
     /// Appends the frame for `src` to `dst`.
     pub fn compress_into(&mut self, src: &[u8], dst: &mut Vec<u8>) {
-        let flags = if self.checksum { FLAG_CHECKSUM } else { 0 };
-        write_header(dst, flags, self.block_log, src.len());
+        write_header(dst, self.checksum, self.block_log, Some(src.len() as u64));
         for raw in src.chunks(block_size(self.level, self.block_log)) {
             write_block(&mut self.enc, raw, dst, self.checksum);
         }
@@ -341,6 +376,8 @@ struct Blocks<'a> {
 }
 
 impl<'a> Blocks<'a> {
+    /// A walker over the blocks of `src` and the frame's content size. When
+    /// the header does not store the size, the block headers are summed.
     fn new(src: &'a [u8]) -> Result<(Self, u64), Error> {
         let (flags, block_log, size) = parse_header(src)?;
         let b = Blocks {
@@ -349,6 +386,17 @@ impl<'a> Blocks<'a> {
             max_raw: 1 << block_log,
             checksum: flags & FLAG_CHECKSUM != 0,
             done: false,
+        };
+        let size = match size {
+            Some(s) => s,
+            None => {
+                let mut walk = Blocks { ..b };
+                let mut total = 0u64;
+                while let Some(blk) = walk.next_block()? {
+                    total += blk.raw as u64;
+                }
+                total
+            }
         };
         Ok((b, size))
     }
@@ -361,18 +409,11 @@ impl<'a> Blocks<'a> {
             self.done = true;
             return Ok(None);
         }
-        if typ > BLOCK_BWT {
-            return Err(Error::Corrupt);
-        }
         let h = src
             .get(self.p..self.p + BLOCK_HEADER_LEN)
             .ok_or(Error::Corrupt)?;
-        let raw = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
-        let cl = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
+        let (typ, raw, cl) = parse_block_header(h, self.max_raw)?;
         self.p += BLOCK_HEADER_LEN;
-        if raw > self.max_raw || (typ == BLOCK_RAW && cl != raw) {
-            return Err(Error::Corrupt);
-        }
         let body = src.get(self.p..self.p + cl).ok_or(Error::Corrupt)?;
         self.p += cl;
         let crc = if self.checksum {
@@ -513,12 +554,7 @@ pub fn compress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) {
         c.compress_into(src, dst);
         return;
     }
-    write_header(
-        dst,
-        if opt.checksum { FLAG_CHECKSUM } else { 0 },
-        block_log,
-        src.len(),
-    );
+    write_header(dst, opt.checksum, block_log, Some(src.len() as u64));
     let chunks: Vec<&[u8]> = src.chunks(block_size(level, block_log)).collect();
     let outs: Vec<Mutex<Vec<u8>>> = chunks.iter().map(|_| Mutex::new(Vec::new())).collect();
     parallel(
