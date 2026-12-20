@@ -1,0 +1,13 @@
+[package]
+name = "pact-screen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Lossless screen-sharing compression: changed tiles, scroll copies, a tile cache and context-coded pixels"
+repository = "https://github.com/gsoultan/pact"
+keywords = ["compression", "screen-sharing", "remote-desktop", "lossless"]
+categories = ["compression", "multimedia::images"]
+readme = "README.md"
+
+[dependencies]

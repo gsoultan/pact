@@ -10,10 +10,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo test --release
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo test --workspace --release
   fuzz:
     runs-on: ubuntu-latest
     steps:
@@ -22,3 +22,5 @@ jobs:
       - run: cargo install cargo-fuzz --locked
       - run: cargo fuzz run decompress -- -max_total_time=60
       - run: cargo fuzz run round_trip -- -max_total_time=60
+      - run: cargo fuzz run screen_decode -- -max_total_time=60
+      - run: cargo fuzz run screen_round_trip -- -max_total_time=60

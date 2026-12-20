@@ -1,0 +1,859 @@
+use crate::cache::CacheIndex;
+use crate::hash::{H128, Key};
+use crate::rc::{Coder, RcEnc, tree};
+use crate::tile::{
+    self, MODE_PICTURE, MODE_PIXELS, MODE_RAW, MODE_SOLID, Model, Pred, Session, TILE, TILE_PX,
+};
+use crate::{Error, FLAG_COPY, FLAG_KEY, Frame, MAX_CACHE_TILES, PixelFormat, VERSION, check_size};
+
+/// How an [`Encoder`] works.
+#[derive(Clone, Copy, Debug)]
+pub struct EncoderConfig {
+    /// How many tiles the viewer keeps to be reused: 0, or a power of two
+    /// up to [`MAX_CACHE_TILES`]. Each costs the viewer 16 KB and the
+    /// encoder 17 bytes. The default, 2048, is 32 MB on the viewer's side: enough for three or four full HD windows to come back from it.
+    pub cache_tiles: u32,
+    /// Whether to look for content that scrolled.
+    pub scroll: bool,
+    /// 0 keeps everything lossless (the default). From 1 to 100, tiles that
+    /// look like a photo or video (too much detail to be text, icons or
+    /// lines) are sent lossy at about this JPEG quality, which is far
+    /// smaller. Text and the rest of the screen stay exact.
+    pub picture_quality: u8,
+    /// With `picture_quality` on: how many frames a lossy tile must stay
+    /// unchanged before it is sent again exactly. 0 never sends it again.
+    pub sharpen_after: u32,
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        EncoderConfig {
+            cache_tiles: 2048,
+            scroll: true,
+            picture_quality: 0,
+            sharpen_after: 0,
+        }
+    }
+}
+
+/// What one packet carries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncodeStats {
+    pub key: bool,
+    /// Tiles sent as pixels, of which `solid` were one colour.
+    pub literal: u32,
+    pub solid: u32,
+    /// Tiles sent lossy, as pictures (only with `picture_quality`).
+    pub picture: u32,
+    /// Tiles the viewer took from its cache.
+    pub cached: u32,
+    /// Tiles copied from where they were before a scroll.
+    pub copied: u32,
+    /// Literal tiles predicted from somewhere else on the screen.
+    pub moved: u32,
+    /// Tiles left as they were.
+    pub unchanged: u32,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Skip,
+    Literal { solid: bool, picture: bool },
+    Copy { dy: i32 },
+    Cached { slot: u32 },
+}
+
+/// Turns frames into packets. See the crate documentation.
+pub struct Encoder {
+    cfg: EncoderConfig,
+    key: Key,
+    width: usize,
+    height: usize,
+    cols: usize,
+    rows: usize,
+    format: PixelFormat,
+    need_key: bool,
+    /// Row hashes by column of tiles: `[col * height + y]`.
+    rows_cur: Vec<H128>,
+    rows_prev: Vec<H128>,
+    tiles_cur: Vec<H128>,
+    /// What the viewer shows in each tile.
+    shown: Vec<H128>,
+    look: Vec<bool>,
+    actions: Vec<Action>,
+    changed: Vec<bool>,
+    col_dy: Vec<[i32; 2]>,
+    cache: CacheIndex,
+    model: Box<Model>,
+    snap: Box<Model>,
+    sess: Session,
+    pred: Pred,
+    px: Box<[u32; TILE_PX]>,
+    old: Box<[u32; TILE_PX]>,
+    /// The viewer's pixels at a literal tile's motion vector.
+    moved: Box<[u32; TILE_PX]>,
+    /// Whether the viewer shows each tile lossy, and for how many frames it
+    /// has not changed since.
+    lossy: Vec<bool>,
+    calm: Vec<u32>,
+    /// The viewer's screen, `0x00RRGGBB`, row by row.
+    screen: Vec<u32>,
+}
+
+impl Encoder {
+    /// A new encoder. Its first packet is a key packet.
+    ///
+    /// # Panics
+    ///
+    /// If `cfg.cache_tiles` is not 0 or a power of two up to
+    /// [`MAX_CACHE_TILES`]; [`Encoder::try_new`] reports it instead.
+    pub fn new(cfg: EncoderConfig) -> Encoder {
+        match Encoder::try_new(cfg) {
+            Ok(e) => e,
+            Err(_) => panic!(
+                "pact-screen: cache_tiles must be 0 or a power of two up to {MAX_CACHE_TILES}"
+            ),
+        }
+    }
+
+    pub fn try_new(cfg: EncoderConfig) -> Result<Encoder, Error> {
+        let n = cfg.cache_tiles;
+        if n > MAX_CACHE_TILES || (n != 0 && !n.is_power_of_two()) || cfg.picture_quality > 100 {
+            return Err(Error::BadConfig);
+        }
+        Ok(Encoder {
+            cfg,
+            key: Key::random(),
+            width: 0,
+            height: 0,
+            cols: 0,
+            rows: 0,
+            format: PixelFormat::Bgrx,
+            need_key: true,
+            rows_cur: Vec::new(),
+            rows_prev: Vec::new(),
+            tiles_cur: Vec::new(),
+            shown: Vec::new(),
+            look: Vec::new(),
+            actions: Vec::new(),
+            changed: Vec::new(),
+            col_dy: Vec::new(),
+            cache: CacheIndex::new(n as usize),
+            model: Box::new(Model::new()),
+            snap: Box::new(Model::new()),
+            sess: Session::default(),
+            pred: Pred::new(),
+            px: Box::new([0; TILE_PX]),
+            old: Box::new([0; TILE_PX]),
+            moved: Box::new([0; TILE_PX]),
+            lossy: Vec::new(),
+            calm: Vec::new(),
+            screen: Vec::new(),
+        })
+    }
+
+    /// Makes the next packet a key packet: for a viewer that joined late,
+    /// lost its state, or seeks in a recording.
+    pub fn request_key(&mut self) {
+        self.need_key = true;
+    }
+
+    fn resize(&mut self, w: usize, h: usize) {
+        self.width = w;
+        self.height = h;
+        self.cols = w.div_ceil(TILE);
+        self.rows = h.div_ceil(TILE);
+        let tiles = self.cols * self.rows;
+        let all = self.cols * h;
+        for v in [&mut self.rows_cur, &mut self.rows_prev] {
+            v.clear();
+            v.resize(all, H128::default());
+        }
+        for v in [&mut self.tiles_cur, &mut self.shown] {
+            v.clear();
+            v.resize(tiles, H128::default());
+        }
+        self.look.clear();
+        self.look.resize(tiles, true);
+        self.actions.clear();
+        self.actions.resize(tiles, Action::Skip);
+        self.changed.clear();
+        self.changed.resize(tiles, false);
+        self.col_dy.clear();
+        self.col_dy.resize(self.cols, [0; 2]);
+        self.screen.clear();
+        self.screen.resize(w * h, 0);
+        self.lossy.clear();
+        self.lossy.resize(tiles, false);
+        self.calm.clear();
+        self.calm.resize(tiles, 0);
+    }
+
+    /// Encodes one frame into `out`, replacing what it held.
+    pub fn encode(&mut self, f: &Frame, out: &mut Vec<u8>) -> Result<EncodeStats, Error> {
+        if !check_size(f.width, f.height) {
+            return Err(Error::BadFrame);
+        }
+        let (w, h) = (f.width as usize, f.height as usize);
+        let need = w.checked_mul(4).ok_or(Error::BadFrame)?;
+        if f.stride < need || f.data.len() < f.stride * (h - 1) + need {
+            return Err(Error::BadFrame);
+        }
+        if w != self.width || h != self.height {
+            self.resize(w, h);
+            self.need_key = true;
+        }
+        if f.format != self.format {
+            self.format = f.format;
+            self.need_key = true;
+        }
+        let key = self.need_key;
+        self.hash_frame(f, key);
+        let has_copy = self.decide(f, key);
+
+        out.clear();
+        out.push(if key { FLAG_KEY } else { 0 } | if has_copy { FLAG_COPY } else { 0 });
+        if key {
+            out.push(VERSION);
+            out.extend_from_slice(&(w as u16).to_le_bytes());
+            out.extend_from_slice(&(h as u16).to_le_bytes());
+            out.extend_from_slice(&(self.cache.len() as u16).to_le_bytes());
+        }
+        let mut stats = EncodeStats {
+            key,
+            ..EncodeStats::default()
+        };
+        self.code(f, key, has_copy, out, &mut stats);
+        stats.bytes = out.len();
+
+        std::mem::swap(&mut self.rows_cur, &mut self.rows_prev);
+        self.shown.copy_from_slice(&self.tiles_cur);
+        self.need_key = false;
+        Ok(stats)
+    }
+
+    /// Hashes every row of every column of tiles that may have changed, and
+    /// every tile from its rows.
+    fn hash_frame(&mut self, f: &Frame, key: bool) {
+        let (w, h, cols) = (self.width, self.height, self.cols);
+        match (key, f.dirty) {
+            (false, Some(dirty)) => {
+                self.look.fill(false);
+                for r in dirty {
+                    let x1 = (r.x as usize).saturating_add(r.width as usize).min(w);
+                    let y1 = (r.y as usize).saturating_add(r.height as usize).min(h);
+                    let (x0, y0) = (r.x as usize, r.y as usize);
+                    if x0 >= x1 || y0 >= y1 {
+                        continue;
+                    }
+                    for ty in y0 / TILE..=(y1 - 1) / TILE {
+                        for tx in x0 / TILE..=(x1 - 1) / TILE {
+                            self.look[ty * cols + tx] = true;
+                        }
+                    }
+                }
+            }
+            _ => self.look.fill(true),
+        }
+        // Row by row through memory, as the frame lies.
+        for y in 0..h {
+            let ty = y / TILE;
+            let line = &f.data[y * f.stride..y * f.stride + w * 4];
+            for c in 0..cols {
+                if self.look[ty * cols + c] {
+                    let x0 = c * TILE;
+                    let x1 = (x0 + TILE).min(w);
+                    self.rows_cur[c * h + y] = self.key.row(&line[x0 * 4..x1 * 4]);
+                }
+            }
+        }
+        for ty in 0..self.rows {
+            let (y0, y1) = (ty * TILE, (ty * TILE + TILE).min(h));
+            for c in 0..cols {
+                let i = ty * cols + c;
+                let span = c * h + y0..c * h + y1;
+                if self.look[i] {
+                    self.tiles_cur[i] =
+                        self.key
+                            .tile(&self.rows_cur[span], TILE.min(w - c * TILE), y1 - y0);
+                } else {
+                    let (cur, prev) = (&mut self.rows_cur, &self.rows_prev);
+                    cur[span.clone()].copy_from_slice(&prev[span]);
+                    self.tiles_cur[i] = self.shown[i];
+                }
+            }
+        }
+    }
+
+    /// Chooses what each tile becomes. Returns whether any tile is a copy.
+    fn decide(&mut self, f: &Frame, key: bool) -> bool {
+        if key {
+            self.cache.clear();
+            self.lossy.fill(false);
+        }
+        let scroll = self.cfg.scroll && !key;
+        if scroll {
+            for c in 0..self.cols {
+                let any = (0..self.rows).any(|ty| {
+                    let i = ty * self.cols + c;
+                    self.tiles_cur[i] != self.shown[i]
+                });
+                self.col_dy[c] = if any {
+                    self.scroll_candidates(c)
+                } else {
+                    [0; 2]
+                };
+            }
+        }
+        let mut has_copy = false;
+        for i in 0..self.tiles_cur.len() {
+            let t = self.tiles_cur[i];
+            let (c, ty) = (i % self.cols, i / self.cols);
+            if !key && t == self.shown[i] {
+                self.actions[i] = Action::Skip;
+                // A lossy tile that has settled is sent again, exactly.
+                if self.lossy[i] && self.cfg.sharpen_after > 0 {
+                    self.calm[i] += 1;
+                    if self.calm[i] >= self.cfg.sharpen_after {
+                        self.actions[i] = Action::Literal {
+                            solid: false,
+                            picture: false,
+                        };
+                        if self.cache.len() > 0 {
+                            self.cache.insert(t);
+                        }
+                    }
+                }
+                continue;
+            }
+            self.calm[i] = 0;
+            if is_solid(
+                f,
+                c * TILE,
+                ty * TILE,
+                TILE.min(self.width - c * TILE),
+                TILE.min(self.height - ty * TILE),
+            ) {
+                self.actions[i] = Action::Literal {
+                    solid: true,
+                    picture: false,
+                };
+                continue;
+            }
+            if scroll {
+                if let Some(dy) = self.copy_from(c, ty) {
+                    self.actions[i] = Action::Copy { dy };
+                    has_copy = true;
+                    continue;
+                }
+            }
+            if let Some(slot) = self.cache.find(t) {
+                self.actions[i] = Action::Cached { slot };
+                continue;
+            }
+            let (x0, y0) = (c * TILE, ty * TILE);
+            if self.cfg.picture_quality > 0
+                && is_picture(
+                    f,
+                    x0,
+                    y0,
+                    TILE.min(self.width - x0),
+                    TILE.min(self.height - y0),
+                )
+            {
+                self.actions[i] = Action::Literal {
+                    solid: false,
+                    picture: true,
+                };
+                continue;
+            }
+            if self.cache.len() > 0 {
+                self.cache.insert(t);
+            }
+            self.actions[i] = Action::Literal {
+                solid: false,
+                picture: false,
+            };
+        }
+        has_copy
+    }
+
+    /// The likeliest distances column `c` scrolled by, found by looking up a
+    /// few of its changed, non-blank rows among the rows it had before.
+    #[allow(clippy::needless_range_loop)]
+    fn scroll_candidates(&self, c: usize) -> [i32; 2] {
+        let h = self.height;
+        let cur = &self.rows_cur[c * h..(c + 1) * h];
+        let prev = &self.rows_prev[c * h..(c + 1) * h];
+        let telling = |y: usize| {
+            cur[y] != prev[y]
+                && (y == 0 || cur[y] != cur[y - 1])
+                && (y + 1 == h || cur[y] != cur[y + 1])
+        };
+        let n = (0..h).filter(|&y| telling(y)).count();
+        if n == 0 {
+            return [0; 2];
+        }
+        let mut votes = [(0i32, 0u32); 8];
+        let mut vote = |dy: i32, by: u32| {
+            if let Some(v) = votes.iter_mut().find(|v| v.0 == dy && v.1 > 0) {
+                v.1 += by;
+            } else if let Some(v) = votes.iter_mut().min_by_key(|v| v.1) {
+                if v.1 == 0 {
+                    *v = (dy, by);
+                }
+            }
+        };
+        if self.sess.last_dy != 0 {
+            vote(self.sess.last_dy, 1);
+        }
+        let samples = n.min(6);
+        let mut k = 0;
+        let mut seen = 0;
+        for y in 0..h {
+            if !telling(y) {
+                continue;
+            }
+            if seen == (k * n) / samples {
+                k += 1;
+                // The nearest few rows of the last frame that match it.
+                let mut found = 0;
+                for d in 1..h {
+                    for s in [y as isize - d as isize, (y + d) as isize] {
+                        if s >= 0 && (s as usize) < h && prev[s as usize] == cur[y] {
+                            vote(s as i32 - y as i32, 2);
+                            found += 1;
+                        }
+                    }
+                    if found >= 3 || (d > y && y + d >= h) {
+                        break;
+                    }
+                }
+                if k == samples {
+                    break;
+                }
+            }
+            seen += 1;
+        }
+        votes.sort_unstable_by_key(|v| std::cmp::Reverse(v.1));
+        [votes[0].0, votes[1].0]
+    }
+
+    /// Whether tile (c, ty) is exactly what the viewer showed `dy` rows below.
+    fn copy_from(&self, c: usize, ty: usize) -> Option<i32> {
+        let h = self.height;
+        let (y0, y1) = (ty * TILE, (ty * TILE + TILE).min(h));
+        let cur = &self.rows_cur[c * h + y0..c * h + y1];
+        let prev = &self.rows_prev[c * h..(c + 1) * h];
+        self.col_dy[c].into_iter().find(|&dy| {
+            if dy == 0 {
+                return false;
+            }
+            let s0 = y0 as i64 + dy as i64;
+            if s0 < 0 || s0 + (y1 - y0) as i64 > h as i64 {
+                return false;
+            }
+            let s1 = s0 as usize + (y1 - y0);
+            // The viewer's pixels there must be exact, or the copy is not.
+            let clean =
+                (s0 as usize / TILE..=(s1 - 1) / TILE).all(|t| !self.lossy[t * self.cols + c]);
+            clean && prev[s0 as usize..s1] == *cur
+        })
+    }
+
+    fn code(
+        &mut self,
+        f: &Frame,
+        key: bool,
+        has_copy: bool,
+        out: &mut Vec<u8>,
+        st: &mut EncodeStats,
+    ) {
+        if key {
+            *self.model = Model::new();
+            self.sess = Session::default();
+            self.pred.clear();
+        }
+        let n = self.cache.len() as u32;
+        // Where the viewer's next insertion goes, as it decodes this packet.
+        let mut ins = if n == 0 {
+            0
+        } else {
+            let literal = self
+                .actions
+                .iter()
+                .filter(|a| {
+                    matches!(
+                        a,
+                        Action::Literal {
+                            solid: false,
+                            picture: false
+                        }
+                    )
+                })
+                .count() as u32;
+            (self.cache.next + n - literal % n) % n
+        };
+        let mut rc = RcEnc::new(out);
+        let m = &mut *self.model;
+        for i in 0..self.actions.len() {
+            let (c, ty) = (i % self.cols, i / self.cols);
+            let a = self.actions[i];
+            let ch = a != Action::Skip;
+            self.changed[i] = ch;
+            if !key {
+                let ctx = (c > 0 && self.changed[i - 1]) as usize
+                    | ((ty > 0 && self.changed[i - self.cols]) as usize) << 1;
+                rc.bit(&mut m.changed[ctx], ch as u32);
+            }
+            if !ch {
+                st.unchanged += 1;
+                continue;
+            }
+            if has_copy {
+                rc.bit(&mut m.is_copy[0], matches!(a, Action::Copy { .. }) as u32);
+            }
+            if n > 0 && !matches!(a, Action::Copy { .. }) {
+                rc.bit(
+                    &mut m.is_cached[0],
+                    matches!(a, Action::Cached { .. }) as u32,
+                );
+            }
+            match a {
+                Action::Skip => {}
+                Action::Copy { dy } => {
+                    st.copied += 1;
+                    let (x0, y0) = (c * TILE, ty * TILE);
+                    let (w, h) = (TILE.min(self.width - x0), TILE.min(self.height - y0));
+                    load(f, x0, y0, w, h, &mut self.px[..]);
+                    show(&mut self.screen, self.width, &self.px[..], x0, y0, w, h);
+                    self.lossy[i] = false;
+                    if rc.bit(&mut m.dy_same[0], (dy == self.sess.last_dy) as u32) == 0 {
+                        let z = ((dy << 1) ^ (dy >> 31)) as u32;
+                        rc.direct(z, 16);
+                    }
+                    self.sess.last_dy = dy;
+                }
+                Action::Cached { slot } => {
+                    st.cached += 1;
+                    let (x0, y0) = (c * TILE, ty * TILE);
+                    let (w, h) = (TILE.min(self.width - x0), TILE.min(self.height - y0));
+                    load(f, x0, y0, w, h, &mut self.px[..]);
+                    show(&mut self.screen, self.width, &self.px[..], x0, y0, w, h);
+                    self.lossy[i] = false;
+                    if rc.bit(
+                        &mut m.slot_next[0],
+                        (slot == (self.sess.last_slot + 1) % n) as u32,
+                    ) == 0
+                    {
+                        let r = (ins + n - 1 - slot) % n;
+                        let k = 32 - r.leading_zeros();
+                        tree(&mut rc, &mut m.slot_class, 4, k);
+                        if k >= 2 {
+                            rc.direct(r - (1 << (k - 1)), k - 1);
+                        }
+                    }
+                    self.sess.last_slot = slot;
+                }
+                Action::Literal { solid, picture } => {
+                    st.literal += 1;
+                    let (x0, y0) = (c * TILE, ty * TILE);
+                    let (w, h) = (TILE.min(self.width - x0), TILE.min(self.height - y0));
+                    load(f, x0, y0, w, h, &mut self.px[..]);
+                    let mv = if key {
+                        None
+                    } else {
+                        let mv = if solid || picture {
+                            None
+                        } else {
+                            find_mv(
+                                &self.screen,
+                                self.width,
+                                self.height,
+                                &self.px[..],
+                                self.sess.last_mv,
+                                x0,
+                                y0,
+                                w,
+                                h,
+                            )
+                        };
+                        let mv = tile::code_mv(&mut rc, m, &mut self.sess, mv).unwrap_or(None);
+                        st.moved += mv.is_some() as u32;
+                        if let Some(v) = mv {
+                            let (sw, sh, scr) = (self.width, self.height, &self.screen);
+                            tile::fetch(
+                                |x, y| scr[y * sw + x],
+                                sw,
+                                sh,
+                                x0,
+                                y0,
+                                w,
+                                h,
+                                v,
+                                &mut self.moved[..],
+                            );
+                        }
+                        mv
+                    };
+                    if solid {
+                        st.solid += 1;
+                        let _ = tile::code_tile(
+                            &mut rc,
+                            m,
+                            &mut self.pred,
+                            &mut self.sess,
+                            &mut self.px[..],
+                            None,
+                            None,
+                            w,
+                            h,
+                            MODE_SOLID,
+                        );
+                        self.lossy[i] = false;
+                        show(&mut self.screen, self.width, &self.px[..], x0, y0, w, h);
+                        continue;
+                    }
+                    let mode = if picture { MODE_PICTURE } else { MODE_PIXELS };
+                    self.sess.quality = self.cfg.picture_quality;
+                    self.sess.plain = !picture && is_picture(f, x0, y0, w, h);
+                    let prev = if key {
+                        None
+                    } else {
+                        for r in 0..h {
+                            let o = (y0 + r) * self.width + x0;
+                            self.old[r * w..(r + 1) * w].copy_from_slice(&self.screen[o..o + w]);
+                        }
+                        Some(&self.old[..w * h])
+                    };
+                    let mark = rc.mark();
+                    let before = rc.len();
+                    Model::clone_from(&mut self.snap, m);
+                    let sess = self.sess;
+                    self.pred.begin();
+                    let _ = tile::code_tile(
+                        &mut rc,
+                        m,
+                        &mut self.pred,
+                        &mut self.sess,
+                        &mut self.px[..],
+                        prev,
+                        mv.map(|_| &self.moved[..w * h]),
+                        w,
+                        h,
+                        mode,
+                    );
+                    let mut lossy = picture;
+                    if rc.len() - before > w * h * 3 + 8 {
+                        rc.reset_to(mark);
+                        m.clone_from(&self.snap);
+                        self.sess = sess;
+                        self.pred.undo();
+                        // Exact pixels after all; cached only if the first
+                        // pass counted on it.
+                        load(f, x0, y0, w, h, &mut self.px[..]);
+                        self.sess.raw_keep = !picture;
+                        lossy = false;
+                        let _ = tile::code_tile(
+                            &mut rc,
+                            m,
+                            &mut self.pred,
+                            &mut self.sess,
+                            &mut self.px[..],
+                            None,
+                            None,
+                            w,
+                            h,
+                            MODE_RAW,
+                        );
+                    }
+                    if lossy {
+                        st.picture += 1;
+                    }
+                    if !picture && n > 0 {
+                        ins = (ins + 1) % n;
+                    }
+                    self.lossy[i] = lossy;
+                    show(&mut self.screen, self.width, &self.px[..], x0, y0, w, h);
+                }
+            }
+        }
+        rc.finish();
+    }
+}
+
+#[inline]
+fn px_at(d: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([d[o], d[o + 1], d[o + 2], 0])
+}
+
+fn is_solid(f: &Frame, x0: usize, y0: usize, w: usize, h: usize) -> bool {
+    let first = px_at(f.data, y0 * f.stride + x0 * 4);
+    (y0..y0 + h).all(|y| {
+        let o = y * f.stride + x0 * 4;
+        f.data[o..o + w * 4]
+            .chunks_exact(4)
+            .all(|p| u32::from_le_bytes([p[0], p[1], p[2], 0]) == first)
+    })
+}
+
+/// Whether a tile looks like a photo or video rather than text, icons and
+/// lines: at least half its pixels differ from both their left and upper
+/// neighbours, and it has hundreds of colours.
+fn is_picture(f: &Frame, x0: usize, y0: usize, w: usize, h: usize) -> bool {
+    if w < 8 || h < 8 {
+        return false;
+    }
+    let at = |x: usize, y: usize| {
+        let o = (y0 + y) * f.stride + (x0 + x) * 4;
+        u32::from_le_bytes([f.data[o], f.data[o + 1], f.data[o + 2], 0])
+    };
+    let mut new = 0;
+    let mut total = 0;
+    let mut seen = [0u64; 64];
+    for y in (1..h).step_by(2) {
+        for x in 1..w {
+            let p = at(x, y);
+            total += 1;
+            if p != at(x - 1, y) && p != at(x, y - 1) {
+                new += 1;
+            }
+            let b = (p.wrapping_mul(0x9E37_79B1) >> 20) as usize;
+            seen[b >> 6] |= 1 << (b & 63);
+        }
+    }
+    let colours: u32 = seen.iter().map(|v| v.count_ones()).sum();
+    new * 2 > total && colours > 256
+}
+
+/// Copies a tile out of the frame as `0x00RRGGBB` pixels.
+fn load(f: &Frame, x0: usize, y0: usize, w: usize, h: usize, px: &mut [u32]) {
+    for y in 0..h {
+        let o = (y0 + y) * f.stride + x0 * 4;
+        let row = &f.data[o..o + w * 4];
+        let dst = &mut px[y * w..(y + 1) * w];
+        match f.format {
+            PixelFormat::Bgrx => {
+                for (d, p) in dst.iter_mut().zip(row.chunks_exact(4)) {
+                    *d = (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32;
+                }
+            }
+            PixelFormat::Rgbx => {
+                for (d, p) in dst.iter_mut().zip(row.chunks_exact(4)) {
+                    *d = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+                }
+            }
+        }
+    }
+}
+
+/// Looks for where on the viewer's screen the tile in `px` came from: a
+/// chart sliding sideways, a window dragged. Only the pixels that changed
+/// count, so a plain background matching everywhere decides nothing.
+#[allow(clippy::too_many_arguments)]
+fn find_mv(
+    screen: &[u32],
+    width: usize,
+    height: usize,
+    px: &[u32],
+    last_mv: (i32, i32),
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> Option<(i32, i32)> {
+    const RANGE: i32 = 128;
+    const PROBES: usize = 48;
+    let (sw, sh) = (width as i64, height as i64);
+    let at = |x: i64, y: i64| -> Option<u32> {
+        (x >= 0 && y >= 0 && x < sw && y < sh).then(|| screen[(y * sw + x) as usize])
+    };
+    let old = |r: usize, col: usize| screen[(y0 + r) * width + x0 + col];
+    // Changed pixels on a grid, and the edges among them for the search.
+    let mut probes = [(0u8, 0u8); PROBES];
+    let (mut np, mut changed) = (0, 0u32);
+    let score = |mv: (i32, i32)| -> u32 {
+        let mut n = 0;
+        for r in (0..h).step_by(2) {
+            for col in (0..w).step_by(2) {
+                let p = px[r * w + col];
+                if p != old(r, col) {
+                    let (x, y) = (
+                        (x0 + col) as i64 + mv.0 as i64,
+                        (y0 + r) as i64 + mv.1 as i64,
+                    );
+                    n += (at(x, y) == Some(p)) as u32;
+                }
+            }
+        }
+        n
+    };
+    for r in (0..h).step_by(2) {
+        for col in (0..w).step_by(2) {
+            let p = px[r * w + col];
+            if p == old(r, col) {
+                continue;
+            }
+            changed += 1;
+            if col > 0 && p != px[r * w + col - 1] && np < PROBES && changed % 3 == 1 {
+                probes[np] = (r as u8, col as u8);
+                np += 1;
+            }
+        }
+    }
+    if changed < 4 || np == 0 {
+        return None;
+    }
+    // Votes for each shift along each axis.
+    let mut top = [(0u32, (0i32, 0i32)); 4];
+    for axis in 0..2 {
+        for d in -RANGE..=RANGE {
+            if d == 0 {
+                continue;
+            }
+            let mv = if axis == 0 { (d, 0) } else { (0, d) };
+            let n = probes[..np]
+                .iter()
+                .filter(|&&(r, col)| {
+                    let (r, col) = (r as usize, col as usize);
+                    at(
+                        (x0 + col) as i64 + d as i64 * (axis == 0) as i64,
+                        (y0 + r) as i64 + d as i64 * (axis == 1) as i64,
+                    ) == Some(px[r * w + col])
+                })
+                .count() as u32;
+            let slot = axis * 2;
+            if n > top[slot + 1].0 {
+                top[slot + 1] = (n, mv);
+                if top[slot + 1].0 > top[slot].0 {
+                    top.swap(slot, slot + 1);
+                }
+            }
+        }
+    }
+    let mut best = (changed / 3, None);
+    let mut consider = |mv: (i32, i32)| {
+        if mv != (0, 0) {
+            let s = score(mv);
+            if s > best.0 {
+                best = (s, Some(mv));
+            }
+        }
+    };
+    consider(last_mv);
+    for (n, mv) in top {
+        if n * 4 >= np as u32 {
+            consider(mv);
+        }
+    }
+    best.1
+}
+
+/// Writes a tile into the viewer's screen as the encoder tracks it.
+fn show(screen: &mut [u32], width: usize, px: &[u32], x0: usize, y0: usize, w: usize, h: usize) {
+    for r in 0..h {
+        let o = (y0 + r) * width + x0;
+        screen[o..o + w].copy_from_slice(&px[r * w..(r + 1) * w]);
+    }
+}
