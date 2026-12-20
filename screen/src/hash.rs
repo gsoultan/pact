@@ -74,9 +74,12 @@ impl Key {
             b ^= b >> 31;
         }
         let n = px.len() as u64;
-        let x = fmix(a ^ n).wrapping_add(fmix(c).rotate_left(21));
-        let y = fmix(b ^ n.rotate_left(32)).wrapping_add(fmix(d).rotate_left(43));
-        H128(fmix(x ^ y.rotate_left(7)), fmix(y.wrapping_add(x)))
+        let x = (a ^ n).wrapping_add(c.rotate_left(23)).wrapping_mul(P3) ^ d;
+        let y = (b ^ n.rotate_left(32))
+            .wrapping_add(d.rotate_left(41))
+            .wrapping_mul(P1)
+            ^ a;
+        H128(fmix(x), fmix(y))
     }
 
     /// Hashes a tile from its rows' hashes and its size.

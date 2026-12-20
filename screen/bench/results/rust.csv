@@ -1,66 +1,71 @@
 scenario,codec,frames,raw_bytes,bytes,ratio,enc_ms_frame,worst_enc_ms,dec_ms_frame
-dashboard,pact-screen,40,248832000,560881,443.6,11.42,57.65,7.50
-dashboard,pact-screen no cache,40,248832000,569415,437.0,14.16,82.38,9.15
-dashboard,pact-screen pictures q85,40,248832000,399212,623.3,11.80,51.84,7.11
-dashboard,pact-screen pictures q70,40,248832000,391385,635.8,12.31,40.03,7.17
-dashboard,pact-screen pictures q85 then exact after 10 still frames,40,248832000,582585,427.1,13.77,49.82,8.19
-dashboard,argus today (tiles + RLE + moves),40,248832000,2332673,106.7,14.85,19.83,0.00
-dashboard,argus today + zstd-3,40,248832000,1536763,161.9,15.17,23.14,0.00
-dashboard,zstd-1 per frame,40,248832000,28835301,8.6,4.64,5.56,3.04
-dashboard,zstd-3 per frame,40,248832000,24527437,10.1,7.24,9.58,2.06
-dashboard,zstd-19 per frame,40,248832000,19373903,12.8,353.22,421.81,3.79
-dashboard,lz4 per frame,40,248832000,35013188,7.1,3.66,5.73,2.69
-dashboard,pact-3 per frame,40,248832000,24428747,10.2,9.71,11.84,2.87
-dashboard,zstd-3 on frame XOR previous,40,248832000,1957766,127.1,2.31,8.86,0.00
-scroll,pact-screen,60,373248000,132753,2811.6,7.70,40.41,4.40
-scroll,pact-screen no cache,60,373248000,133460,2796.7,8.21,39.22,4.59
-scroll,pact-screen pictures q85,60,373248000,132753,2811.6,8.27,34.29,4.47
-scroll,pact-screen pictures q70,60,373248000,132753,2811.6,8.73,42.48,4.82
-scroll,pact-screen pictures q85 then exact after 10 still frames,60,373248000,132753,2811.6,8.29,37.43,4.44
-scroll,argus today (tiles + RLE + moves),60,373248000,1489146,250.6,13.41,17.24,0.00
-scroll,argus today + zstd-3,60,373248000,768540,485.7,13.77,15.65,0.00
-scroll,zstd-1 per frame,60,373248000,9177405,40.7,2.79,3.15,1.51
-scroll,zstd-3 per frame,60,373248000,7296882,51.2,3.23,5.22,1.43
-scroll,zstd-19 per frame,60,373248000,5270008,70.8,367.95,476.41,1.45
-scroll,lz4 per frame,60,373248000,18454422,20.2,2.75,4.82,3.05
-scroll,pact-3 per frame,60,373248000,7548824,49.4,3.17,4.06,1.78
-scroll,zstd-3 on frame XOR previous,60,373248000,18131711,20.6,4.97,6.43,0.00
-switching,pact-screen,45,279936000,457176,612.3,27.51,72.96,14.86
-switching,pact-screen no cache,45,279936000,1196632,233.9,54.88,95.71,34.16
-switching,pact-screen pictures q85,45,279936000,457176,612.3,26.66,65.95,13.89
-switching,pact-screen pictures q70,45,279936000,457176,612.3,29.65,81.52,15.80
-switching,pact-screen pictures q85 then exact after 10 still frames,45,279936000,457176,612.3,30.27,75.00,15.69
-switching,argus today (tiles + RLE + moves),45,279936000,18712518,15.0,20.63,25.67,0.00
-switching,argus today + zstd-3,45,279936000,3781945,74.0,20.98,30.11,0.00
-switching,zstd-1 per frame,45,279936000,6178465,45.3,2.59,3.86,1.44
-switching,zstd-3 per frame,45,279936000,4000397,70.0,2.56,3.11,1.15
-switching,zstd-19 per frame,45,279936000,2857746,98.0,273.77,431.08,1.32
-switching,lz4 per frame,45,279936000,15339368,18.2,3.42,5.78,3.61
-switching,pact-3 per frame,45,279936000,4266403,65.6,3.33,5.21,1.92
-switching,zstd-3 on frame XOR previous,45,279936000,11288993,24.8,6.12,9.93,0.00
-terminal,pact-screen,60,373248000,113938,3275.9,11.55,45.00,7.15
-terminal,pact-screen no cache,60,373248000,148927,2506.2,15.08,52.02,9.17
-terminal,pact-screen pictures q85,60,373248000,113938,3275.9,9.56,41.35,5.19
-terminal,pact-screen pictures q70,60,373248000,113938,3275.9,10.76,38.23,6.03
-terminal,pact-screen pictures q85 then exact after 10 still frames,60,373248000,113938,3275.9,10.10,49.51,5.73
-terminal,argus today (tiles + RLE + moves),60,373248000,12603546,29.6,15.31,18.83,0.00
-terminal,argus today + zstd-3,60,373248000,1947778,191.6,16.53,20.18,0.00
-terminal,zstd-1 per frame,60,373248000,9420813,39.6,3.03,5.51,1.31
-terminal,zstd-3 per frame,60,373248000,3890771,95.9,2.55,3.40,0.86
-terminal,zstd-19 per frame,60,373248000,2634025,141.7,264.93,362.99,1.22
-terminal,lz4 per frame,60,373248000,31188313,12.0,3.81,6.56,4.33
-terminal,pact-3 per frame,60,373248000,4467595,83.5,2.34,2.64,1.26
-terminal,zstd-3 on frame XOR previous,60,373248000,7395248,50.5,3.58,4.55,0.00
-typing,pact-screen,60,373248000,39282,9501.8,3.12,31.68,0.80
-typing,pact-screen no cache,60,373248000,39425,9467.3,2.94,35.45,0.81
-typing,pact-screen pictures q85,60,373248000,39282,9501.8,3.34,29.82,0.80
-typing,pact-screen pictures q70,60,373248000,39282,9501.8,3.51,33.29,0.83
-typing,pact-screen pictures q85 then exact after 10 still frames,60,373248000,39282,9501.8,3.90,32.59,0.93
-typing,argus today (tiles + RLE + moves),60,373248000,351696,1061.3,13.20,13.92,0.00
-typing,argus today + zstd-3,60,373248000,199639,1869.6,14.10,17.06,0.00
-typing,zstd-1 per frame,60,373248000,6168381,60.5,2.10,3.53,1.47
-typing,zstd-3 per frame,60,373248000,4850247,77.0,2.43,3.03,1.34
-typing,zstd-19 per frame,60,373248000,3598226,103.7,198.47,252.69,1.39
-typing,lz4 per frame,60,373248000,11895593,31.4,2.18,5.34,1.72
-typing,pact-3 per frame,60,373248000,5108585,73.1,2.56,3.16,1.75
-typing,zstd-3 on frame XOR previous,60,373248000,131150,2846.0,1.98,4.19,0.00
+dashboard,pact-screen,40,248832000,559112,445.0,7.69,61.64,4.90
+dashboard,pact-screen fast,40,248832000,1259515,197.6,3.77,42.37,2.02
+dashboard,pact-screen no cache,40,248832000,566947,438.9,8.62,64.49,4.85
+dashboard,pact-screen pictures q85,40,248832000,397445,626.1,7.83,43.09,4.27
+dashboard,pact-screen pictures q70,40,248832000,389618,638.7,7.91,37.83,4.43
+dashboard,pact-screen pictures q85 then exact after 10 still frames,40,248832000,580943,428.3,8.60,44.23,4.98
+dashboard,argus today (tiles + RLE + moves),40,248832000,2332673,106.7,15.29,17.48,0.00
+dashboard,argus today + zstd-3,40,248832000,1536763,161.9,15.91,28.67,0.00
+dashboard,zstd-1 per frame,40,248832000,28835301,8.6,5.40,6.20,3.65
+dashboard,zstd-3 per frame,40,248832000,24527437,10.1,10.38,15.01,3.23
+dashboard,zstd-19 per frame,40,248832000,19373903,12.8,404.88,568.23,4.33
+dashboard,lz4 per frame,40,248832000,35013188,7.1,3.95,6.42,2.88
+dashboard,pact-3 per frame,40,248832000,24428747,10.2,13.05,13.54,3.99
+dashboard,zstd-3 on frame XOR previous,40,248832000,1957766,127.1,2.83,10.99,0.00
+scroll,pact-screen,60,373248000,130545,2859.2,5.05,22.37,2.92
+scroll,pact-screen fast,60,373248000,684062,545.6,2.37,5.48,1.47
+scroll,pact-screen no cache,60,373248000,130170,2867.4,5.00,18.76,2.56
+scroll,pact-screen pictures q85,60,373248000,130545,2859.2,5.29,19.30,2.99
+scroll,pact-screen pictures q70,60,373248000,130545,2859.2,5.42,21.32,2.96
+scroll,pact-screen pictures q85 then exact after 10 still frames,60,373248000,130545,2859.2,5.08,19.21,2.86
+scroll,argus today (tiles + RLE + moves),60,373248000,1489146,250.6,15.39,17.16,0.00
+scroll,argus today + zstd-3,60,373248000,768540,485.7,15.90,17.09,0.00
+scroll,zstd-1 per frame,60,373248000,9177405,40.7,3.15,4.82,1.79
+scroll,zstd-3 per frame,60,373248000,7296882,51.2,3.40,4.57,1.64
+scroll,zstd-19 per frame,60,373248000,5270008,70.8,435.15,514.77,1.59
+scroll,lz4 per frame,60,373248000,18454422,20.2,3.30,5.45,3.48
+scroll,pact-3 per frame,60,373248000,7548824,49.4,3.90,4.41,2.17
+scroll,zstd-3 on frame XOR previous,60,373248000,18131711,20.6,5.98,7.28,0.00
+switching,pact-screen,45,279936000,449283,623.1,11.35,26.39,7.76
+switching,pact-screen fast,45,279936000,3319050,84.3,3.84,7.11,3.08
+switching,pact-screen no cache,45,279936000,1155726,242.2,22.30,32.57,14.88
+switching,pact-screen pictures q85,45,279936000,449283,623.1,12.28,29.51,8.07
+switching,pact-screen pictures q70,45,279936000,449283,623.1,12.15,28.79,7.67
+switching,pact-screen pictures q85 then exact after 10 still frames,45,279936000,449283,623.1,12.16,29.54,7.75
+switching,argus today (tiles + RLE + moves),45,279936000,18712518,15.0,21.88,23.68,0.00
+switching,argus today + zstd-3,45,279936000,3781945,74.0,24.41,29.63,0.00
+switching,zstd-1 per frame,45,279936000,6178465,45.3,2.84,3.32,1.62
+switching,zstd-3 per frame,45,279936000,4000397,70.0,2.77,3.86,1.29
+switching,zstd-19 per frame,45,279936000,2857746,98.0,317.49,459.97,1.48
+switching,lz4 per frame,45,279936000,15339368,18.2,3.61,5.36,3.62
+switching,pact-3 per frame,45,279936000,4266403,65.6,3.24,4.06,1.91
+switching,zstd-3 on frame XOR previous,45,279936000,11288993,24.8,5.67,6.75,0.00
+terminal,pact-screen,60,373248000,117274,3182.7,5.63,28.51,3.10
+terminal,pact-screen fast,60,373248000,893980,417.5,2.59,6.32,1.77
+terminal,pact-screen no cache,60,373248000,148947,2505.9,6.63,23.99,3.49
+terminal,pact-screen pictures q85,60,373248000,117274,3182.7,6.04,26.42,3.29
+terminal,pact-screen pictures q70,60,373248000,117274,3182.7,5.88,25.90,3.18
+terminal,pact-screen pictures q85 then exact after 10 still frames,60,373248000,117274,3182.7,5.95,26.43,3.26
+terminal,argus today (tiles + RLE + moves),60,373248000,12772803,29.2,16.66,18.73,0.00
+terminal,argus today + zstd-3,60,373248000,1949088,191.5,17.30,19.47,0.00
+terminal,zstd-1 per frame,60,373248000,9420813,39.6,3.17,3.55,1.47
+terminal,zstd-3 per frame,60,373248000,3890771,95.9,2.50,5.73,0.88
+terminal,zstd-19 per frame,60,373248000,2634025,141.7,293.21,329.53,1.37
+terminal,lz4 per frame,60,373248000,31188313,12.0,5.31,7.56,5.58
+terminal,pact-3 per frame,60,373248000,4467595,83.5,2.74,2.96,1.44
+terminal,zstd-3 on frame XOR previous,60,373248000,7395248,50.5,4.03,4.65,0.00
+typing,pact-screen,60,373248000,39050,9558.2,2.30,17.88,0.38
+typing,pact-screen fast,60,373248000,137202,2720.4,1.90,4.43,0.16
+typing,pact-screen no cache,60,373248000,39089,9548.7,2.29,15.17,0.27
+typing,pact-screen pictures q85,60,373248000,39050,9558.2,2.35,16.96,0.32
+typing,pact-screen pictures q70,60,373248000,39050,9558.2,2.99,16.01,0.34
+typing,pact-screen pictures q85 then exact after 10 still frames,60,373248000,39050,9558.2,2.73,17.75,0.35
+typing,argus today (tiles + RLE + moves),60,373248000,351696,1061.3,15.20,17.05,0.00
+typing,argus today + zstd-3,60,373248000,199639,1869.6,15.09,16.31,0.00
+typing,zstd-1 per frame,60,373248000,6168381,60.5,2.29,2.71,1.61
+typing,zstd-3 per frame,60,373248000,4850247,77.0,2.54,2.65,1.45
+typing,zstd-19 per frame,60,373248000,3598226,103.7,229.04,281.16,1.51
+typing,lz4 per frame,60,373248000,11895593,31.4,2.26,4.86,1.88
+typing,pact-3 per frame,60,373248000,5108585,73.1,3.04,3.21,2.07
+typing,zstd-3 on frame XOR previous,60,373248000,131150,2846.0,2.14,4.40,0.00

@@ -60,7 +60,15 @@ fn steady_state_allocates_nothing() {
         sharpen_after: 2,
         ..EncoderConfig::default()
     };
-    for cfg in [EncoderConfig::default(), lossy] {
+    let fast = EncoderConfig {
+        fast: true,
+        ..EncoderConfig::default()
+    };
+    let fast_lossy = EncoderConfig {
+        fast: true,
+        ..lossy
+    };
+    for cfg in [EncoderConfig::default(), lossy, fast, fast_lossy] {
         let mut enc = Encoder::new(cfg);
         let mut dec = Decoder::new();
         let mut out = Vec::with_capacity(max_packet_len(w as u32, h as u32));
