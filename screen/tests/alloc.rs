@@ -55,25 +55,32 @@ fn steady_state_allocates_nothing() {
     let frames: Vec<Vec<u8>> = (0..16)
         .map(|i| picture(w, h, (i % 5) * 23, (i / 5) as u32))
         .collect();
-    let mut enc = Encoder::new(EncoderConfig::default());
-    let mut dec = Decoder::new();
-    let mut out = Vec::with_capacity(max_packet_len(w as u32, h as u32));
-    let run = |enc: &mut Encoder, dec: &mut Decoder, out: &mut Vec<u8>| {
-        for (k, f) in frames.iter().enumerate() {
-            if k == 9 {
-                enc.request_key();
-            }
-            enc.encode(
-                &Frame::new(f, w as u32, h as u32, w * 4, PixelFormat::Bgrx),
-                out,
-            )
-            .unwrap();
-            dec.decode(out).unwrap();
-        }
+    let lossy = EncoderConfig {
+        picture_quality: 70,
+        sharpen_after: 2,
+        ..EncoderConfig::default()
     };
-    run(&mut enc, &mut dec, &mut out); // warm up: sizes, the scroll buffer
-    let before = ALLOCS.load(Ordering::Relaxed);
-    run(&mut enc, &mut dec, &mut out);
-    run(&mut enc, &mut dec, &mut out);
-    assert_eq!(ALLOCS.load(Ordering::Relaxed) - before, 0);
+    for cfg in [EncoderConfig::default(), lossy] {
+        let mut enc = Encoder::new(cfg);
+        let mut dec = Decoder::new();
+        let mut out = Vec::with_capacity(max_packet_len(w as u32, h as u32));
+        let run = |enc: &mut Encoder, dec: &mut Decoder, out: &mut Vec<u8>| {
+            for (k, f) in frames.iter().enumerate() {
+                if k == 9 {
+                    enc.request_key();
+                }
+                enc.encode(
+                    &Frame::new(f, w as u32, h as u32, w * 4, PixelFormat::Bgrx),
+                    out,
+                )
+                .unwrap();
+                dec.decode(out).unwrap();
+            }
+        };
+        run(&mut enc, &mut dec, &mut out); // warm up: sizes, the scroll buffer
+        let before = ALLOCS.load(Ordering::Relaxed);
+        run(&mut enc, &mut dec, &mut out);
+        run(&mut enc, &mut dec, &mut out);
+        assert_eq!(ALLOCS.load(Ordering::Relaxed) - before, 0);
+    }
 }

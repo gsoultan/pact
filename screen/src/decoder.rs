@@ -1,5 +1,5 @@
 use crate::rc::{Coder, RcDec, tree};
-use crate::tile::{self, MODE_SOLID, Model, Pred, Session, TILE, TILE_PX};
+use crate::tile::{self, MODE_PIXELS, MODE_RAW, Model, Pred, Session, TILE, TILE_PX};
 use crate::{Error, FLAG_COPY, FLAG_KEY, KEY_HEADER, MAX_CACHE_TILES, VERSION, check_size};
 
 /// What one packet changed.
@@ -33,6 +33,8 @@ pub struct Decoder {
     sess: Session,
     pred: Pred,
     px: Box<[u32; TILE_PX]>,
+    old: Box<[u32; TILE_PX]>,
+    moved: Box<[u32; TILE_PX]>,
 }
 
 impl Default for Decoder {
@@ -59,6 +61,8 @@ impl Decoder {
             sess: Session::default(),
             pred: Pred::new(),
             px: Box::new([0; TILE_PX]),
+            old: Box::new([0; TILE_PX]),
+            moved: Box::new([0; TILE_PX]),
         }
     }
 
@@ -191,19 +195,40 @@ impl Decoder {
                 self.px[..w * h].copy_from_slice(&self.cache[base..base + w * h]);
                 put(&mut self.fb, self.width, &self.px[..], x0, y0, w, h);
             } else {
+                let mv = if key {
+                    None
+                } else {
+                    tile::code_mv(&mut rc, m, &mut self.sess, None).map_err(|_| Error::Corrupt)?
+                };
+                if let Some(v) = mv {
+                    let (fw, fh, fb) = (self.width, self.height, &self.fb);
+                    let at = |x: usize, y: usize| {
+                        let o = (y * fw + x) * 4;
+                        (fb[o] as u32) << 16 | (fb[o + 1] as u32) << 8 | fb[o + 2] as u32
+                    };
+                    tile::fetch(at, fw, fh, x0, y0, w, h, v, &mut self.moved[..]);
+                }
+                let prev = if key {
+                    None
+                } else {
+                    take(&self.fb, self.width, &mut self.old[..], x0, y0, w, h);
+                    Some(&self.old[..w * h])
+                };
                 let mode = tile::code_tile(
                     &mut rc,
                     m,
                     &mut self.pred,
                     &mut self.sess,
                     &mut self.px[..],
+                    prev,
+                    mv.map(|_| &self.moved[..w * h]),
                     w,
                     h,
                     0,
                 )
                 .map_err(|_| Error::Corrupt)?;
                 put(&mut self.fb, self.width, &self.px[..], x0, y0, w, h);
-                if mode != MODE_SOLID && n > 0 {
+                if (mode == MODE_PIXELS || mode == MODE_RAW) && n > 0 {
                     let slot = self.ins as usize;
                     self.ins = (self.ins + 1) % n;
                     let base = slot * TILE_PX;
@@ -255,6 +280,20 @@ fn put(fb: &mut [u8], width: usize, px: &[u32], x0: usize, y0: usize, w: usize, 
         let row = &mut fb[o..o + w * 4];
         for (d, &p) in row.chunks_exact_mut(4).zip(&px[r * w..(r + 1) * w]) {
             d.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255]);
+        }
+    }
+}
+
+/// Reads a tile of the screen as it is now.
+fn take(fb: &[u8], width: usize, px: &mut [u32], x0: usize, y0: usize, w: usize, h: usize) {
+    let stride = width * 4;
+    for r in 0..h {
+        let o = (y0 + r) * stride + x0 * 4;
+        for (d, s) in px[r * w..(r + 1) * w]
+            .iter_mut()
+            .zip(fb[o..o + w * 4].chunks_exact(4))
+        {
+            *d = (s[0] as u32) << 16 | (s[1] as u32) << 8 | s[2] as u32;
         }
     }
 }

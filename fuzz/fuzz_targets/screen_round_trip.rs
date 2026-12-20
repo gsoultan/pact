@@ -1,6 +1,7 @@
 #![no_main]
 
-// Any small screen, any two frames: what comes out is what went in.
+// Any small screen, any few frames: what comes out is what went in, and with
+// lossy pictures on, it is exact once the screen holds still.
 use libfuzzer_sys::fuzz_target;
 use pact_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat};
 
@@ -16,13 +17,23 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let frame = |k: usize| -> Vec<u8> { (0..w * h * 4).map(|i| px[(i + k * 7) % px.len()]).collect() };
-    let mut enc = Encoder::new(EncoderConfig { cache_tiles: cache, scroll: data[3] & 1 == 1 });
+    let lossy = data[3] & 2 == 2;
+    let mut enc = Encoder::new(EncoderConfig {
+        cache_tiles: cache,
+        scroll: data[3] & 1 == 1,
+        picture_quality: if lossy { 20 + data[3] as u8 % 80 } else { 0 },
+        sharpen_after: 1,
+    });
     let mut dec = Decoder::new();
     let mut out = Vec::new();
-    for k in 0..3 {
-        let f = frame(k);
+    for k in 0..5 {
+        // With lossy pictures the last frames repeat, so they must come out exact.
+        let f = frame(if lossy { k.min(2) } else { k });
         enc.encode(&Frame::new(&f, w as u32, h as u32, w * 4, PixelFormat::Bgrx), &mut out).unwrap();
         dec.decode(&out).unwrap();
+        if lossy && k < 4 {
+            continue;
+        }
         for (s, d) in f.chunks_exact(4).zip(dec.pixels().chunks_exact(4)) {
             assert_eq!([s[2], s[1], s[0], 255], [d[0], d[1], d[2], d[3]]);
         }

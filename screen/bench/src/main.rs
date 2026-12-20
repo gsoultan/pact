@@ -60,6 +60,7 @@ fn screen(c: &Clip, cfg: EncoderConfig, label: &str) -> Row {
     let mut dec = Decoder::new();
     let mut out = Vec::with_capacity(max_packet_len(c.w as u32, c.h as u32));
     let (mut te, mut td, mut worst, mut bytes) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0);
+    let (mut sq, mut n) = (0.0f64, 0.0f64);
     for f in &c.frames {
         let frame = Frame::new(f, c.w as u32, c.h as u32, c.w * 4, PixelFormat::Bgrx);
         let t = Instant::now();
@@ -74,10 +75,24 @@ fn screen(c: &Clip, cfg: EncoderConfig, label: &str) -> Row {
         let t = Instant::now();
         dec.decode(&out).unwrap();
         td += t.elapsed();
-        // Exact, every pixel.
-        for (s, d) in f.chunks_exact(4).zip(dec.pixels().chunks_exact(4)) {
-            assert!(s[0] == d[2] && s[1] == d[1] && s[2] == d[0], "{}: pixels differ", c.name);
+        if cfg.picture_quality == 0 {
+            // Exact, every pixel.
+            for (s, d) in f.chunks_exact(4).zip(dec.pixels().chunks_exact(4)) {
+                assert!(s[0] == d[2] && s[1] == d[1] && s[2] == d[0], "{}: pixels differ", c.name);
+            }
+        } else {
+            for (s, d) in f.chunks_exact(4).zip(dec.pixels().chunks_exact(4)) {
+                for k in 0..3 {
+                    let e = s[2 - k] as f64 - d[k] as f64;
+                    sq += e * e;
+                }
+            }
+            n += c.w as f64 * c.h as f64 * 3.0;
         }
+    }
+    if n > 0.0 {
+        let psnr = if sq == 0.0 { f64::INFINITY } else { 10.0 * (255.0f64 * 255.0 / (sq / n)).log10() };
+        eprintln!("{} {label}: PSNR {psnr:.2} dB", c.name);
     }
     Row { codec: label.into(), bytes, enc: te, dec: td, worst_enc: worst }
 }
@@ -298,8 +313,10 @@ fn main() {
         let raw = c.w * c.h * 3 * c.frames.len();
         let mut rows = vec![
             screen(&c, EncoderConfig::default(), "pact-screen"),
-            screen(&c, EncoderConfig { cache_tiles: 0, scroll: true }, "pact-screen no cache"),
-            screen(&c, EncoderConfig { cache_tiles: 512, scroll: true }, "pact-screen cache 512"),
+            screen(&c, EncoderConfig { cache_tiles: 0, scroll: true, ..EncoderConfig::default() }, "pact-screen no cache"),
+            screen(&c, EncoderConfig { picture_quality: 85, ..EncoderConfig::default() }, "pact-screen pictures q85"),
+            screen(&c, EncoderConfig { picture_quality: 70, ..EncoderConfig::default() }, "pact-screen pictures q70"),
+            screen(&c, EncoderConfig { picture_quality: 85, sharpen_after: 10, ..EncoderConfig::default() }, "pact-screen pictures q85, exact after 10 frames"),
         ];
         if !quick {
             rows.push(argus(&c, "argus today (tiles + RLE + moves)", None));

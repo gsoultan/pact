@@ -30,15 +30,19 @@
 //! the stream (until the next key packet), so each packet starts from what
 //! the ones before it learned.
 
+use crate::picture::{PicModel, PicWork, code_picture};
 use crate::rc::{Coder, PROB_INIT, tree};
 
 pub(crate) const TILE: usize = 64;
 pub(crate) const TILE_PX: usize = TILE * TILE;
 
 pub(crate) const MODE_SOLID: u32 = 0;
-/// Mode 1 is not used (it was a per-tile palette, before the colour cache).
+/// Lossy, transform coded: see `picture.rs`.
+pub(crate) const MODE_PICTURE: u32 = 1;
 pub(crate) const MODE_PIXELS: u32 = 2;
 pub(crate) const MODE_RAW: u32 = 3;
+/// What `code_tile` returns for a raw tile the viewer does not cache.
+pub(crate) const MODE_RAW_UNCACHED: u32 = 4;
 
 /// Every adaptive probability of a stream. It lives as long as the stream
 /// (until the next key packet), so each packet starts from what the ones
@@ -53,11 +57,16 @@ pub(crate) struct Model {
     pub slot_class: [u16; 16],
     pub mode: [u16; 4],
     pub solid_same: [u16; 2],
+    pub raw_keep: [u16; 2],
     pub color: [[u16; 256]; 3],
     pub cc_hit: [u16; 4],
     pub cc_idx: [u16; 1 << CC_BITS],
-    pub eq: [[u16; 256]; 6],
-    pub tc_class: [[u16; 16]; 81],
+    pub eq: [[u16; 256]; 8],
+    pub mv_has: [u16; 2],
+    pub mv_same: [u16; 2],
+    pub mv_val: [[u16; 16]; 2],
+    pub pic: PicModel,
+    pub tc_class: [[u16; 16]; 90],
     pub tc_mant: [[[u16; 8]; 9]; 3],
 }
 
@@ -72,11 +81,16 @@ impl Model {
             slot_class: [PROB_INIT; 16],
             mode: [PROB_INIT; 4],
             solid_same: [PROB_INIT; 2],
+            raw_keep: [PROB_INIT; 2],
             color: [[PROB_INIT; 256]; 3],
             cc_hit: [PROB_INIT; 4],
             cc_idx: [PROB_INIT; 1 << CC_BITS],
-            eq: [[PROB_INIT; 256]; 6],
-            tc_class: [[PROB_INIT; 16]; 81],
+            eq: [[PROB_INIT; 256]; 8],
+            mv_has: [PROB_INIT; 2],
+            mv_same: [PROB_INIT; 2],
+            mv_val: [[PROB_INIT; 16]; 2],
+            pic: PicModel::new(),
+            tc_class: [[PROB_INIT; 16]; 90],
             tc_mant: [[[PROB_INIT; 8]; 9]; 3],
         }
     }
@@ -92,7 +106,8 @@ const CC_BASE: usize = 2 * PRED_SIZE;
 fn cc_slot(p: u32) -> usize {
     (p.wrapping_mul(0x1E35_A7BD) >> (32 - CC_BITS)) as usize
 }
-const NONE: u32 = 0xFF00_0000;
+/// No pixel: outside the tile or the screen. No real pixel has these bits.
+pub(crate) const NONE: u32 = 0xFF00_0000;
 const VALID: u32 = 1 << 26;
 
 /// Pixels seen after a neighbourhood, to predict the next pixel after the
@@ -104,6 +119,7 @@ pub(crate) struct Pred {
     t: Vec<u32>,
     /// Entries changed since `begin`, to put back on `undo`.
     log: Vec<(u32, u32)>,
+    pub pic: Box<PicWork>,
 }
 
 impl Pred {
@@ -111,6 +127,7 @@ impl Pred {
         Pred {
             t: vec![0; 2 * PRED_SIZE + (1 << CC_BITS)],
             log: Vec::with_capacity(3 * TILE_PX),
+            pic: PicWork::new(),
         }
     }
 
@@ -167,6 +184,12 @@ pub(crate) struct Session {
     pub last_solid: u32,
     pub last_dy: i32,
     pub last_slot: u32,
+    /// The quality the encoder codes picture tiles at.
+    pub quality: u8,
+    /// Whether the encoder means a raw tile to be cached.
+    pub raw_keep: bool,
+    /// The last motion vector sent.
+    pub last_mv: (i32, i32),
 }
 
 /// The tile data was not something an encoder writes.
@@ -184,8 +207,9 @@ fn code_color<C: Coder>(c: &mut C, m: &mut Model, prev: u32, v: u32) -> u32 {
     out
 }
 
-/// Codes a tile in `mode`. In the encoder `px` holds the pixels and `pal`
-/// the palette (for the palette mode); in the decoder both are filled in.
+/// Codes a tile in `mode`. In the encoder `px` holds the pixels; in the
+/// decoder it is filled in. `prev` is what the viewer showed in the tile
+/// before, when it showed anything.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn code_tile<C: Coder>(
     c: &mut C,
@@ -193,6 +217,8 @@ pub(crate) fn code_tile<C: Coder>(
     pr: &mut Pred,
     s: &mut Session,
     px: &mut [u32],
+    prev: Option<&[u32]>,
+    moved: Option<&[u32]>,
     w: usize,
     h: usize,
     mode: u32,
@@ -211,11 +237,18 @@ pub(crate) fn code_tile<C: Coder>(
             px.fill(v);
         }
         MODE_RAW => {
+            // Whether the viewer caches it: not when it stands in for a
+            // picture tile, which the encoder never counts on being cached.
+            let keep = c.bit(&mut m.raw_keep[0], s.raw_keep as u32);
             for p in px.iter_mut() {
                 *p = c.direct(*p, 24);
             }
+            if keep == 0 {
+                return Ok(MODE_RAW_UNCACHED);
+            }
         }
-        MODE_PIXELS => code_pixels(c, m, pr, px, w, h)?,
+        MODE_PIXELS => code_pixels(c, m, pr, px, prev, moved, w, h)?,
+        MODE_PICTURE => code_picture(c, &mut m.pic, &mut pr.pic, px, w, h, s.quality)?,
         _ => return Err(Bad),
     }
     Ok(mode)
@@ -227,14 +260,19 @@ pub(crate) struct Near {
     l: Option<u32>,
     u: Option<u32>,
     ul: Option<u32>,
+    /// The pixel at the tile's motion vector.
+    mv: Option<u32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn code_pixels<C: Coder>(
     c: &mut C,
     m: &mut Model,
     pr: &mut Pred,
     px: &mut [u32],
+    prev: Option<&[u32]>,
+    moved: Option<&[u32]>,
     w: usize,
     h: usize,
 ) -> Result<(), Bad> {
@@ -273,7 +311,40 @@ fn code_pixels<C: Coder>(
             let sure6 = (p6 != NONE && conf(e6) > 0) as usize;
             let nctx = |v: u32| near | (eq(v, p6) as usize) << 4 | sure6 << 5;
             let pctx = |e: u32| conf(e) | (eq(p4, p6) as usize) << 2 | (eq(l, u) as usize) << 3;
+            // What the viewer showed here before, and whether the pixels
+            // around it are still what they were.
+            let (t, tctx) = match prev {
+                Some(pv) => {
+                    let same = |ok: bool, j: usize| ok && px[j] == pv[j];
+                    let c = same(x > 0, i.wrapping_sub(1)) as usize
+                        | (same(y > 0, i.wrapping_sub(w)) as usize) << 1
+                        | (same(y > 0 && x + 1 < w, i.wrapping_sub(w).wrapping_add(1)) as usize)
+                            << 2
+                        | (eq(pv[i], l) as usize) << 3
+                        | (eq(pv[i], u) as usize) << 4
+                        | (eq(pv[i], p6) as usize) << 5;
+                    (pv[i], c)
+                }
+                None => (NONE, 0),
+            };
+            // What the viewer showed at the tile's motion vector.
+            let (mvp, mctx) = match moved {
+                Some(mv) => {
+                    let same = |ok: bool, j: usize| ok && px[j] == mv[j];
+                    let c = same(x > 0, i.wrapping_sub(1)) as usize
+                        | (same(y > 0, i.wrapping_sub(w)) as usize) << 1
+                        | (same(y > 0 && x + 1 < w, i.wrapping_sub(w).wrapping_add(1)) as usize)
+                            << 2
+                        | (eq(mv[i], t) as usize) << 3
+                        | (eq(mv[i], l) as usize) << 4
+                        | (eq(mv[i], u) as usize) << 5;
+                    (mv[i], c)
+                }
+                None => (NONE, 0),
+            };
             let cands = [
+                (mvp, mctx),
+                (t, tctx),
                 (l, nctx(l)),
                 (u, nctx(u)),
                 (p6, pctx(e6)),
@@ -315,6 +386,7 @@ fn code_pixels<C: Coder>(
                         l: (l != NONE).then_some(l),
                         u: (u != NONE).then_some(u),
                         ul: (ul != NONE).then_some(ul),
+                        mv: (mvp != NONE).then_some(mvp),
                     };
                     let v = code_true(c, m, near, p)?;
                     pr.set(CC_BASE + cc_slot(v), v | VALID, log);
@@ -367,10 +439,12 @@ fn bucket(a: u32) -> usize {
 fn code_true<C: Coder>(c: &mut C, m: &mut Model, n: Near, p: u32) -> Result<u32, Bad> {
     let v = split(p);
     let (l, u, ul) = (n.l.map(split), n.u.map(split), n.ul.map(split));
+    let mv = n.mv.map(split);
     let mut out = [0u8; 3];
     let mut gclass = 0usize;
     for ch in 0..3 {
         let (pred, act) = match (l, u, ul) {
+            _ if mv.is_some() => (mv.unwrap_or_default()[ch], 9),
             (Some(l), Some(u), Some(ul)) => {
                 let d = |a: u8, b: u8| (a as i32 - b as i32).unsigned_abs();
                 (
@@ -391,7 +465,7 @@ fn code_true<C: Coder>(c: &mut C, m: &mut Model, n: Near, p: u32) -> Result<u32,
         let ctx = if ch == 0 {
             act
         } else {
-            9 + (ch - 1) * 36 + act * 4 + gclass
+            10 + (ch - 1) * 40 + act * 4 + gclass
         };
         let k = tree(c, &mut m.tc_class[ctx], 4, 32 - z.leading_zeros());
         let z = match k {
@@ -427,4 +501,60 @@ fn code_true<C: Coder>(c: &mut C, m: &mut Model, n: Near, p: u32) -> Result<u32,
     }
     let g = out[0];
     Ok((out[1].wrapping_add(g) as u32) << 16 | (g as u32) << 8 | out[2].wrapping_add(g) as u32)
+}
+
+/// Codes a tile's motion vector: whether it has one, then the vector.
+pub(crate) fn code_mv<C: Coder>(
+    c: &mut C,
+    m: &mut Model,
+    s: &mut Session,
+    mv: Option<(i32, i32)>,
+) -> Result<Option<(i32, i32)>, Bad> {
+    if c.bit(&mut m.mv_has[0], mv.is_some() as u32) == 0 {
+        return Ok(None);
+    }
+    let v = mv.unwrap_or((0, 0));
+    let v = if c.bit(&mut m.mv_same[0], (v == s.last_mv) as u32) == 1 {
+        s.last_mv
+    } else {
+        let dx = crate::picture::code_value(c, &mut m.mv_val[0], v.0)?;
+        let dy = crate::picture::code_value(c, &mut m.mv_val[1], v.1)?;
+        (dx, dy)
+    };
+    if v.0.unsigned_abs() > MAX_MV as u32 || v.1.unsigned_abs() > MAX_MV as u32 || v == (0, 0) {
+        return Err(Bad);
+    }
+    s.last_mv = v;
+    Ok(Some(v))
+}
+
+/// The farthest a motion vector reaches, in pixels.
+pub(crate) const MAX_MV: i32 = 256;
+
+/// Fills `out` with the `w` by `h` block of the screen at `(x0 + dx, y0 +
+/// dy)`, read with `at(x, y)`, with `NONE` where it falls outside.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch(
+    at: impl Fn(usize, usize) -> u32,
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    mv: (i32, i32),
+    out: &mut [u32],
+) {
+    for r in 0..h {
+        let y = (y0 + r) as i64 + mv.1 as i64;
+        let row_in = y >= 0 && (y as usize) < height;
+        for col in 0..w {
+            let x = (x0 + col) as i64 + mv.0 as i64;
+            out[r * w + col] = if row_in && x >= 0 && (x as usize) < width {
+                at(x as usize, y as usize)
+            } else {
+                NONE
+            };
+        }
+    }
 }

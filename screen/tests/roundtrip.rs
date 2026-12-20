@@ -96,6 +96,7 @@ fn sizes() {
             EncoderConfig {
                 cache_tiles: 0,
                 scroll: false,
+                ..EncoderConfig::default()
             },
         );
         check_stream(
@@ -105,6 +106,7 @@ fn sizes() {
             EncoderConfig {
                 cache_tiles: 1,
                 scroll: true,
+                ..EncoderConfig::default()
             },
         );
     }
@@ -237,7 +239,8 @@ fn bad_frames_and_packets() {
     assert!(
         Encoder::try_new(EncoderConfig {
             cache_tiles: 3,
-            scroll: true
+            scroll: true,
+            ..EncoderConfig::default()
         })
         .is_err()
     );
