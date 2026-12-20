@@ -64,6 +64,7 @@ mod cache;
 mod decoder;
 mod encoder;
 mod hash;
+mod picture;
 mod rc;
 mod tile;
 
