@@ -5,9 +5,10 @@ Its goal is to beat today's best general-purpose codecs on the ratio and
 speed trade-off, while keeping CPU and memory low. It is also meant to serve
 real-time uses, such as screen sharing in Argus.
 
-**Status: v0.2 work in progress.** The format can still change. The numbers
-below are honest: pact does not beat zstd yet. They are the baseline that the
-next versions are measured against.
+**Status: v0.3 work in progress.** The format can still change. The numbers
+below are honest. At level 10 pact makes smaller output than zstd -19,
+brotli -11 and xz -9, at the cost of slow decompression. At levels 1 to 9,
+zstd is still ahead at equal speed.
 
 ## Use
 
@@ -36,8 +37,11 @@ pact -l 3 file          # writes file.pact
 pact -d file.pact       # writes file
 ```
 
-Levels go from 1 (fastest) to 9 (smallest). Blocks are 4 MiB by default and
-independent, so the one-off functions use every core. Each block carries a
+Levels 1 (fastest) to 9 use the LZ engine and decompress at 700 to 850 MB/s.
+Level 10 is a different engine for archives: it gives the smallest output
+but runs at about 2 MB/s per core in both directions. Blocks are 4 MiB by
+default (16 MiB at level 10) and independent, so the one-off functions use
+every core. Each block carries a
 CRC-32C unless turned off. The frame header stores the content size, so a
 reader can size its buffer exactly, and decompression checks every length
 before it writes. The only `unsafe` code is two copy routines in the decoder,
@@ -51,6 +55,15 @@ behind one bounds check; the decoders are fuzzed with cargo-fuzz.
   extension. Level 1 uses one hash table; levels 2 to 4 use a double-fast
   finder (8-byte and 5-byte hash tables, greedy, immediate repeat checks);
   levels 5 to 9 use hash chains with lazy matching.
+- **Level 10** (`src/bwt.rs`, `src/cm.rs`): each block is sorted with the
+  Burrows-Wheeler transform (suffix array by SA-IS), then coded bit by bit.
+  Eight small models predict each bit from the previous bytes and the
+  current run, a mixer weighs them with weights it learns as it goes, two
+  refinement stages correct the result, and a binary arithmetic coder
+  writes it. It uses about 25 MB for the model plus about 14 times the block
+  size while compressing and 5 times while decompressing, and it allocates
+  working memory per block, unlike levels 1 to 9. Each thread needs that
+  much, so set `threads` if memory is tight.
 - **Entropy**: literals use canonical Huffman in four independent streams
   (`src/huff.rs`), so the decoder runs them in parallel. Sequences use
   tANS (`src/fse.rs`) with all three tables and their extra bits in one
@@ -90,8 +103,23 @@ the ratios match it exactly.
 | brotli 1.2.0 -5 | 28.10 | 45 | 348 |
 | zstd 1.6.0 -19 | 24.93 | 1.9 | 735 |
 | brotli 1.2.0 -11 | 23.82 | 0.6 | 374 |
+| xz 5.8.4 -6 | 23.35 | 1.9 | 114 |
+| xz 5.8.4 -9 | 23.01 | 1.6 | 114 |
+| bsc 3.4.1 -m0 -e2 | 23.00 | 15.7 | 20.7 |
+| bzip3 1.5.4 -5 | 22.29 | 10.0 | 8.6 |
+| **pact -10** | **22.27** | 2.3 | 1.9 |
 
-What this says today: zstd is still ahead. At the same speed zstd's
+What this says today: for the smallest output, pact -10 beats every codec
+in the table. Its output is 10.7% smaller than zstd -19, 6.5% smaller than
+brotli -11 and 3.2% smaller than xz -9. The price is decompression at about
+2 MB/s, where zstd does 735, so it suits archives and not anything
+interactive. bzip3, which uses the same family of method, reaches nearly
+the same size 4 to 5 times faster, and that is the next thing to close. Compressors that go clearly smaller on this
+data (zpaq, paq8, cmix) reach roughly 15% to 19% and are slower again; no
+general-purpose lossless codec gets near a 20 times smaller file than zstd,
+because the data does not hold that much redundancy.
+
+For speed, zstd is still ahead. At the same speed zstd's
 output is 1 to 1.5 points smaller, it compresses up to 2 times faster at
 the fast end, and it decompresses about 1.6 times faster. Format v2 and the
 double-fast levels moved pact from 90/574 MB/s at level 3 to 206/794 MB/s.
