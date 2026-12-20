@@ -174,11 +174,11 @@ pub(crate) struct Bad;
 
 fn code_color<C: Coder>(c: &mut C, m: &mut Model, prev: u32, v: u32) -> u32 {
     let mut out = 0;
-    for ch in 0..3 {
+    for (ch, probs) in m.color.iter_mut().enumerate() {
         let sh = 16 - 8 * ch as u32;
         let p = (prev >> sh) as u8;
         let d = ((v >> sh) as u8).wrapping_sub(p);
-        let d = tree(c, &mut m.color[ch], 8, d as u32) as u8;
+        let d = tree(c, probs, 8, d as u32) as u8;
         out |= (p.wrapping_add(d) as u32) << sh;
     }
     out
