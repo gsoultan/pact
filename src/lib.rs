@@ -1,4 +1,4 @@
-//! pact is a lossless general-purpose compressor.
+//! pact is a fast lossless general-purpose compressor.
 //!
 //! ```
 //! let data = b"hello hello hello hello".repeat(100);
@@ -6,17 +6,33 @@
 //! assert_eq!(pact::decompress(&frame, &pact::Options::default()).unwrap(), data);
 //! ```
 //!
-//! A frame is the magic `PACT`, a version byte, a flags byte and the log2 of
-//! the largest block, then blocks, then an end byte `0xFF`. Each block is a
-//! type byte (0 raw, 1 lz), the varint raw length, the varint coded length, the
-//! coded bytes and, when flag bit 0 is set, the CRC-32C of the raw bytes.
-//! Blocks are independent, so both directions run them on many threads. See
-//! `docs/format.md` for the full layout.
+//! For repeated work without allocation, keep a [`Compressor`] and a
+//! [`Decompressor`] and give them buffers you reuse:
+//!
+//! ```
+//! let data = b"hello hello hello hello".repeat(100);
+//! let mut c = pact::Compressor::new(3);
+//! let mut frame = Vec::with_capacity(pact::compress_bound(data.len()));
+//! c.compress_into(&data, &mut frame); // no allocation once warmed up
+//!
+//! let mut d = pact::Decompressor::new();
+//! let mut out = vec![0u8; pact::content_size(&frame).unwrap() as usize];
+//! let n = d.decompress_to_slice(&frame, &mut out).unwrap();
+//! assert_eq!(&out[..n], &data[..]);
+//! ```
+//!
+//! A frame is the magic `PACT`, a version byte, a flags byte, the log2 of the
+//! largest block and the u64 content size, then blocks, then an end byte
+//! `0xFF`. Each block is a type byte (0 raw, 1 lz), its u32 raw length, its
+//! u32 coded length, the coded bytes and, when flag bit 0 is set, the CRC-32C
+//! of the raw bytes. Blocks are independent, so both directions can run them
+//! on many threads. See `docs/format.md` for the full layout.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 mod bitio;
 mod fse;
+mod huff;
 mod lz;
 #[cfg(test)]
 mod testrng;
@@ -28,17 +44,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The fastest level.
 pub const MIN_LEVEL: u32 = 1;
-/// The level used when [`Options::level`] is 0.
+/// The level used when a level of 0 is asked for.
 pub const DEFAULT_LEVEL: u32 = 3;
 /// The strongest level.
 pub const MAX_LEVEL: u32 = lz::MAX_LEVEL;
 
 const MAGIC: &[u8; 4] = b"PACT";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const FLAG_CHECKSUM: u8 = 1;
 const BLOCK_RAW: u8 = 0;
 const BLOCK_LZ: u8 = 1;
 const END_MARK: u8 = 0xFF;
+const HEADER_LEN: usize = 15;
+const BLOCK_HEADER_LEN: usize = 9;
 const DEFAULT_BLOCK_LOG: u32 = 22; // 4 MiB
 const MIN_BLOCK_LOG: u32 = 16;
 const MAX_BLOCK_LOG: u32 = 26;
@@ -50,6 +68,8 @@ pub enum Error {
     Corrupt,
     /// A block's bytes do not match its checksum.
     Checksum,
+    /// The output buffer is too small for the frame's content.
+    OutputTooSmall,
 }
 
 impl fmt::Display for Error {
@@ -57,6 +77,7 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Error::Corrupt => "pact: corrupt input",
             Error::Checksum => "pact: checksum mismatch",
+            Error::OutputTooSmall => "pact: output buffer too small",
         })
     }
 }
@@ -99,14 +120,6 @@ impl Options {
         }
     }
 
-    fn level_or_default(&self) -> u32 {
-        if self.level == 0 {
-            DEFAULT_LEVEL
-        } else {
-            self.level.min(MAX_LEVEL)
-        }
-    }
-
     fn threads_or_default(&self) -> usize {
         if self.threads > 0 {
             self.threads
@@ -115,19 +128,266 @@ impl Options {
         }
     }
 
-    fn block_log_or_default(&self) -> u32 {
-        if self.block_log == 0 {
-            DEFAULT_BLOCK_LOG
-        } else {
-            self.block_log.clamp(MIN_BLOCK_LOG, MAX_BLOCK_LOG)
-        }
-    }
-
     fn max_output_or_default(&self) -> usize {
         if self.max_output == 0 {
             1 << 30
         } else {
             self.max_output
+        }
+    }
+}
+
+fn level_or_default(level: u32) -> u32 {
+    if level == 0 {
+        DEFAULT_LEVEL
+    } else {
+        level.min(MAX_LEVEL)
+    }
+}
+
+fn block_log_or_default(block_log: u32) -> u32 {
+    if block_log == 0 {
+        DEFAULT_BLOCK_LOG
+    } else {
+        block_log.clamp(MIN_BLOCK_LOG, MAX_BLOCK_LOG)
+    }
+}
+
+/// The largest frame that `n` input bytes can produce with any settings.
+pub const fn compress_bound(n: usize) -> usize {
+    // Each block stores at worst its raw bytes plus a header and checksum;
+    // the smallest blocks are 64 KiB.
+    HEADER_LEN + 1 + n + (n / (1 << MIN_BLOCK_LOG) + 1) * (BLOCK_HEADER_LEN + 4)
+}
+
+/// The number of bytes a frame decompresses to, read from its header.
+pub fn content_size(frame: &[u8]) -> Result<u64, Error> {
+    Ok(parse_header(frame)?.2)
+}
+
+fn parse_header(src: &[u8]) -> Result<(u8, u32, u64), Error> {
+    if src.len() < HEADER_LEN || &src[..4] != MAGIC || src[4] != VERSION {
+        return Err(Error::Corrupt);
+    }
+    let (flags, block_log) = (src[5], src[6] as u32);
+    if flags & !FLAG_CHECKSUM != 0 || !(MIN_BLOCK_LOG..=MAX_BLOCK_LOG).contains(&block_log) {
+        return Err(Error::Corrupt);
+    }
+    Ok((
+        flags,
+        block_log,
+        u64::from_le_bytes(src[7..15].try_into().unwrap()),
+    ))
+}
+
+fn write_header(dst: &mut Vec<u8>, flags: u8, block_log: u32, size: usize) {
+    dst.extend_from_slice(MAGIC);
+    dst.extend_from_slice(&[VERSION, flags, block_log as u8]);
+    dst.extend_from_slice(&(size as u64).to_le_bytes());
+}
+
+/// Appends one block for `raw` to `dst`.
+fn write_block(e: &mut lz::Encoder, raw: &[u8], dst: &mut Vec<u8>, checksum: bool) {
+    let at = dst.len();
+    dst.push(BLOCK_LZ);
+    dst.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    dst.extend_from_slice(&[0; 4]);
+    if e.encode(dst, raw) {
+        let body = (dst.len() - at - BLOCK_HEADER_LEN) as u32;
+        dst[at + 5..at + 9].copy_from_slice(&body.to_le_bytes());
+    } else {
+        dst[at] = BLOCK_RAW;
+        dst[at + 5..at + 9].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+        dst.extend_from_slice(raw);
+    }
+    if checksum {
+        dst.extend_from_slice(&crc32c::crc32c(raw).to_le_bytes());
+    }
+}
+
+/// Compresses on the calling thread, reusing its tables between calls.
+///
+/// Once a call has run with a block size and level, later calls allocate
+/// nothing, provided `dst` has [`compress_bound`] bytes of spare capacity.
+pub struct Compressor {
+    enc: lz::Encoder,
+    checksum: bool,
+    block_log: u32,
+}
+
+impl Compressor {
+    /// A compressor for a level from 1 to [`MAX_LEVEL`] (0 for the default),
+    /// with checksums on and 4 MiB blocks.
+    pub fn new(level: u32) -> Self {
+        Compressor {
+            enc: lz::Encoder::new(level_or_default(level)),
+            checksum: true,
+            block_log: DEFAULT_BLOCK_LOG,
+        }
+    }
+
+    /// Turns per-block checksums on or off.
+    pub fn checksum(mut self, on: bool) -> Self {
+        self.checksum = on;
+        self
+    }
+
+    /// Sets the block size to `1 << log` bytes, 16 to 26; smaller blocks use
+    /// less memory and suit small messages.
+    pub fn block_log(mut self, log: u32) -> Self {
+        self.block_log = block_log_or_default(log);
+        self
+    }
+
+    /// Appends the frame for `src` to `dst`.
+    pub fn compress_into(&mut self, src: &[u8], dst: &mut Vec<u8>) {
+        let flags = if self.checksum { FLAG_CHECKSUM } else { 0 };
+        write_header(dst, flags, self.block_log, src.len());
+        for raw in src.chunks(1 << self.block_log) {
+            write_block(&mut self.enc, raw, dst, self.checksum);
+        }
+        dst.push(END_MARK);
+    }
+}
+
+/// Decompresses on the calling thread, reusing its buffers between calls.
+///
+/// Once warmed up, [`decompress_to_slice`](Self::decompress_to_slice)
+/// allocates nothing.
+#[derive(Default)]
+pub struct Decompressor {
+    dec: lz::Decoder,
+}
+
+struct BlockRef<'a> {
+    typ: u8,
+    raw: usize,
+    body: &'a [u8],
+    crc: Option<u32>,
+}
+
+/// Walks the blocks of a frame, checking every length.
+struct Blocks<'a> {
+    src: &'a [u8],
+    p: usize,
+    max_raw: usize,
+    checksum: bool,
+    done: bool,
+}
+
+impl<'a> Blocks<'a> {
+    fn new(src: &'a [u8]) -> Result<(Self, u64), Error> {
+        let (flags, block_log, size) = parse_header(src)?;
+        let b = Blocks {
+            src,
+            p: HEADER_LEN,
+            max_raw: 1 << block_log,
+            checksum: flags & FLAG_CHECKSUM != 0,
+            done: false,
+        };
+        Ok((b, size))
+    }
+
+    fn next_block(&mut self) -> Result<Option<BlockRef<'a>>, Error> {
+        let src = self.src;
+        let typ = *src.get(self.p).ok_or(Error::Corrupt)?;
+        if typ == END_MARK {
+            self.p += 1;
+            self.done = true;
+            return Ok(None);
+        }
+        if typ != BLOCK_RAW && typ != BLOCK_LZ {
+            return Err(Error::Corrupt);
+        }
+        let h = src
+            .get(self.p..self.p + BLOCK_HEADER_LEN)
+            .ok_or(Error::Corrupt)?;
+        let raw = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
+        let cl = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
+        self.p += BLOCK_HEADER_LEN;
+        if raw > self.max_raw || (typ == BLOCK_RAW && cl != raw) {
+            return Err(Error::Corrupt);
+        }
+        let body = src.get(self.p..self.p + cl).ok_or(Error::Corrupt)?;
+        self.p += cl;
+        let crc = if self.checksum {
+            let c = src.get(self.p..self.p + 4).ok_or(Error::Corrupt)?;
+            self.p += 4;
+            Some(u32::from_le_bytes(c.try_into().unwrap()))
+        } else {
+            None
+        };
+        Ok(Some(BlockRef {
+            typ,
+            raw,
+            body,
+            crc,
+        }))
+    }
+}
+
+fn decode_block(d: &mut lz::Decoder, b: &BlockRef, out: &mut [u8]) -> Result<(), Error> {
+    if b.typ == BLOCK_RAW {
+        out.copy_from_slice(b.body);
+    } else {
+        d.decode(out, b.body)?;
+    }
+    match b.crc {
+        Some(c) if crc32c::crc32c(out) != c => Err(Error::Checksum),
+        _ => Ok(()),
+    }
+}
+
+impl Decompressor {
+    /// A decompressor with empty buffers.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decompresses `src` into the start of `out` and returns the number of
+    /// bytes written, which is [`content_size`].
+    pub fn decompress_to_slice(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+        let (mut blocks, size) = Blocks::new(src)?;
+        if size > out.len() as u64 {
+            return Err(Error::OutputTooSmall);
+        }
+        let size = size as usize;
+        let mut op = 0;
+        while let Some(b) = blocks.next_block()? {
+            if b.raw > size - op {
+                return Err(Error::Corrupt);
+            }
+            decode_block(&mut self.dec, &b, &mut out[op..op + b.raw])?;
+            op += b.raw;
+        }
+        if op != size || blocks.p != src.len() {
+            return Err(Error::Corrupt);
+        }
+        Ok(size)
+    }
+
+    /// Appends the content of `src` to `dst`, growing it as needed. Frames
+    /// above `max_output` bytes (0 for 1 GiB) are refused before anything is
+    /// allocated.
+    pub fn decompress_into(
+        &mut self,
+        src: &[u8],
+        dst: &mut Vec<u8>,
+        max_output: usize,
+    ) -> Result<(), Error> {
+        let size = content_size(src)?;
+        let max = if max_output == 0 { 1 << 30 } else { max_output };
+        if size > max as u64 {
+            return Err(Error::Corrupt);
+        }
+        let base = dst.len();
+        dst.resize(base + size as usize, 0);
+        match self.decompress_to_slice(src, &mut dst[base..]) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                dst.truncate(base);
+                Err(e)
+            }
         }
     }
 }
@@ -163,173 +423,96 @@ fn parallel<S>(
     });
 }
 
-/// Compresses `src` into a new frame.
+/// Compresses `src` into a new frame, on several threads if `opt` allows.
 pub fn compress(src: &[u8], opt: &Options) -> Vec<u8> {
-    let mut dst = Vec::with_capacity(src.len() / 2 + 64);
+    let mut dst = Vec::with_capacity(compress_bound(src.len()));
     compress_into(&mut dst, src, opt);
     dst
 }
 
-/// Appends the frame for `src` to `dst`.
+/// Appends the frame for `src` to `dst`, on several threads if `opt` allows.
 pub fn compress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) {
-    let level = opt.level_or_default();
-    let block_log = opt.block_log_or_default();
-    let flags = if opt.checksum { FLAG_CHECKSUM } else { 0 };
-    dst.extend_from_slice(MAGIC);
-    dst.extend_from_slice(&[VERSION, flags, block_log as u8]);
-
-    let bs = 1usize << block_log;
-    let chunks: Vec<&[u8]> = src.chunks(bs).collect();
-    let write_block = |e: &mut lz::Encoder, raw: &[u8], out: &mut Vec<u8>| {
-        let at = out.len();
-        out.push(BLOCK_LZ);
-        varint::put(out, raw.len() as u64);
-        let mut body = Vec::with_capacity(raw.len() / 2);
-        if e.encode(&mut body, raw) {
-            varint::put(out, body.len() as u64);
-            out.extend_from_slice(&body);
-        } else {
-            out[at] = BLOCK_RAW;
-            varint::put(out, raw.len() as u64);
-            out.extend_from_slice(raw);
-        }
-        if flags & FLAG_CHECKSUM != 0 {
-            out.extend_from_slice(&crc32c::crc32c(raw).to_le_bytes());
-        }
-    };
-
+    let level = level_or_default(opt.level);
+    let block_log = block_log_or_default(opt.block_log);
     let threads = opt.threads_or_default();
-    if threads <= 1 || chunks.len() <= 1 {
-        let mut e = lz::Encoder::new(level);
-        for raw in &chunks {
-            write_block(&mut e, raw, dst);
-        }
-    } else {
-        let outs: Vec<Mutex<Vec<u8>>> = chunks.iter().map(|_| Mutex::new(Vec::new())).collect();
-        parallel(
-            chunks.len(),
-            threads,
-            || lz::Encoder::new(level),
-            |e, i| {
-                let mut out = Vec::new();
-                write_block(e, chunks[i], &mut out);
-                *outs[i].lock().unwrap() = out;
-            },
-        );
-        for o in outs {
-            dst.extend_from_slice(&o.into_inner().unwrap());
-        }
+    let n_blocks = src.len().div_ceil(1 << block_log);
+    if threads <= 1 || n_blocks <= 1 {
+        let mut c = Compressor::new(level)
+            .checksum(opt.checksum)
+            .block_log(block_log);
+        c.compress_into(src, dst);
+        return;
+    }
+    write_header(
+        dst,
+        if opt.checksum { FLAG_CHECKSUM } else { 0 },
+        block_log,
+        src.len(),
+    );
+    let chunks: Vec<&[u8]> = src.chunks(1 << block_log).collect();
+    let outs: Vec<Mutex<Vec<u8>>> = chunks.iter().map(|_| Mutex::new(Vec::new())).collect();
+    parallel(
+        chunks.len(),
+        threads,
+        || lz::Encoder::new(level),
+        |e, i| {
+            let mut out = Vec::with_capacity(chunks[i].len() / 2);
+            write_block(e, chunks[i], &mut out, opt.checksum);
+            *outs[i].lock().unwrap() = out;
+        },
+    );
+    for o in outs {
+        dst.extend_from_slice(&o.into_inner().unwrap());
     }
     dst.push(END_MARK);
 }
 
-struct BlockRef<'a> {
-    typ: u8,
-    raw: usize,
-    body: &'a [u8],
-    crc: Option<u32>,
-}
-
-/// Decompresses a frame into a new vector.
+/// Decompresses a frame into a new vector, on several threads if `opt`
+/// allows.
 pub fn decompress(src: &[u8], opt: &Options) -> Result<Vec<u8>, Error> {
     let mut dst = Vec::new();
     decompress_into(&mut dst, src, opt)?;
     Ok(dst)
 }
 
-/// Appends the bytes coded in the frame `src` to `dst`. On error, `dst` is
-/// left as it was.
+/// Appends the content of the frame `src` to `dst`, on several threads if
+/// `opt` allows. On error, `dst` is left as it was.
 pub fn decompress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) -> Result<(), Error> {
-    if src.len() < 7 || &src[..4] != MAGIC || src[4] != VERSION {
+    let threads = opt.threads_or_default();
+    let max = opt.max_output_or_default();
+    if threads <= 1 {
+        return Decompressor::new().decompress_into(src, dst, max);
+    }
+    let (mut blocks, size) = Blocks::new(src)?;
+    if size > max as u64 {
         return Err(Error::Corrupt);
     }
-    let (flags, block_log) = (src[5], src[6] as u32);
-    if flags & !FLAG_CHECKSUM != 0 || !(MIN_BLOCK_LOG..=MAX_BLOCK_LOG).contains(&block_log) {
-        return Err(Error::Corrupt);
-    }
-    let max_raw = 1u64 << block_log;
-    let max_out = opt.max_output_or_default();
-    let mut p = 7;
-    let mut blocks = Vec::new();
+    let mut refs = Vec::new();
     let mut total = 0usize;
-    loop {
-        let typ = *src.get(p).ok_or(Error::Corrupt)?;
-        p += 1;
-        if typ == END_MARK {
-            break;
-        }
-        if typ != BLOCK_RAW && typ != BLOCK_LZ {
+    while let Some(b) = blocks.next_block()? {
+        total += b.raw;
+        if total as u64 > size {
             return Err(Error::Corrupt);
         }
-        let (raw, k) = varint::get(&src[p..]).ok_or(Error::Corrupt)?;
-        if raw > max_raw {
-            return Err(Error::Corrupt);
-        }
-        p += k;
-        let (cl, k) = varint::get(&src[p..]).ok_or(Error::Corrupt)?;
-        p += k;
-        if cl > (src.len() - p) as u64 {
-            return Err(Error::Corrupt);
-        }
-        let body = &src[p..p + cl as usize];
-        p += cl as usize;
-        let raw = raw as usize;
-        if typ == BLOCK_RAW && body.len() != raw {
-            return Err(Error::Corrupt);
-        }
-        let crc = if flags & FLAG_CHECKSUM != 0 {
-            let c = src.get(p..p + 4).ok_or(Error::Corrupt)?;
-            p += 4;
-            Some(u32::from_le_bytes(c.try_into().unwrap()))
-        } else {
-            None
-        };
-        total += raw;
-        if total > max_out {
-            return Err(Error::Corrupt);
-        }
-        blocks.push(BlockRef {
-            typ,
-            raw,
-            body,
-            crc,
-        });
+        refs.push(b);
     }
-    if p != src.len() {
+    if total as u64 != size || blocks.p != src.len() {
         return Err(Error::Corrupt);
     }
-
     let base = dst.len();
     dst.resize(base + total, 0);
-    let mut outs: Vec<Mutex<&mut [u8]>> = Vec::with_capacity(blocks.len());
+    let mut outs: Vec<Mutex<&mut [u8]>> = Vec::with_capacity(refs.len());
     let mut rest = &mut dst[base..];
-    for b in &blocks {
+    for b in &refs {
         let (head, tail) = rest.split_at_mut(b.raw);
         outs.push(Mutex::new(head));
         rest = tail;
     }
-    let decode = |d: &mut lz::Decoder, i: usize| -> Result<(), Error> {
-        let b = &blocks[i];
+    let errs: Vec<Mutex<Result<(), Error>>> = refs.iter().map(|_| Mutex::new(Ok(()))).collect();
+    parallel(refs.len(), threads, lz::Decoder::default, |d, i| {
         let mut out = outs[i].lock().unwrap();
-        if b.typ == BLOCK_RAW {
-            out.copy_from_slice(b.body);
-        } else {
-            d.decode(&mut out, b.body)?;
-        }
-        match b.crc {
-            Some(c) if crc32c::crc32c(&out) != c => Err(Error::Checksum),
-            _ => Ok(()),
-        }
-    };
-    let errs: Vec<Mutex<Result<(), Error>>> = blocks.iter().map(|_| Mutex::new(Ok(()))).collect();
-    parallel(
-        blocks.len(),
-        opt.threads_or_default(),
-        lz::Decoder::default,
-        |d, i| {
-            *errs[i].lock().unwrap() = decode(d, i);
-        },
-    );
+        *errs[i].lock().unwrap() = decode_block(d, &refs[i], &mut out);
+    });
     drop(outs);
     for e in errs {
         if let Err(err) = e.into_inner().unwrap() {
@@ -374,12 +557,45 @@ mod tests {
         for o in &opts {
             for input in [&[][..], &[1, 2, 3][..], &src[..]] {
                 let enc = compress(input, o);
-                let mut out = b"x".to_vec();
-                decompress_into(&mut out, &enc, &Options::default()).unwrap();
-                assert_eq!(&out[1..], input);
-                assert_eq!(out[0], b'x');
+                assert!(enc.len() <= compress_bound(input.len()));
+                for threads in [1, 4] {
+                    let mut out = b"x".to_vec();
+                    decompress_into(
+                        &mut out,
+                        &enc,
+                        &Options {
+                            threads,
+                            ..Options::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(&out[1..], input);
+                    assert_eq!(out[0], b'x');
+                }
             }
         }
+    }
+
+    #[test]
+    fn contexts_reuse_without_growing() {
+        let src = sample();
+        let mut c = Compressor::new(3).block_log(16);
+        let mut d = Decompressor::new();
+        let mut frame = Vec::with_capacity(compress_bound(src.len()));
+        let mut out = vec![0u8; src.len()];
+        for _ in 0..3 {
+            frame.clear();
+            let cap = frame.capacity();
+            c.compress_into(&src, &mut frame);
+            assert_eq!(frame.capacity(), cap);
+            assert_eq!(content_size(&frame), Ok(src.len() as u64));
+            assert_eq!(d.decompress_to_slice(&frame, &mut out), Ok(src.len()));
+            assert_eq!(out, src);
+        }
+        assert_eq!(
+            d.decompress_to_slice(&frame, &mut out[..10]),
+            Err(Error::OutputTooSmall)
+        );
     }
 
     #[test]
