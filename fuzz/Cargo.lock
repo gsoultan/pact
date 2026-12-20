@@ -91,7 +91,12 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "pact",
+ "pact-screen",
 ]
+
+[[package]]
+name = "pact-screen"
+version = "0.1.0"
 
 [[package]]
 name = "r-efi"
