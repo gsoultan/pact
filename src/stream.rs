@@ -32,8 +32,8 @@
 use std::io::{self, Read, Write};
 
 use crate::{
-    BLOCK_HEADER_LEN, BlockRef, DEFAULT_BLOCK_LOG, END_MARK, Error, FLAG_CHECKSUM, HEADER_LEN,
-    MAX_BLOCK_LOG, block_log_or_default, decode_block, level_or_default, lz, parse_block_header,
+    BLOCK_HEADER_LEN, BlockRef, Dec, END_MARK, Engine, Error, FLAG_CHECKSUM, HEADER_LEN,
+    MAX_BLOCK_LOG, block_log_for, block_size, decode_block, level_or_default, parse_block_header,
     parse_header, write_block, write_header,
 };
 
@@ -50,7 +50,8 @@ fn invalid(e: Error) -> io::Error {
 /// it leaves the frame unterminated, and decoders will report it as cut off.
 pub struct Encoder<W: Write> {
     w: W,
-    enc: lz::Encoder,
+    enc: Engine,
+    level: u32,
     checksum: bool,
     block_log: u32,
     pledged: Option<u64>,
@@ -62,13 +63,15 @@ pub struct Encoder<W: Write> {
 
 impl<W: Write> Encoder<W> {
     /// An encoder for a level from 1 to [`crate::MAX_LEVEL`] (0 for the
-    /// default), with checksums on and 4 MiB blocks.
+    /// default), with checksums on and 4 MiB blocks (16 MiB at level 10).
     pub fn new(w: W, level: u32) -> Self {
+        let level = level_or_default(level);
         Encoder {
             w,
-            enc: lz::Encoder::new(level_or_default(level)),
+            enc: Engine::new(level),
+            level,
             checksum: true,
-            block_log: DEFAULT_BLOCK_LOG,
+            block_log: block_log_for(level, 0),
             pledged: None,
             started: false,
             consumed: 0,
@@ -88,7 +91,7 @@ impl<W: Write> Encoder<W> {
     /// less memory on both ends and reach the receiver sooner, at some cost
     /// in ratio. Takes effect only before the first write.
     pub fn block_log(mut self, log: u32) -> Self {
-        self.block_log = block_log_or_default(log);
+        self.block_log = block_log_for(self.level, log);
         self
     }
 
@@ -185,7 +188,7 @@ impl<W: Write> Write for Encoder<W> {
                 ));
             }
         }
-        let block = 1usize << self.block_log;
+        let block = block_size(self.level, self.block_log);
         if self.buf.is_empty() && data.len() >= block {
             // A whole block is at hand: compress it without copying.
             self.emit(&data[..block])?;
@@ -227,7 +230,7 @@ type BlockInfo = (u8, usize, usize, Option<u32>);
 /// unbuffered source such as a socket in a [`std::io::BufReader`].
 pub struct Decoder<R: Read> {
     r: R,
-    dec: lz::Decoder,
+    dec: Dec,
     max_block_log: u32,
     started: bool,
     done: bool,
@@ -247,7 +250,7 @@ impl<R: Read> Decoder<R> {
     pub fn new(r: R) -> Self {
         Decoder {
             r,
-            dec: lz::Decoder::default(),
+            dec: Dec::default(),
             max_block_log: MAX_BLOCK_LOG,
             started: false,
             done: false,
@@ -621,5 +624,15 @@ mod tests {
             d.read(&mut small).map_err(|e| e.kind()),
             Err(io::ErrorKind::UnexpectedEof)
         );
+    }
+
+    #[test]
+    fn level_10_streams() {
+        let src = sample(150_000);
+        let frame = encode(&src, 7001, 10);
+        let mut out = Vec::new();
+        Decoder::new(&frame[..]).read_to_end(&mut out).unwrap();
+        assert!(out == src);
+        assert!(decompress(&frame, &Options::default()).unwrap() == src);
     }
 }
