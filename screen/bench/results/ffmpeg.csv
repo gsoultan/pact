@@ -1,0 +1,65 @@
+dashboard,png (each frame),40,25052995,2.568,inf
+dashboard,qoi (each frame),40,21805187,1.195,inf
+dashboard,webp (each frame),40,8370158,24.643,inf
+dashboard,zmbv (DOSBox screen codec),40,2082222,6.263,inf
+dashboard,h264 lossless rgb (x264 ultrafast),40,1568096,0.923,inf
+dashboard,h264 lossless rgb (x264 veryslow),40,632219,3.737,inf
+dashboard,vp9 lossless (realtime),40,2981880,2.085,inf
+dashboard,ffv1,40,11054289,2.582,inf
+dashboard,h264 crf23 zerolatency (lossy),40,179085,1.178,37.325061
+dashboard,h264 crf18 444 zerolatency (lossy),40,249448,1.325,47.022423
+dashboard,h265 crf28 ultrafast (lossy),40,230243,2.229,36.966078
+dashboard,vp9 realtime crf32 (lossy),40,197299,1.328,37.525883
+dashboard,av1 svt preset10 crf35 screen tools (lossy),40,84772,4.119,37.907830
+scroll,png (each frame),60,14439778,2.656,inf
+scroll,qoi (each frame),60,21494626,1.438,inf
+scroll,webp (each frame),60,4281814,5.535,inf
+scroll,zmbv (DOSBox screen codec),60,15130900,90.073,inf
+scroll,h264 lossless rgb (x264 ultrafast),60,23180345,1.197,inf
+scroll,h264 lossless rgb (x264 veryslow),60,1387666,8.186,inf
+scroll,vp9 lossless (realtime),60,45047153,8.397,inf
+scroll,ffv1,60,18015958,3.535,inf
+scroll,h264 crf23 zerolatency (lossy),60,2473961,2.299,34.905609
+scroll,h264 crf18 444 zerolatency (lossy),60,3421581,2.859,39.495999
+scroll,h265 crf28 ultrafast (lossy),60,5154495,6.271,30.277056
+scroll,vp9 realtime crf32 (lossy),60,6468314,3.314,39.859510
+scroll,av1 svt preset10 crf35 screen tools (lossy),60,347576,5.609,49.155085
+switching,png (each frame),45,11660390,2.14,inf
+switching,qoi (each frame),45,17753095,1.141,inf
+switching,webp (each frame),45,2341346,3.997,inf
+switching,zmbv (DOSBox screen codec),45,16820342,117.05,inf
+switching,h264 lossless rgb (x264 ultrafast),45,41520046,1.305,inf
+switching,h264 lossless rgb (x264 veryslow),45,17858799,12.11,inf
+switching,vp9 lossless (realtime),45,31398050,6.385,inf
+switching,ffv1,45,11948963,2.317,inf
+switching,h264 crf23 zerolatency (lossy),45,3672576,1.934,34.205229
+switching,h264 crf18 444 zerolatency (lossy),45,5185374,2.42,38.662291
+switching,h265 crf28 ultrafast (lossy),45,3473431,5.886,29.130247
+switching,vp9 realtime crf32 (lossy),45,6187117,2.964,37.013917
+switching,av1 svt preset10 crf35 screen tools (lossy),45,5406535,10.126,35.595435
+terminal,png (each frame),60,23639279,3.589,inf
+terminal,qoi (each frame),60,37980053,1.644,inf
+terminal,webp (each frame),60,2368588,5.25,inf
+terminal,zmbv (DOSBox screen codec),60,19139416,96.828,inf
+terminal,h264 lossless rgb (x264 ultrafast),60,32181430,1.781,inf
+terminal,h264 lossless rgb (x264 veryslow),60,1168968,8.909,inf
+terminal,vp9 lossless (realtime),60,31941962,7.666,inf
+terminal,ffv1,60,20568684,3.765,inf
+terminal,h264 crf23 zerolatency (lossy),60,2494319,2.625,32.517490
+terminal,h264 crf18 444 zerolatency (lossy),60,3739175,3.046,37.427385
+terminal,h265 crf28 ultrafast (lossy),60,2290854,4.51,29.748634
+terminal,vp9 realtime crf32 (lossy),60,5557186,3.797,35.250877
+terminal,av1 svt preset10 crf35 screen tools (lossy),60,207493,6.406,37.711224
+typing,png (each frame),60,8668553,2.265,inf
+typing,qoi (each frame),60,11360064,1.334,inf
+typing,webp (each frame),60,2766778,5.144,inf
+typing,zmbv (DOSBox screen codec),60,464940,2.619,inf
+typing,h264 lossless rgb (x264 ultrafast),60,930747,0.975,inf
+typing,h264 lossless rgb (x264 veryslow),60,276905,5.214,inf
+typing,vp9 lossless (realtime),60,1537705,2.416,inf
+typing,ffv1,60,8731587,2.977,inf
+typing,h264 crf23 zerolatency (lossy),60,87006,1.308,44.135976
+typing,h264 crf18 444 zerolatency (lossy),60,108610,1.614,48.035249
+typing,h265 crf28 ultrafast (lossy),60,164171,2.572,42.477342
+typing,vp9 realtime crf32 (lossy),60,98586,1.52,44.837548
+typing,av1 svt preset10 crf35 screen tools (lossy),60,50711,3.848,45.783726
