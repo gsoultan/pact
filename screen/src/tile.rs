@@ -30,6 +30,7 @@
 //! the stream (until the next key packet), so each packet starts from what
 //! the ones before it learned.
 
+use crate::huff::Huff;
 use crate::picture::{PicModel, PicWork, code_picture};
 use crate::rc::{Coder, PROB_INIT, tree};
 
@@ -72,7 +73,7 @@ pub(crate) struct Model {
     pub row: [[u16; 4]; 3],
     pub flat: [u16; 12],
     pub tc_mant: [[[u16; 8]; 9]; 3],
-    pub fast: [u16; 1],
+    pub fast: [u16; 2],
     pub f_row: [[u16; 2]; 3],
 }
 
@@ -102,7 +103,7 @@ impl Model {
             row: [[PROB_INIT; 4]; 3],
             flat: [PROB_INIT; 12],
             tc_mant: [[[PROB_INIT; 8]; 9]; 3],
-            fast: [PROB_INIT; 1],
+            fast: [PROB_INIT; 2],
             f_row: [[PROB_INIT; 2]; 3],
         }
     }
@@ -132,27 +133,49 @@ pub(crate) struct Pred {
     /// Entries changed since `begin`, to put back on `undo`.
     log: Vec<(u32, u32)>,
     pub pic: Box<PicWork>,
-    /// The fast coder's window: the pixels of the last fast tiles, which
-    /// both sides keep alike and matches point into.
-    hist: Vec<u32>,
-    hlen: usize,
-    /// The stream position of `hist[0]`, wrapping.
-    habs: u32,
-    /// Encoder only: where three pixels were last seen, as stream positions.
-    htab: Vec<u32>,
-    rep: u32,
-    /// What `undo` puts back of the above.
-    fsave: Option<(usize, u32)>,
+    /// The fast coder's guesses: the pixel last seen after a hash of its
+    /// neighbourhood.
+    ft: Vec<u32>,
+    /// The codes of its run lengths and of the pixels it did not guess.
+    run: [Huff; 3],
+    miss: [Huff; 4],
+    /// And of the colours sent whole, as differences in green, then in red
+    /// and blue less green's.
+    new: [Huff; 3],
+    /// The last colours the fast coder sent, by hash.
+    fcc: [u32; F_CC],
+    /// Second guesses, by three neighbours, learned from pixels the first
+    /// got wrong.
+    f2: Box<[u32; F_SECOND]>,
+    /// The tile being coded, with two pixels of what is around it above and
+    /// at the sides: see `F_STRIDE`.
+    pub pad: Box<[u32; F_PAD]>,
     /// Encoder only: what each row of the tile repeats (1 the viewer's row
     /// there, 2 the viewer's row at the tile's vertical shift).
     pub hint: [u8; TILE],
 }
 
-/// How many pixels back a fast match reaches at least. The window never
-/// holds more than 65536, so a distance fits two bytes.
-const F_WIN: usize = 30720;
-const F_CAP: usize = 2 * F_WIN + TILE_PX;
-const F_HASH_BITS: u32 = 15;
+const F_BITS: u32 = 16;
+const F_FLAT: usize = 1 << F_BITS;
+const F_CC: usize = 256;
+/// The symbols of run lengths, up to a whole tile's 4096.
+const RUNS: usize = 27;
+/// What a pixel that was not guessed is: the last colour sent of one of the
+/// 256 buckets, its left or upper neighbour, a colour sent whole, or the
+/// first of a tile's rest sent whole.
+const M_LEFT: usize = F_CC;
+const M_UP: usize = F_CC + 1;
+const M_NEW: usize = F_CC + 2;
+const M_REST: usize = F_CC + 3;
+const M_SECOND: usize = F_CC + 4;
+const M_COUNT: usize = F_CC + 5;
+const F_SECOND: usize = 1 << 12;
+/// The fast coder's tile buffer: rows of two pixels to the left, the tile
+/// and two to the right, below two rows of the pixels above it.
+pub(crate) const F_STRIDE: usize = TILE + 4;
+pub(crate) const F_PAD: usize = F_STRIDE * (TILE + 2);
+/// Where the tile's first pixel is in it.
+pub(crate) const F_ORIGIN: usize = 2 * F_STRIDE + 2;
 
 impl Pred {
     pub(crate) fn new() -> Pred {
@@ -160,12 +183,13 @@ impl Pred {
             t: vec![0; 2 * PRED_SIZE + (1 << CC_BITS)],
             log: Vec::with_capacity(3 * TILE_PX),
             pic: PicWork::new(),
-            hist: vec![0; F_CAP],
-            hlen: 0,
-            habs: 0,
-            htab: vec![0; 1 << F_HASH_BITS],
-            rep: 1,
-            fsave: None,
+            ft: vec![0; F_FLAT + 1],
+            run: [(); 3].map(|_| Huff::new(RUNS)),
+            miss: [(); 4].map(|_| Huff::new(M_COUNT)),
+            new: [(); 3].map(|_| Huff::new(256)),
+            fcc: [0; F_CC],
+            f2: Box::new([0; F_SECOND]),
+            pad: Box::new([NONE; F_PAD]),
             hint: [0; TILE],
         }
     }
@@ -173,15 +197,17 @@ impl Pred {
     pub(crate) fn clear(&mut self) {
         self.t.fill(0);
         self.log.clear();
-        self.hlen = 0;
-        self.habs = 0;
-        self.rep = 1;
-        self.fsave = None;
+        self.ft.fill(0);
+        self.ft[F_FLAT] = NONE;
+        self.fcc = [0; F_CC];
+        self.f2.fill(0);
+        self.run.iter_mut().for_each(Huff::clear);
+        self.miss.iter_mut().for_each(Huff::clear);
+        self.new.iter_mut().for_each(Huff::clear);
     }
 
     pub(crate) fn begin(&mut self) {
         self.log.clear();
-        self.fsave = None;
     }
 
     pub(crate) fn undo(&mut self) {
@@ -189,21 +215,6 @@ impl Pred {
             self.t[i as usize] = v;
         }
         self.log.clear();
-        if let Some((hlen, rep)) = self.fsave.take() {
-            self.hlen = hlen;
-            self.rep = rep;
-        }
-    }
-
-    /// Makes room in the window for one more tile. Both sides do it before
-    /// every tile, so their windows always start at the same pixel.
-    fn settle(&mut self) {
-        if self.hlen + TILE_PX > F_CAP {
-            let shift = self.hlen - F_WIN;
-            self.hist.copy_within(shift..self.hlen, 0);
-            self.hlen = F_WIN;
-            self.habs = self.habs.wrapping_add(shift as u32);
-        }
     }
 
     #[inline]
@@ -253,6 +264,9 @@ pub(crate) struct Session {
     pub last_mv: (i32, i32),
     /// Encoder only: whether to code pixel tiles the fast way.
     pub fast: bool,
+    /// Encoder only: whether the pixels around a tile are as the viewer
+    /// shows them, so the fast coder may guess from them.
+    pub edges: bool,
 }
 
 /// The tile data was not something an encoder writes.
@@ -287,7 +301,6 @@ pub(crate) fn code_tile<C: Coder>(
     mode: u32,
 ) -> Result<u32, Bad> {
     let px = &mut px[..w * h];
-    pr.settle();
     let mode = tree(c, &mut m.mode, 2, mode);
     match mode {
         MODE_SOLID => {
@@ -319,6 +332,10 @@ pub(crate) fn code_tile<C: Coder>(
             if c.bit(&mut m.plain[0], s.plain as u32) == 1 {
                 code_plain(c, m, px, w, h)?
             } else if c.bit(&mut m.fast[0], s.fast as u32) == 1 {
+                // Whether what is around the tile is exact on both sides.
+                if c.bit(&mut m.fast[1], s.edges as u32) == 0 {
+                    no_edges(&mut pr.pad);
+                }
                 code_fast(c, m, pr, px, prev, moved, w, h)?
             } else {
                 // Whether the old pixels are worth guessing from: not when
@@ -736,46 +753,63 @@ pub(crate) fn fetch(
     }
 }
 
-/// Sends pixels as they are: runs of up to 64, three bytes a pixel.
-#[inline]
-fn put_literals<C: Coder>(c: &mut C, px: &[u32]) {
-    for run in px.chunks(64) {
-        c.side((run.len() - 1) as u8);
-        for &p in run {
-            c.side((p >> 16) as u8);
-            c.side((p >> 8) as u8);
-            c.side(p as u8);
+/// The symbol of a run length, and the bits sent after it: 0..=7 as they
+/// are, then two symbols for each power of two and the bits below.
+#[inline(always)]
+fn run_code(v: u32) -> (usize, u32, u32) {
+    const fn code(v: u32) -> (u8, u8, u8) {
+        if v < 8 {
+            return (v as u8, 0, 0);
         }
+        let top = 31 - v.leading_zeros();
+        let k = 8 + 2 * (top - 3) + (v >> (top - 1) & 1);
+        (k as u8, (v & ((1 << (top - 1)) - 1)) as u8, top as u8 - 1)
     }
+    // Most are short: a table has no branch to mispredict.
+    const SHORT: [(u8, u8, u8); 256] = {
+        let mut t = [(0, 0, 0); 256];
+        let mut v = 0;
+        while v < 256 {
+            t[v] = code(v as u32);
+            v += 1;
+        }
+        t
+    };
+    if let Some(&(k, extra, n)) = SHORT.get(v as usize) {
+        return (k as usize, extra as u32, n as u32);
+    }
+    let top = 31 - v.leading_zeros();
+    let k = 8 + 2 * (top - 3) + (v >> (top - 1) & 1);
+    (k as usize, v & ((1 << (top - 1)) - 1), top - 1)
 }
 
-#[inline]
-fn hash3(a: u32, b: u32, c: u32) -> usize {
-    let x = (a as u64 | (b as u64) << 24 | (c as u64) << 48).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (c as u64 >> 16).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    (x >> (64 - F_HASH_BITS)) as usize
+/// Codes a run length: a symbol for the small ones, a symbol for the top
+/// bits and the rest as they are for the others.
+#[inline(always)]
+fn code_run<C: Coder>(c: &mut C, h: &mut Huff, v: u32) -> u32 {
+    let (k, ..) = run_code(v);
+    let k = c.sym(h, k) as u32;
+    if k < 8 {
+        return k;
+    }
+    let (n, half) = ((k - 8) / 2 + 2, (k - 8) & 1);
+    (2 | half) << n | c.raw(v, n)
 }
 
-/// How many of the `max` pixels from `p` on repeat the ones `off` before.
-#[inline]
-fn run(hist: &[u32], p: usize, off: usize, max: usize) -> usize {
-    let (a, b) = (&hist[p..p + max], &hist[p - off..p - off + max]);
-    let mut n = 0;
-    while n + 8 <= max && a[n..n + 8] == b[n..n + 8] {
-        n += 8;
-    }
-    while n < max && a[n] == b[n] {
-        n += 1;
-    }
-    n
+#[inline(always)]
+fn fcc_slot(p: u32) -> usize {
+    (p.wrapping_mul(0x9E37_79B1) >> 24) as usize
 }
 
-/// The fast way to code a tile, for when CPU matters more than size: a row
-/// is the viewer's row there, the viewer's row at the tile's vertical
-/// shift, the row above, or pixels; and pixels are runs copied from the
-/// pixels before them (in this tile and the fast tiles before it) or
-/// colours. Nothing is learned per pixel, which is what the other coder
-/// spends its time on.
+/// The fast way to code a tile, for when CPU matters more than size.
+///
+/// First every row says whether it is the viewer's row there, the viewer's
+/// row at the tile's vertical shift, the row above, or coded. Then the coded
+/// rows' pixels, in order: each is guessed from its neighbours (the same
+/// colour as they are, or what followed the same neighbours last time), and
+/// all that is sent is how many guesses in a row are right and, after each
+/// run, the pixel that was not. So a pixel guessed right, which most are,
+/// costs one table lookup and no arithmetic coding.
 #[allow(clippy::too_many_arguments)]
 fn code_fast<C: Coder>(
     c: &mut C,
@@ -787,164 +821,378 @@ fn code_fast<C: Coder>(
     w: usize,
     h: usize,
 ) -> Result<(), Bad> {
-    let b = pr.hlen;
-    if pr.fsave.is_none() {
-        pr.fsave = Some((b, pr.rep));
-    }
     let Pred {
-        hist,
-        htab,
-        rep,
+        ft,
+        run: rh,
+        miss: mh,
+        new: nh,
+        fcc,
+        f2,
+        pad,
         hint,
-        habs,
         ..
     } = pr;
-    let hist = &mut hist[..b + w * h];
-    if C::ENCODER {
-        hist[b..].copy_from_slice(px);
+    let ft: &mut [u32; F_FLAT + 1] = match ft.as_mut_slice().try_into() {
+        Ok(t) => t,
+        Err(_) => return Err(Bad),
+    };
+    // Row kinds: 1 viewer's row, 2 viewer's row at the shift, 3 row above.
+    let mut kinds = *hint;
+    let mut ctx = [0usize; 3];
+    let mut total = 0;
+    for (y, kind) in kinds.iter_mut().enumerate().take(h) {
+        let mut k = 0;
+        for (j, on) in [prev.is_some(), moved.is_some(), true]
+            .into_iter()
+            .enumerate()
+        {
+            if on && k == 0 {
+                let bit = c.bit(&mut m.f_row[j][ctx[j]], (*kind as usize == j + 1) as u32);
+                ctx[j] = bit as usize;
+                if bit == 1 {
+                    k = j as u8 + 1;
+                }
+            }
+        }
+        *kind = k;
+        total += (k == 0) as usize * w;
+        if k == 3 && y == 0 && pad[F_ORIGIN - F_STRIDE] == NONE {
+            return Err(Bad);
+        }
     }
-    let mut rctx = [0usize; 3];
+    if total == 0 && C::ENCODER {
+        return Ok(());
+    }
+    rh.iter_mut().for_each(Huff::settle);
+    mh.iter_mut().for_each(Huff::settle);
+    nh.iter_mut().for_each(Huff::settle);
+    let mut left = total;
+    // How many more guesses are right (decoder), or were (encoder).
+    let mut run = 0usize;
+    let mut last = 0usize;
+    // Where the side stream was, and whether the rest of the tile is sent as
+    // it is: once guessing has cost more than that.
+    let start = c.side_len();
+    let mut rest = false;
+    let mut done = 0;
+    // The decoder's current run, as it was sent.
+    let mut len = 0;
+    if !C::ENCODER && total > 0 {
+        run = code_run(c, &mut rh[0], 0) as usize;
+        len = run;
+    }
     for y in 0..h {
-        let r0 = b + y * w;
-        let hint = if C::ENCODER { hint[y] } else { 0 };
-        if let Some(old) = prev {
-            let bit = c.bit(&mut m.f_row[0][rctx[0]], (hint == 1) as u32);
-            rctx[0] = bit as usize;
-            if bit == 1 {
+        let o = F_ORIGIN + y * F_STRIDE;
+        match kinds[y] {
+            0 => {}
+            k => {
                 if !C::ENCODER {
-                    hist[r0..r0 + w].copy_from_slice(&old[y * w..(y + 1) * w]);
-                }
-                continue;
-            }
-        }
-        if let Some(mv) = moved {
-            let bit = c.bit(&mut m.f_row[1][rctx[1]], (hint == 2) as u32);
-            rctx[1] = bit as usize;
-            if bit == 1 {
-                if !C::ENCODER {
-                    let row = &mv[y * w..(y + 1) * w];
-                    if row[0] == NONE || row[w - 1] == NONE {
-                        return Err(Bad);
+                    match (k, prev, moved) {
+                        (1, Some(r), _) => pad[o..o + w].copy_from_slice(&r[y * w..(y + 1) * w]),
+                        (2, _, Some(r)) => {
+                            let r = &r[y * w..(y + 1) * w];
+                            if r[0] == NONE || r[w - 1] == NONE {
+                                return Err(Bad);
+                            }
+                            pad[o..o + w].copy_from_slice(r)
+                        }
+                        _ => pad.copy_within(o - F_STRIDE..o - F_STRIDE + w, o),
                     }
-                    hist[r0..r0 + w].copy_from_slice(row);
                 }
                 continue;
             }
         }
-        if y > 0 {
-            let same = C::ENCODER && hist[r0..r0 + w] == hist[r0 - w..r0];
-            let bit = c.bit(&mut m.f_row[2][rctx[2]], same as u32);
-            rctx[2] = bit as usize;
-            if bit == 1 {
-                if !C::ENCODER {
-                    hist.copy_within(r0 - w..r0, r0);
-                }
-                continue;
+        // The rows this one is guessed from, and itself.
+        let from = o - 2;
+        let (above, below) = pad[from - 2 * F_STRIDE..].split_at_mut(2 * F_STRIDE);
+        let (uu, u) = above.split_at(F_STRIDE);
+        let (Ok(uu), Ok(u), Ok(row)) = (
+            <&[u32; F_STRIDE]>::try_from(uu),
+            <&[u32; F_STRIDE]>::try_from(u),
+            <&mut [u32; F_STRIDE]>::try_from(&mut below[..F_STRIDE]),
+        ) else {
+            return Err(Bad);
+        };
+        let w = w.min(TILE);
+        if rest {
+            for v in &mut row[2..w + 2] {
+                *v = c.raw(*v, 24);
             }
+            continue;
         }
         if C::ENCODER {
-            // Literals wait here until a match or the row's end closes them.
-            let (mut x, mut lit) = (0, 0);
-            while x < w {
-                let p = r0 + x;
-                let left = w - x;
-                let (mut kind, mut len, mut off) = (0u8, 0usize, 0usize);
-                let cur = hist[p];
-                let r = *rep as usize;
-                if p >= 1 && cur == hist[p - 1] {
-                    (kind, len, off) = (1, run(hist, p, 1, left), 1);
-                }
-                // A good enough run is taken as it is: looking further
-                // costs more time than it saves bytes.
-                if len < 8 && len < left {
-                    if p >= w && cur == hist[p - w] {
-                        let n = run(hist, p, w, left);
-                        if n > len {
-                            (kind, len, off) = (2, n, w);
-                        }
-                    }
-                    if len < 8 && len + 2 < left {
-                        if r <= p && cur == hist[p - r] {
-                            let n = run(hist, p, r, left);
-                            if n >= 3 && n > len + 2 {
-                                (kind, len, off) = (3, n, r);
-                            }
-                        }
-                        if len < 8 {
-                            let k = hash3(cur, hist[p + 1], hist[p + 2]);
-                            let at = htab[k].wrapping_sub(*habs) as usize;
-                            htab[k] = habs.wrapping_add(p as u32);
-                            if at < p && cur == hist[at] {
-                                let n = run(hist, p, p - at, left);
-                                if n >= 3 && n > len + 2 {
-                                    (kind, len, off) = (3, n, p - at);
-                                }
-                            }
-                        }
-                    }
-                }
-                if len == 0 {
-                    lit += 1;
-                    x += 1;
-                    continue;
-                }
-                put_literals(c, &hist[p - lit..p]);
-                lit = 0;
-                c.side(kind << 6 | (len - 1) as u8);
-                if kind == 3 {
-                    let o = if off == r { 0 } else { off as u16 };
-                    c.side(o as u8);
-                    c.side((o >> 8) as u8);
-                    *rep = off as u32;
-                }
-                x += len;
-            }
-            put_literals(c, &hist[r0 + w - lit..r0 + w]);
-        } else {
-            let mut x = 0;
-            while x < w {
-                let p = r0 + x;
-                let t = c.side(0).ok_or(Bad)?;
-                let len = (t & 63) as usize + 1;
-                if len > w - x {
-                    return Err(Bad);
-                }
-                let off = match t >> 6 {
-                    0 => {
-                        for q in &mut hist[p..p + len] {
-                            let (b0, b1, b2) = (c.side(0), c.side(0), c.side(0));
-                            let (Some(b0), Some(b1), Some(b2)) = (b0, b1, b2) else {
-                                return Err(Bad);
-                            };
-                            *q = (b0 as u32) << 16 | (b1 as u32) << 8 | b2 as u32;
-                        }
-                        x += len;
-                        continue;
-                    }
-                    1 => 1,
-                    2 => w,
-                    _ => {
-                        let o =
-                            c.side(0).ok_or(Bad)? as usize | (c.side(0).ok_or(Bad)? as usize) << 8;
-                        if o != 0 {
-                            *rep = o as u32;
-                        }
-                        *rep as usize
-                    }
+            // Every pixel is known, so first find all that will be guessed
+            // wrong, without a branch on any: in flat areas many at a time,
+            // elsewhere one by one.
+            let mut todo = not_flat(u, row) & (u64::MAX >> (TILE - w));
+            let mut wrong = 0u64;
+            while todo != 0 {
+                let i = todo.trailing_zeros() as usize;
+                todo &= todo - 1;
+                let x = i + 2;
+                let (l, up, ul, ur) = (row[x - 1], u[x], u[x - 1], u[x + 1]);
+                let flat = l == up && l == ul && l == ur;
+                // A flat neighbourhood has a slot of its own, the last one,
+                // that never holds a pixel.
+                let slot = if flat {
+                    F_FLAT
+                } else {
+                    fkey(l, up, ul, ur, row[x - 2], uu[x])
                 };
-                if off > p {
-                    return Err(Bad);
+                wrong |= ((ft[slot] != row[x]) as u64) << i;
+                ft[slot] = if flat { NONE } else { row[x] };
+            }
+            let mut at = 0;
+            while wrong != 0 {
+                let i = wrong.trailing_zeros() as usize;
+                wrong &= wrong - 1;
+                run += i - at;
+                at = i + 1;
+                let x = i + 2;
+                let (l, up) = (row[x - 1], u[x]);
+                let flat = l == up && l == u[x - 1] && l == u[x + 1];
+                let first = (run == 0) as usize;
+                let h = &mut rh[last];
+                let (k, extra, n) = run_code(run as u32);
+                let (bits, len) = h.code(k);
+                h.seen(k);
+                let (mut v, mut at_bit) = (bits as u64 | (extra as u64) << len, len + n);
+                let p = row[x];
+                let slot = fcc_slot(p);
+                let mut s = if fcc[slot] == p { slot } else { M_NEW };
+                let two = key2(l, up, u[x - 1]);
+                s = if p == f2[two] { M_SECOND } else { s };
+                s = if p == up { M_UP } else { s };
+                s = if p == l { M_LEFT } else { s };
+                if c.side_len() - start > 24 * (done + i) + 256 {
+                    s = M_REST;
+                } else {
+                    fcc[slot] = p;
+                    f2[two] = p;
                 }
-                for j in p..p + len {
-                    hist[j] = hist[j - off];
+                let h = &mut mh[2 * flat as usize + first];
+                let (bits, len) = h.code(s);
+                h.seen(s);
+                v |= (bits as u64) << at_bit;
+                at_bit += len;
+                c.put(v, at_bit);
+                if s == M_NEW {
+                    let (mut v, mut n) = (0u64, 0);
+                    for (h, d) in nh.iter_mut().zip(color_diff(p, l)) {
+                        let (bits, len) = h.code(d as usize);
+                        h.seen(d as usize);
+                        v |= (bits as u64) << n;
+                        n += len;
+                    }
+                    c.put(v, n);
                 }
-                x += len;
+                if s == M_REST {
+                    for &v in &row[x..w + 2] {
+                        c.put(v as u64, 24);
+                    }
+                    rest = true;
+                    run = 0;
+                    at = w;
+                    break;
+                }
+                last = 1 + first;
+                run = 0;
+            }
+            run += w - at;
+            done += w;
+            continue;
+        }
+        for x in 2..w + 2 {
+            let (l, up, ul, ur) = (row[x - 1], u[x], u[x - 1], u[x + 1]);
+            let flat = l == up && l == ul && l == ur;
+            let slot = if flat {
+                0
+            } else {
+                fkey(l, up, ul, ur, row[x - 2], uu[x])
+            };
+            let guess = if flat { l } else { ft[slot] };
+            if rest {
+                // The encoder had already learned the whole row.
+                row[x] = c.raw(0, 24);
+                if !flat {
+                    ft[slot] = row[x];
+                }
+                continue;
+            }
+            left -= 1;
+            if run > 0 {
+                row[x] = guess;
+                run -= 1;
+                continue;
+            }
+            let ctx = 2 * flat as usize + (len == 0) as usize;
+            let Some(v) = code_miss(c, &mut mh[ctx], nh, fcc, &mut f2[key2(l, up, ul)], l, up)?
+            else {
+                rest = true;
+                row[x] = c.raw(0, 24);
+                if !flat {
+                    ft[slot] = row[x];
+                }
+                continue;
+            };
+            row[x] = v;
+            if !flat {
+                ft[slot] = v;
+            }
+            if left > 0 {
+                last = 1 + (len == 0) as usize;
+                run = code_run(c, &mut rh[last], 0) as usize;
+                len = run;
             }
         }
     }
-    if !C::ENCODER {
-        px.copy_from_slice(&hist[b..]);
+    if C::ENCODER {
+        if total > 0 && run > 0 {
+            code_run(c, &mut rh[last], run as u32);
+        }
+    } else {
+        if run != 0 {
+            return Err(Bad);
+        }
+        if c.overran() {
+            return Err(Bad);
+        }
+        for y in 0..h {
+            let o = F_ORIGIN + y * F_STRIDE;
+            px[y * w..(y + 1) * w].copy_from_slice(&pad[o..o + w]);
+        }
     }
-    pr.hlen = b + w * h;
     Ok(())
+}
+
+/// Whether half the pixels of a tile's buffer, or more, are not in flat
+/// areas, judging by a few rows. Photos are; so is much else.
+pub(crate) fn busy(pad: &[u32; F_PAD], w: usize, h: usize) -> bool {
+    let (mut n, mut of) = (0, 0);
+    for y in (1..h).step_by(8) {
+        let at = (y + 1) * F_STRIDE;
+        let (u, row) = pad[at..at + 2 * F_STRIDE].split_at(F_STRIDE);
+        if let (Ok(u), Ok(row)) = (u.try_into(), row.try_into()) {
+            n += (not_flat(u, row) & (u64::MAX >> (TILE - w))).count_ones() as usize;
+            of += w;
+        }
+    }
+    n * 2 > of
+}
+
+/// A bit for each pixel of `row` that is not the one colour of its left,
+/// upper left, upper and upper right neighbours.
+#[inline]
+fn not_flat(u: &[u32; F_STRIDE], row: &[u32; F_STRIDE]) -> u64 {
+    let mut differ = [0u8; TILE];
+    for (i, d) in differ.iter_mut().enumerate() {
+        let (v, l) = (row[i + 2], row[i + 1]);
+        *d = ((v ^ l) | (v ^ u[i + 1]) | (v ^ u[i + 2]) | (v ^ u[i + 3]) != 0) as u8;
+    }
+    let mut bits = 0;
+    for (i, b) in differ.chunks_exact(8).enumerate() {
+        let b = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        bits |= (b.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i);
+    }
+    bits
+}
+
+#[inline(always)]
+fn key2(l: u32, u: u32, ul: u32) -> usize {
+    let a =
+        l.wrapping_mul(0x9E37_79B1) ^ u.wrapping_mul(0x85EB_CA77) ^ ul.wrapping_mul(0xC2B2_AE3D);
+    (a.wrapping_mul(0x2545_F491) >> 20) as usize
+}
+
+#[inline(always)]
+fn fkey(l: u32, u: u32, ul: u32, ur: u32, ll: u32, uu: u32) -> usize {
+    let a = (l as u64 | (u as u64) << 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let b = (ul as u64 | (ur as u64) << 32).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    let d = (ll as u64 | (uu as u64) << 32).wrapping_mul(0x1656_67B1_9E37_79F9);
+    ((a ^ b.rotate_left(21) ^ d.rotate_left(42)) >> (64 - F_BITS)) as usize
+}
+
+/// How a colour differs from the one to its left: in green, and in red and
+/// blue less that.
+#[inline(always)]
+fn color_diff(p: u32, l: u32) -> [u8; 3] {
+    let d = |sh: u32| ((p >> sh) as u8).wrapping_sub((l >> sh) as u8);
+    let g = d(8);
+    [g, d(16).wrapping_sub(g), d(0).wrapping_sub(g)]
+}
+
+#[inline(always)]
+fn color_add([g, r, b]: [u8; 3], l: u32) -> u32 {
+    let a = |sh: u32, d: u8| (((l >> sh) as u8).wrapping_add(d) as u32) << sh;
+    a(8, g) | a(16, r.wrapping_add(g)) | a(0, b.wrapping_add(g))
+}
+
+/// Reads a pixel that was not what it was guessed to be; `None` when the
+/// rest of the tile comes as it is, from this pixel on.
+#[inline(always)]
+fn code_miss<C: Coder>(
+    c: &mut C,
+    h: &mut Huff,
+    nh: &mut [Huff; 3],
+    fcc: &mut [u32; F_CC],
+    second: &mut u32,
+    l: u32,
+    u: u32,
+) -> Result<Option<u32>, Bad> {
+    let v = match c.sym(h, 0) {
+        s if s < F_CC => fcc[s],
+        M_LEFT => l,
+        M_UP => u,
+        M_SECOND => *second,
+        M_NEW => {
+            let mut d = [0u8; 3];
+            for (h, d) in nh.iter_mut().zip(&mut d) {
+                *d = c.sym(h, 0) as u8;
+            }
+            color_add(d, l)
+        }
+        _ => return Ok(None),
+    };
+    fcc[fcc_slot(v)] = v;
+    *second = v;
+    if v > 0xFF_FFFF {
+        return Err(Bad);
+    }
+    Ok(Some(v))
+}
+
+/// Fills what the fast coder sees around a tile: two rows above it, up to
+/// two pixels past its sides, and two pixels to its left on every row, read
+/// with `at(x, y, out)`; `NONE` off the screen and to the right, where the
+/// tiles are not drawn yet.
+pub(crate) fn fill_edges(
+    pad: &mut [u32; F_PAD],
+    width: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    at: impl Fn(usize, usize, &mut [u32]),
+) {
+    let (l, r) = (x0.min(2), (width - x0 - w).min(2));
+    for (i, row) in pad.chunks_exact_mut(F_STRIDE).take(2).enumerate() {
+        row.fill(NONE);
+        if y0 + i >= 2 {
+            at(x0 - l, y0 + i - 2, &mut row[2 - l..2 + w + r]);
+        }
+    }
+    for (y, row) in pad.chunks_exact_mut(F_STRIDE).skip(2).take(h).enumerate() {
+        row[..2].fill(NONE);
+        if l > 0 {
+            at(x0 - l, y0 + y, &mut row[2 - l..2]);
+        }
+        row[2 + w..].fill(NONE);
+    }
+}
+
+fn no_edges(pad: &mut [u32; F_PAD]) {
+    pad[..2 * F_STRIDE].fill(NONE);
+    for row in pad.chunks_exact_mut(F_STRIDE).skip(2) {
+        row[..2].fill(NONE);
+    }
 }

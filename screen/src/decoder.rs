@@ -227,6 +227,12 @@ impl Decoder {
                     take(&self.fb, self.width, &mut self.old[..], x0, y0, w, h);
                     Some(&self.old[..w * h])
                 };
+                {
+                    let (fw, fb) = (self.width, &self.fb);
+                    tile::fill_edges(&mut self.pred.pad, fw, x0, y0, w, h, |x, y, out| {
+                        take(fb, fw, out, x, y, out.len(), 1)
+                    });
+                }
                 let mode = tile::code_tile(
                     &mut rc,
                     m,

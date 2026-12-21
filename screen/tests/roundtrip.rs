@@ -410,3 +410,23 @@ fn random_small_screens() {
         );
     }
 }
+
+/// Noise too narrow to be taken for a photo: the fast coder gives up
+/// guessing and sends the rest as it is, within the promised size.
+#[test]
+fn fast_mode_gives_up_on_noise() {
+    let mut r = Rng(11);
+    for (w, h) in [(7, 700), (64, 7), (3, 3), (71, 130)] {
+        let mut frames: Vec<Vec<u8>> = (0..3)
+            .map(|_| (0..w * h * 4).map(|_| r.next() as u8).collect())
+            .collect();
+        frames.push(draw(w, h, 1, 0));
+        frames.push(draw(w, h, 1, 3));
+        let fast = EncoderConfig {
+            fast: true,
+            ..EncoderConfig::default()
+        };
+        let total = check_stream(&frames, w, h, fast);
+        assert!(total < 5 * (w * h * 3 + 600 * (h / 64 + 1)), "{total}");
+    }
+}

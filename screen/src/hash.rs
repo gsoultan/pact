@@ -7,7 +7,6 @@
 
 const P1: u64 = 0x9E37_79B9_7F4A_7C15;
 const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-const P3: u64 = 0x1656_67B1_9E37_79F9;
 
 /// The fourth byte of every pixel is padding that capture APIs fill as they
 /// like; it is not part of the picture.
@@ -25,8 +24,14 @@ fn fmix(mut x: u64) -> u64 {
     x ^ (x >> 33)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Key(u64, u64);
+/// Pairs of pixels in the widest row of a tile, and how far apart the two
+/// hashes of a row take their secrets.
+const PAIRS: usize = 32;
+const SHIFT: usize = 8;
+/// Two numbers of 31 bits.
+const HALVES: u64 = 0x7FFF_FFFF_7FFF_FFFF;
+
+pub(crate) struct Key(u64, u64, [u64; PAIRS + SHIFT]);
 
 impl Key {
     /// A key no one outside this process can predict.
@@ -34,52 +39,49 @@ impl Key {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
         let s = RandomState::new();
-        let mut a = s.build_hasher();
-        a.write_u64(1);
-        let mut b = s.build_hasher();
-        b.write_u64(2);
-        Key(a.finish(), b.finish() | 1)
+        let draw = |i: u64| {
+            let mut h = s.build_hasher();
+            h.write_u64(i);
+            h.finish()
+        };
+        let mut secret = [0; PAIRS + SHIFT];
+        for (i, k) in secret.iter_mut().enumerate() {
+            // Adding a 24-bit pixel to each half cannot carry into the other.
+            *k = draw(3 + i as u64) & HALVES;
+        }
+        Key(draw(1), draw(2) | 1, secret)
     }
 
-    /// Hashes one row of 4-byte pixels: four independent lanes of 8 bytes,
-    /// so the multiplies overlap.
+    /// Hashes one row of up to 64 four-byte pixels with NH, the hash inside
+    /// UMAC, twice: the sum of the products of keyed pixel pairs. Whatever
+    /// two rows of the same width hold, the chance over the keys that they
+    /// collide is about 2^-62. Its 32-bit multiplies are ones a compiler
+    /// makes SIMD of, on any x86-64 or ARM64.
     #[inline]
     pub(crate) fn row(&self, px: &[u8]) -> H128 {
-        let (mut a, mut b, mut c, mut d) = (self.0, self.1, self.0 ^ P3, self.1.rotate_left(17));
-        let word = |s: &[u8]| {
-            let mut x = [0u8; 8];
-            x.copy_from_slice(s);
-            u64::from_le_bytes(x) & MASK
-        };
-        let mut blocks = px.chunks_exact(32);
-        for blk in &mut blocks {
-            a = (a ^ word(&blk[0..8])).wrapping_mul(P1);
-            b = (b ^ word(&blk[8..16])).wrapping_mul(P2);
-            c = (c ^ word(&blk[16..24])).wrapping_mul(P1);
-            d = (d ^ word(&blk[24..32])).wrapping_mul(P2);
-            a ^= a >> 29;
-            b ^= b >> 31;
-            c ^= c >> 27;
-            d ^= d >> 30;
+        match px.try_into() {
+            Ok(px) => self.nh(px),
+            Err(_) => {
+                let mut full = [0; PAIRS * 8];
+                let n = px.len().min(full.len());
+                full[..n].copy_from_slice(&px[..n]);
+                self.nh(&full)
+            }
         }
-        let mut words = blocks.remainder().chunks_exact(8);
-        for w in &mut words {
-            a = (a ^ word(w)).wrapping_mul(P3);
-            a ^= a >> 29;
+    }
+
+    #[inline(always)]
+    fn nh(&self, px: &[u8; PAIRS * 8]) -> H128 {
+        let (mut a, mut b) = (0u64, 0u64);
+        for i in 0..PAIRS {
+            let mut p = [0; 8];
+            p.copy_from_slice(&px[i * 8..i * 8 + 8]);
+            let x = u64::from_le_bytes(p) & MASK;
+            let (v, w) = (x + self.2[i], x + self.2[i + SHIFT]);
+            a = a.wrapping_add((v & 0xFFFF_FFFF) * (v >> 32));
+            b = b.wrapping_add((w & 0xFFFF_FFFF) * (w >> 32));
         }
-        let rest = words.remainder();
-        if rest.len() == 4 {
-            let w = (u32::from_le_bytes([rest[0], rest[1], rest[2], 0]) as u64) | 1 << 40;
-            b = (b ^ w).wrapping_mul(P3);
-            b ^= b >> 31;
-        }
-        let n = px.len() as u64;
-        let x = (a ^ n).wrapping_add(c.rotate_left(23)).wrapping_mul(P3) ^ d;
-        let y = (b ^ n.rotate_left(32))
-            .wrapping_add(d.rotate_left(41))
-            .wrapping_mul(P1)
-            ^ a;
-        H128(fmix(x), fmix(y))
+        H128(fmix(a ^ self.0), fmix(b ^ self.1))
     }
 
     /// Hashes a tile from its rows' hashes and its size.
