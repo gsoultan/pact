@@ -145,36 +145,49 @@ fn sa_is<T: Sym>(s: &[T], upper: usize) -> Vec<u32> {
 /// Largest block the transform takes: row numbers must fit in 24 bits.
 pub(crate) const MAX_BLOCK: usize = (1 << 24) - 2;
 
-/// Writes the transform of `src` to `out` (same length) and returns the
-/// primary row, which is in `1..=src.len()`.
-pub(crate) fn forward(src: &[u8], out: &mut [u8]) -> u32 {
+/// How many pieces a block of `n` bytes is inverted in, and their length.
+/// The decoder walks the pieces side by side, which hides most of the
+/// cache misses that make the inverse transform slow.
+pub(crate) fn pieces(n: usize) -> (usize, usize) {
+    let k = if n < 4096 { 1 } else { 8 };
+    (k, n.div_ceil(k))
+}
+
+/// Writes the transform of `src` to `out` (same length) and, to `rows`, the
+/// row at which each piece of the text starts. Rows are in `1..=src.len()`.
+pub(crate) fn forward(src: &[u8], out: &mut [u8], rows: &mut [u32]) {
     let n = src.len();
-    debug_assert!(n > 0 && n <= MAX_BLOCK && out.len() == n);
+    let (k, seg) = pieces(n);
+    debug_assert!(n > 0 && n <= MAX_BLOCK && out.len() == n && rows.len() == k);
     let sa = sa_is(src, 255);
     out[0] = src[n - 1];
-    let mut primary = 0;
     let mut o = 1;
     for (i, &p) in sa.iter().enumerate() {
-        if p == 0 {
-            primary = i as u32 + 1;
-        } else {
-            out[o] = src[p as usize - 1];
+        let p = p as usize;
+        if p % seg == 0 {
+            rows[p / seg] = i as u32 + 1;
+        }
+        if p != 0 {
+            out[o] = src[p - 1];
             o += 1;
         }
     }
-    primary
 }
 
-/// Inverts `forward`: fills `out` from the transform `bwt` and its primary
-/// row. `links` is scratch space the caller keeps between calls. Returns
-/// false if `primary` is out of range. Any other input yields some output
+/// Inverts `forward`: fills `out` from the transform `bwt` and its piece
+/// rows. `links` is scratch space the caller keeps between calls. Returns
+/// false if a row is out of range. Any other input yields some output
 /// without panicking; the caller's checksum tells good from bad.
-pub(crate) fn inverse(bwt: &[u8], primary: u32, out: &mut [u8], links: &mut Vec<u32>) -> bool {
+pub(crate) fn inverse(bwt: &[u8], rows: &[u32], out: &mut [u8], links: &mut Vec<u32>) -> bool {
     let n = bwt.len();
-    let p = primary as usize;
-    if n == 0 || n > MAX_BLOCK || out.len() != n || p == 0 || p > n {
+    if n == 0 || n > MAX_BLOCK || out.len() != n {
         return false;
     }
+    let (k, seg) = pieces(n);
+    if rows.len() != k || rows.iter().any(|&r| r == 0 || r as usize > n) {
+        return false;
+    }
+    let p = rows[0] as usize;
     // Rows are 0..=n; row p holds the end marker and is not in `bwt`.
     let mut count = [0u32; 256];
     for &c in bwt {
@@ -196,11 +209,38 @@ pub(crate) fn inverse(bwt: &[u8], primary: u32, out: &mut [u8], links: &mut Vec<
         start[c as usize] += 1;
         links[x as usize] = (r as u32) << 8 | c as u32;
     }
-    let mut x = p;
-    for o in out.iter_mut() {
-        let e = links[x];
-        *o = e as u8;
-        x = (e >> 8) as usize;
+    if k == 1 {
+        let mut x = p;
+        for o in out.iter_mut() {
+            let e = links[x];
+            *o = e as u8;
+            x = (e >> 8) as usize;
+        }
+        return true;
+    }
+    // Eight walks, one per piece, interleaved. The last piece may be short.
+    let mut x = [0usize; 8];
+    for (x, &r) in x.iter_mut().zip(rows) {
+        *x = r as usize;
+    }
+    let last = n - 7 * seg;
+    let (head, tail) = out.split_at_mut(7 * seg);
+    for t in 0..last {
+        for (i, x) in x[..7].iter_mut().enumerate() {
+            let e = links[*x];
+            head[i * seg + t] = e as u8;
+            *x = (e >> 8) as usize;
+        }
+        let e = links[x[7]];
+        tail[t] = e as u8;
+        x[7] = (e >> 8) as usize;
+    }
+    for t in last..seg {
+        for (i, x) in x[..7].iter_mut().enumerate() {
+            let e = links[*x];
+            head[i * seg + t] = e as u8;
+            *x = (e >> 8) as usize;
+        }
     }
     true
 }
@@ -236,32 +276,40 @@ mod tests {
             b"banana".to_vec(),
             vec![0; 1000],
             vec![255; 3],
+            vec![9; 4096],
+            vec![9; 4097],
         ];
         cases.push(b"the quick brown fox jumps over the lazy dog. ".repeat(500));
-        for _ in 0..300 {
-            let n = 1 + r.below(2000) as usize;
+        for i in 0..300 {
+            let n = 1 + r.below(if i % 4 == 0 { 9000 } else { 2000 }) as usize;
             let alpha = 1 + r.below(256);
             cases.push((0..n).map(|_| r.below(alpha) as u8).collect());
         }
         for s in &cases {
             let mut t = vec![0; s.len()];
-            let p = forward(s, &mut t);
+            let mut rows = vec![0; pieces(s.len()).0];
+            forward(s, &mut t, &mut rows);
             let mut back = vec![0; s.len()];
-            assert!(inverse(&t, p, &mut back, &mut links));
+            assert!(inverse(&t, &rows, &mut back, &mut links));
             assert_eq!(&back, s);
         }
     }
 
     #[test]
-    fn bad_primary_is_refused_and_garbage_is_safe() {
+    fn bad_rows_are_refused_and_garbage_is_safe() {
         let mut r = Rng::new(23);
         let mut links = Vec::new();
-        let mut out = vec![0; 100];
-        let t: Vec<u8> = (0..100).map(|_| r.next() as u8).collect();
-        assert!(!inverse(&t, 0, &mut out, &mut links));
-        assert!(!inverse(&t, 101, &mut out, &mut links));
-        for p in 1..=100 {
-            assert!(inverse(&t, p, &mut out, &mut links));
+        for n in [100usize, 5000] {
+            let k = pieces(n).0;
+            let mut out = vec![0; n];
+            let t: Vec<u8> = (0..n).map(|_| r.next() as u8).collect();
+            assert!(!inverse(&t, &vec![0; k], &mut out, &mut links));
+            assert!(!inverse(&t, &vec![n as u32 + 1; k], &mut out, &mut links));
+            assert!(!inverse(&t, &[1], &mut out, &mut links) || k == 1);
+            for _ in 0..50 {
+                let rows: Vec<u32> = (0..k).map(|_| 1 + r.below(n as u32)).collect();
+                assert!(inverse(&t, &rows, &mut out, &mut links));
+            }
         }
     }
 }
