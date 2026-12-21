@@ -6,6 +6,8 @@
 //! zeros) and never panics on any input: corrupt data only decodes as
 //! nonsense, which the callers bound and check.
 
+use crate::huff::Huff;
+
 pub(crate) const PROB_INIT: u16 = 1 << 11;
 const PROB_BITS: u32 = 12;
 const ADAPT: u32 = 4;
@@ -21,9 +23,19 @@ pub(crate) trait Coder {
     fn bit(&mut self, p: &mut u16, bit: u32) -> u32;
     /// Codes the low `n` bits of `v` (n <= 24) at even odds; returns them.
     fn direct(&mut self, v: u32, n: u32) -> u32;
-    /// Codes one byte as it is, in the packet's side stream, which costs
-    /// no arithmetic. `None` when the decoder has none left.
-    fn side(&mut self, v: u8) -> Option<u8>;
+    /// Codes the low `n` bits of `v` (n <= 24), lowest first, in the packet's
+    /// side stream: plain bits, which cost no arithmetic.
+    fn raw(&mut self, v: u32, n: u32) -> u32;
+    /// Codes a symbol in the side stream.
+    fn sym(&mut self, h: &mut Huff, s: usize) -> usize;
+    /// Encoder only: puts `n` bits (n <= 56) of `v`, which has no others, in
+    /// the side stream.
+    fn put(&mut self, v: u64, n: u32);
+    /// Encoder only: the bits in the side stream so far.
+    fn side_len(&self) -> usize;
+    /// Whether the decoder read past the end of its input: the stream was
+    /// cut short or is not one this encoder wrote.
+    fn overran(&self) -> bool;
 }
 
 /// Codes the low `n` bits of `v`, most significant first, with a binary
@@ -44,14 +56,20 @@ pub(crate) struct RcEnc<'a> {
     cache: u8,
     pending: u64,
     out: &'a mut Vec<u8>,
-    side: &'a mut Vec<u8>,
+    /// Filled up to `at`, and long enough for all a frame can put in it.
+    side: &'a mut [u8],
+    at: usize,
+    /// Bits on their way to `side`, fewer than 8, and how many.
+    acc: u64,
+    held: u32,
     /// Bytes past this length of `out` are counted, not written: what a
     /// tile's first try may write before it is given up for raw pixels.
     limit: usize,
     dropped: usize,
 }
 
-/// A point the encoder can go back to.
+/// A point the encoder can go back to. The side stream has none: only the
+/// fast coder writes to it, and it never goes back.
 #[derive(Clone, Copy)]
 pub(crate) struct RcMark {
     low: u64,
@@ -59,11 +77,10 @@ pub(crate) struct RcMark {
     cache: u8,
     pending: u64,
     len: usize,
-    side: usize,
 }
 
 impl<'a> RcEnc<'a> {
-    pub(crate) fn new(out: &'a mut Vec<u8>, side: &'a mut Vec<u8>) -> Self {
+    pub(crate) fn new(out: &'a mut Vec<u8>, side: &'a mut [u8]) -> Self {
         RcEnc {
             low: 0,
             range: u32::MAX,
@@ -71,6 +88,9 @@ impl<'a> RcEnc<'a> {
             pending: 1,
             out,
             side,
+            at: 0,
+            acc: 0,
+            held: 0,
             limit: usize::MAX,
             dropped: 0,
         }
@@ -78,7 +98,7 @@ impl<'a> RcEnc<'a> {
 
     /// Bytes written so far, the ones still held back included.
     pub(crate) fn len(&self) -> usize {
-        self.out.len() + self.dropped + self.pending as usize + self.side.len()
+        self.out.len() + self.dropped + self.pending as usize
     }
 
     /// Lets `out` grow by `n` more bytes at most, until `reset_to` or
@@ -105,7 +125,6 @@ impl<'a> RcEnc<'a> {
             cache: self.cache,
             pending: self.pending,
             len: self.out.len(),
-            side: self.side.len(),
         }
     }
 
@@ -119,7 +138,6 @@ impl<'a> RcEnc<'a> {
         self.out.truncate(m.len);
         self.dropped = 0;
         self.limit = usize::MAX;
-        self.side.truncate(m.side);
     }
 
     #[inline]
@@ -142,10 +160,13 @@ impl<'a> RcEnc<'a> {
         self.low = (self.low & 0x00FF_FFFF) << 8;
     }
 
-    pub(crate) fn finish(mut self) {
+    /// Ends the packet. Returns how much of the side stream was used.
+    pub(crate) fn finish(mut self) -> usize {
         for _ in 0..5 {
             self.shift_low();
         }
+        // The bits held are in `side` already.
+        self.at + (self.held > 0) as usize
     }
 }
 
@@ -189,9 +210,39 @@ impl Coder for RcEnc<'_> {
     }
 
     #[inline(always)]
-    fn side(&mut self, v: u8) -> Option<u8> {
-        self.side.push(v);
-        Some(v)
+    fn raw(&mut self, v: u32, n: u32) -> u32 {
+        let v = v & ((1 << n) - 1);
+        self.put(v as u64, n);
+        v
+    }
+
+    #[inline(always)]
+    fn sym(&mut self, h: &mut Huff, s: usize) -> usize {
+        let (bits, n) = h.code(s);
+        self.raw(bits, n);
+        h.seen(s);
+        s
+    }
+
+    // Always eight bytes written, of which the whole ones count: no branch
+    // to mispredict.
+    #[inline(always)]
+    fn put(&mut self, v: u64, n: u32) {
+        self.acc |= v << self.held;
+        self.held += n;
+        self.side[self.at..self.at + 8].copy_from_slice(&self.acc.to_le_bytes());
+        self.at += (self.held >> 3) as usize;
+        self.acc >>= self.held & 56;
+        self.held &= 7;
+    }
+
+    #[inline(always)]
+    fn side_len(&self) -> usize {
+        self.at * 8 + self.held as usize
+    }
+
+    fn overran(&self) -> bool {
+        false
     }
 }
 
@@ -201,6 +252,10 @@ pub(crate) struct RcDec<'a> {
     range: u32,
     code: u32,
     side: &'a [u8],
+    acc: u64,
+    held: u32,
+    /// Bits taken past the end of `side`.
+    past: bool,
 }
 
 impl<'a> RcDec<'a> {
@@ -211,6 +266,9 @@ impl<'a> RcDec<'a> {
             range: u32::MAX,
             code: 0,
             side,
+            acc: 0,
+            held: 0,
+            past: false,
         };
         for _ in 0..5 {
             d.code = (d.code << 8) | d.byte() as u32;
@@ -225,10 +283,30 @@ impl<'a> RcDec<'a> {
         b
     }
 
-    /// Whether the decoder ran past the end of its input: the stream was cut
-    /// short or is not one this encoder wrote.
-    pub(crate) fn overran(&self) -> bool {
-        self.pos > self.src.len()
+    /// Has at least 24 bits in hand, unless the side stream ends first.
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.held < 24 {
+            if let Some((b, rest)) = self.side.split_first_chunk::<4>() {
+                self.acc |= (u32::from_le_bytes(*b) as u64) << self.held;
+                self.held += 32;
+                self.side = rest;
+            } else {
+                while let (true, Some((&b, rest))) = (self.held < 24, self.side.split_first()) {
+                    self.acc |= (b as u64) << self.held;
+                    self.held += 8;
+                    self.side = rest;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn drop_bits(&mut self, n: u32) {
+        // Past the end there are only zeros.
+        self.past |= n > self.held;
+        self.held = self.held.saturating_sub(n);
+        self.acc >>= n;
     }
 }
 
@@ -276,10 +354,30 @@ impl Coder for RcDec<'_> {
     }
 
     #[inline(always)]
-    fn side(&mut self, _v: u8) -> Option<u8> {
-        let (&b, rest) = self.side.split_first()?;
-        self.side = rest;
-        Some(b)
+    fn raw(&mut self, _v: u32, n: u32) -> u32 {
+        self.refill();
+        let v = self.acc as u32 & ((1 << n) - 1);
+        self.drop_bits(n);
+        v
+    }
+
+    #[inline(always)]
+    fn sym(&mut self, h: &mut Huff, _s: usize) -> usize {
+        self.refill();
+        let (s, n) = h.lookup(self.acc as u32);
+        self.drop_bits(n);
+        h.seen(s);
+        s
+    }
+
+    fn put(&mut self, _v: u64, _n: u32) {}
+
+    fn side_len(&self) -> usize {
+        0
+    }
+
+    fn overran(&self) -> bool {
+        self.pos > self.src.len() || self.past
     }
 }
 

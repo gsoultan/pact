@@ -56,8 +56,15 @@ fn exact(src: &[u8], rgba: &[u8], w: usize, x0: usize, x1: usize) -> bool {
 
 #[test]
 fn pictures_are_lossy_text_is_exact_and_settles_exact() {
+    for fast in [false, true] {
+        pictures(fast);
+    }
+}
+
+fn pictures(fast: bool) {
     let (w, h) = (512, 256);
     let mut enc = Encoder::new(EncoderConfig {
+        fast,
         picture_quality: 70,
         sharpen_after: 2,
         ..EncoderConfig::default()

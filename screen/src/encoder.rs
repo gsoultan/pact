@@ -26,9 +26,9 @@ pub struct EncoderConfig {
     /// With `picture_quality` on: how many frames a lossy tile must stay
     /// unchanged before it is sent again exactly. 0 never sends it again.
     pub sharpen_after: u32,
-    /// Trades size for CPU: off by default. When on, the encoder codes
-    /// changed pixels as runs copied from pixels it sent before instead of
-    /// predicting each one, and keeps no copy of the viewer's screen. Still
+    /// Trades size for CPU: off by default. When on, the encoder guesses each
+    /// changed pixel from its neighbours with one table lookup and sends only
+    /// the wrong guesses, and keeps no copy of the viewer's screen. Still
     /// exact; packets are bigger, encoding takes a fraction of the time.
     pub fast: bool,
 }
@@ -197,9 +197,10 @@ impl Encoder {
         self.screen.clear();
         if self.cfg.fast {
             // Every tile at its largest, and one that is then sent raw.
+            // Every tile at its largest.
             self.side.clear();
             self.side
-                .reserve(crate::max_packet_len(w as u32, h as u32) + 4 * TILE_PX);
+                .resize(crate::max_packet_len(w as u32, h as u32), 0);
         } else {
             self.screen.resize(w * h, 0);
         }
@@ -285,15 +286,20 @@ impl Encoder {
             }
             _ => self.look.fill(true),
         }
-        // Row by row through memory, as the frame lies.
-        for y in 0..h {
-            let ty = y / TILE;
-            let line = &f.data[y * f.stride..y * f.stride + w * 4];
+        // Eight rows at a time: the processor then fetches eight lines of
+        // the frame ahead at once, which takes half the time one after the
+        // other does. Reading the frame is most of the cost.
+        const TOGETHER: usize = 8;
+        for y0 in (0..h).step_by(TOGETHER) {
+            let ty = y0 / TILE;
             for c in 0..cols {
-                if self.look[ty * cols + c] {
-                    let x0 = c * TILE;
-                    let x1 = (x0 + TILE).min(w);
-                    self.rows_cur[c * h + y] = self.key.row(&line[x0 * 4..x1 * 4]);
+                if !self.look[ty * cols + c] {
+                    continue;
+                }
+                let (x0, x1) = (c * TILE * 4, (c * TILE + TILE).min(w) * 4);
+                for y in y0..(y0 + TOGETHER).min(h) {
+                    let line = &f.data[y * f.stride..];
+                    self.rows_cur[c * h + y] = self.key.row(&line[x0..x1]);
                 }
             }
         }
@@ -530,7 +536,6 @@ impl Encoder {
         let mut mv_miss = 0u32;
         let fast = self.cfg.fast;
         self.sess.fast = fast;
-        self.side.clear();
         let mut rc = RcEnc::new(out, &mut self.side);
         let m = &mut *self.model;
         for i in 0..self.actions.len() {
@@ -607,7 +612,7 @@ impl Encoder {
                     if solid {
                         // `code_tile` fills in the rest.
                         load(f, x0, y0, 1, 1, &mut self.px[..]);
-                    } else {
+                    } else if !fast || picture {
                         load(f, x0, y0, w, h, &mut self.px[..]);
                     }
                     let mv = if key {
@@ -685,13 +690,42 @@ impl Encoder {
                     }
                     let mode = if picture { MODE_PICTURE } else { MODE_PIXELS };
                     self.sess.quality = self.cfg.picture_quality;
-                    self.sess.plain = !picture && {
+                    self.sess.plain = false;
+                    if fast && !picture {
+                        self.sess.edges = self.cfg.picture_quality == 0;
+                        if key {
+                            self.pred.hint.fill(0);
+                        }
+                        let col = c * self.height + y0;
+                        let above = (self.sess.edges && y0 > 0).then(|| self.rows_cur[col - 1]);
+                        let rows = &self.rows_cur[col..col + h];
+                        self.sess.plain = load_fast(f, &mut self.pred, rows, above, x0, y0, w, h);
+                        if self.sess.plain {
+                            load(f, x0, y0, w, h, &mut self.px[..]);
+                        } else {
+                            // The fast coder never needs to go back: it sends
+                            // pixels as they are itself when that is smaller.
+                            let _ = tile::code_tile(
+                                &mut rc,
+                                m,
+                                &mut self.pred,
+                                &mut self.sess,
+                                &mut self.px[..],
+                                (!key).then_some(&self.old[..w * h]),
+                                mv.map(|_| &self.moved[..w * h]),
+                                w,
+                                h,
+                                mode,
+                            );
+                            if n > 0 {
+                                ins = (ins + 1) % n;
+                            }
+                            self.lossy[i] = false;
+                            continue;
+                        }
+                    } else if !picture {
                         let px = &self.px[..w * h];
-                        // The fast coder looks at fewer rows to tell.
-                        pictureish(|x, y| px[y * w + x], w, h, if fast { 8 } else { 2 })
-                    };
-                    if key {
-                        self.pred.hint.fill(0);
+                        self.sess.plain = pictureish(|x, y| px[y * w + x], w, h, 2);
                     }
                     let prev = if key {
                         None
@@ -762,10 +796,10 @@ impl Encoder {
                 }
             }
         }
-        rc.finish();
+        let used = rc.finish();
         if fast {
-            out.extend_from_slice(&self.side);
-            out.extend_from_slice(&(self.side.len() as u32).to_le_bytes());
+            out.extend_from_slice(&self.side[..used]);
+            out.extend_from_slice(&(used as u32).to_le_bytes());
         }
     }
 }
@@ -971,6 +1005,44 @@ fn show(screen: &mut [u32], width: usize, px: &[u32], x0: usize, y0: usize, w: u
         let o = (y0 + r) * width + x0;
         screen[o..o + w].copy_from_slice(&px[r * w..(r + 1) * w]);
     }
+}
+
+/// Readies a tile for the fast coder: marks the rows that repeat the one
+/// above, and loads the ones to code, what is around the tile, and the rows
+/// they are guessed from. Returns whether the tile is a photo, which is
+/// better coded as one.
+#[allow(clippy::too_many_arguments)]
+fn load_fast(
+    f: &Frame,
+    pred: &mut Pred,
+    rows: &[H128],
+    above: Option<H128>,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> bool {
+    let mut before = above;
+    let mut coded = 0;
+    for (kind, row) in pred.hint.iter_mut().zip(rows) {
+        if *kind == 0 && before == Some(*row) {
+            *kind = 3;
+        }
+        coded += (*kind == 0) as usize;
+        before = Some(*row);
+    }
+    let (hint, pad) = (&pred.hint, &mut pred.pad);
+    tile::fill_edges(pad, f.width as usize, x0, y0, w, h, |x, y, out| {
+        load(f, x, y, out.len(), 1, out)
+    });
+    for r in 0..h {
+        if hint[r..h.min(r + 3)].contains(&0) {
+            let o = tile::F_ORIGIN + r * tile::F_STRIDE;
+            load(f, x0, y0 + r, w, 1, &mut pad[o..o + w]);
+        }
+    }
+    let at = |x: usize, y: usize| pad[tile::F_ORIGIN + y * tile::F_STRIDE + x];
+    coded * 4 > h * 3 && tile::busy(pad, w, h) && pictureish(at, w, h, 8)
 }
 
 /// For the fast coder: marks the rows of tile `i` the viewer already
