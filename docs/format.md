@@ -19,7 +19,7 @@ change before v1.0.
 
 | Field    | Size | Meaning                                            |
 |----------|------|----------------------------------------------------|
-| type     | 1    | `0` raw, `1` lz, `2` bwt                           |
+| type     | 1    | `0` raw, `1` lz, `3` bwt (`2` is retired)          |
 | raw len  | 4    | bytes this block expands to, at most 1<<blocklog   |
 | body len | 4    | bytes of body; equals raw len for a raw block, and is less than raw len for an lz or bwt block |
 | body     | ...  | raw bytes, an lz body or a bwt body                |
@@ -110,20 +110,25 @@ that order, each new state being `newState + bits`. All three states must be
 A bwt block expands to at most 16,777,214 bytes.
 
 ```
-u32    primary index, little endian, in 1..=raw len
-bytes  arithmetic-coded transform
+u32 x K  piece rows, little endian, each in 1..=raw len
+bytes    range-coded transform
 ```
 
 The transform is the Burrows-Wheeler transform of the block: the last column
 of its sorted rotations, with the suffixes ordered as if the block ended in a
-symbol smaller than every byte. The primary index is the row that holds the
-whole block.
+symbol smaller than every byte. The block is cut into K pieces of
+ceil(raw len / K) bytes, where K is 1 below 4096 bytes and 8 otherwise. Piece
+row `i` is the row of the rotation that starts at the piece's first byte, so
+row 0 is the primary index. A decoder may walk the pieces side by side.
 
-The transform's bytes are coded most significant bit first with a 32-bit
-binary arithmetic coder (range `x1..=x2`, 12-bit probabilities, the split at
-`x1 + ((x2 - x1) >> 12) * p`, a 1 bit takes the lower part, bytes shifted out
-whenever the top bytes of `x1` and `x2` agree, and four bytes of `x1` at the
-end). The probability of each bit comes from an adaptive model that the
-decoder mirrors exactly. The model's tables, contexts, update rules and
-constants are part of the format; `src/cm.rs` is their definition until the
-format is frozen. A decoder rejects a body shorter than raw len / 4096.
+Each byte of the transform is coded as up to two yes/no questions (is it the
+previous byte, is it the byte from before the current run) and, if both
+fail, two 16-way symbols for its high and low halves. The coder is a 32-bit
+carryless range coder (`low`, `range`; 12-bit probabilities for questions,
+15-bit cumulative counts for symbols; a byte leaves when the top byte of
+`low` and `low + range` agree, and a range under 2^16 is cut at the next
+64 KiB boundary; four bytes of `low` at the end). Probabilities come from an
+adaptive model that the decoder mirrors exactly. The model's tables,
+contexts, update rules and constants are part of the format; `src/cm.rs` is
+their definition until the format is frozen. A decoder rejects a body
+shorter than raw len / 32768.

@@ -2,13 +2,14 @@
 //! in lzbench's column order so results line up with other codecs.
 //!
 //! ```text
-//! pactbench [-levels 1,3,5] [-runs 3] [-T 1] file...
+//! pactbench [-levels 1,3,5] [-runs 3] [-T 1] [-b 22] file...
 //! ```
 
 use std::time::{Duration, Instant};
 
 fn main() {
     let (mut levels, mut runs, mut threads) = ("1,2,3,4,5,6,7,8,9".to_string(), 3, 1);
+    let mut block_log = 0;
     let mut files = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -26,6 +27,12 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .expect("-T needs a number")
             }
+            "-b" => {
+                block_log = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .expect("-b needs a block size as a power of two, such as 22")
+            }
             _ => files.push(a),
         }
     }
@@ -40,6 +47,7 @@ fn main() {
                 level,
                 threads,
                 checksum: false,
+                block_log,
                 ..Default::default()
             };
             let mut enc = Vec::new();
