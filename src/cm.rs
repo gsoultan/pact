@@ -629,6 +629,7 @@ fn code<C: Coder>(m: &mut Model, coder: &mut C, buf: &mut [u8]) -> bool {
 /// Compresses blocks with the transform and the coder above.
 pub(crate) struct Encoder {
     model: Model,
+    fwd: bwt::Forward,
     bwt: Vec<u8>,
     spans: Vec<u32>,
     words: Vec<u32>,
@@ -638,6 +639,7 @@ impl Encoder {
     pub(crate) fn new() -> Self {
         Encoder {
             model: Model::new(),
+            fwd: bwt::Forward::default(),
             bwt: Vec::new(),
             spans: Vec::new(),
             words: Vec::new(),
@@ -654,7 +656,7 @@ impl Encoder {
         self.bwt.resize(src.len(), 0);
         let mut rows = [0u32; 8];
         let rows = &mut rows[..bwt::pieces(src.len()).0];
-        bwt::forward(src, &mut self.bwt, rows);
+        self.fwd.run(src, &mut self.bwt, rows);
         let at = dst.len();
         for r in rows.iter() {
             dst.extend_from_slice(&r.to_le_bytes());

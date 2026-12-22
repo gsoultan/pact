@@ -9,137 +9,530 @@
 //! before each row's suffix, with the one row whose suffix is the whole block
 //! (it has no byte before it) left out; `primary` is that row's number.
 
+// --- suffix sorting ----------------------------------------------------------
+//
+// Suffixes are sorted by induced sorting (SA-IS). A suffix is S-type if it is
+// smaller than the one that starts a symbol later, and L-type otherwise; the
+// last one is L-type. An S-type suffix right after an L-type one is an "LMS"
+// suffix. Once those are in order, two sweeps over the array put every other
+// suffix in its place, each from the one that starts a symbol later.
+//
+// The sweeps read the text in sorted order, which is random order, so nearly
+// every read misses the cache. Two things keep that cheap. An entry's top bit
+// says whether the current sweep must follow it, so a sweep only reads text
+// it needs. And the sweep looks ahead in the array and asks for the text of
+// coming entries early.
+
 /// A symbol of the string being sorted.
 trait Sym: Copy + Ord {
+    /// How many entries ahead a sweep asks for text.
+    const LEAD: usize;
     fn idx(self) -> usize;
+    /// How many symbols `word` holds.
+    const WORD: usize;
+    /// The symbols from `i` on, as a number that sorts the way they do. Past
+    /// the end it reads the lowest value, so the end may tie but never sorts
+    /// after anything.
+    fn word(s: &[Self], i: usize) -> u64;
+    /// How many symbols `bucket` covers.
+    const FIRST: usize;
+    /// How many buckets there are for `symbols` symbols.
+    fn buckets(symbols: usize) -> usize;
+    /// A bucket for the suffix at `i`, in the order of its first symbols.
+    fn bucket(s: &[Self], i: usize) -> usize;
 }
 impl Sym for u8 {
+    const LEAD: usize = AHEAD;
+    const WORD: usize = 8;
+    #[inline(always)]
+    fn word(s: &[u8], i: usize) -> u64 {
+        match s.get(i..i + 8) {
+            Some(b) => u64::from_be_bytes(b.try_into().unwrap()),
+            None => (i..i + 8).fold(0, |w, i| w << 8 | *s.get(i).unwrap_or(&0) as u64),
+        }
+    }
     #[inline(always)]
     fn idx(self) -> usize {
         self as usize
+    }
+    const FIRST: usize = 2;
+    fn buckets(_: usize) -> usize {
+        1 << 16
+    }
+    #[inline(always)]
+    fn bucket(s: &[u8], i: usize) -> usize {
+        (s[i] as usize) << 8 | s[i + 1] as usize
     }
 }
 impl Sym for u32 {
+    const LEAD: usize = 2 * AHEAD;
+    const WORD: usize = 2;
+    #[inline(always)]
+    fn word(s: &[u32], i: usize) -> u64 {
+        let at = |i: usize| *s.get(i).unwrap_or(&0) as u64;
+        at(i) << 32 | at(i + 1)
+    }
     #[inline(always)]
     fn idx(self) -> usize {
         self as usize
     }
+    const FIRST: usize = 1;
+    fn buckets(symbols: usize) -> usize {
+        symbols
+    }
+    #[inline(always)]
+    fn bucket(s: &[u32], i: usize) -> usize {
+        s[i] as usize
+    }
 }
 
-const NONE: u32 = u32::MAX;
+/// Asks for the cache line of `s[i]`; does nothing if there is no such item.
+#[inline(always)]
+fn prefetch<T>(s: &[T], i: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: SSE is part of x86-64, a prefetch never faults whatever
+        // the address, and `wrapping_add` may leave the slice.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(s.as_ptr().wrapping_add(i).cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (s, i);
+}
 
-/// Suffix array of `s` by induced sorting (SA-IS); symbols are at most
-/// `upper`. A shorter suffix sorts before a longer one it prefixes.
-fn sa_is<T: Sym>(s: &[T], upper: usize) -> Vec<u32> {
+/// How many entries ahead to ask for text.
+const AHEAD: usize = 40;
+/// Marks an entry the current sweep must not follow.
+const SKIP: u32 = 1 << 31;
+/// Marks an LMS suffix whose name others share.
+const SHARED: u32 = 1 << 31;
+
+/// With many symbols, `next` and the slots miss the cache too. Asks for the
+/// `next` that entry `far` will use and the slot that entry `near` will.
+#[inline(always)]
+fn look_up<T: Sym>(s: &[T], sa: &[u32], next: &[u32], far: usize, near: usize) {
+    let p = sa[far];
+    if p as i32 > 0 {
+        prefetch(next, s[p as usize - 1].idx());
+    }
+    let p = sa[near];
+    if p as i32 > 0 {
+        prefetch(sa, next[s[p as usize - 1].idx()] as usize);
+    }
+}
+
+/// What the two sweeps leave in the array.
+trait Goal {
+    /// The byte before each suffix, instead of the suffix.
+    const BYTES: bool = false;
+    /// Told that the suffix at `p` is in slot `at`, when `BYTES`. A suffix
+    /// may be reported twice; the last report is right.
+    #[inline(always)]
+    fn landed(&mut self, _p: u32, _at: usize) {}
+}
+struct Suffixes;
+impl Goal for Suffixes {}
+/// The transform, noting the row at which each piece of the text starts.
+struct Transform<'a> {
+    rows: &'a mut [u32],
+    seg: u32,
+    // p is a multiple of seg iff p * inverse, rotated, is at most `most`.
+    inverse: u32,
+    shift: u32,
+    most: u32,
+}
+impl<'a> Transform<'a> {
+    fn new(rows: &'a mut [u32], seg: usize) -> Self {
+        let seg = seg as u32;
+        let shift = seg.trailing_zeros();
+        let odd = seg >> shift;
+        // Newton's iteration doubles the number of right bits each time.
+        let mut inverse = odd;
+        for _ in 0..4 {
+            inverse = inverse.wrapping_mul(2u32.wrapping_sub(odd.wrapping_mul(inverse)));
+        }
+        Transform {
+            rows,
+            seg,
+            inverse,
+            shift,
+            most: u32::MAX / seg,
+        }
+    }
+}
+impl Goal for Transform<'_> {
+    const BYTES: bool = true;
+    #[inline(always)]
+    fn landed(&mut self, p: u32, at: usize) {
+        if p.wrapping_mul(self.inverse).rotate_right(self.shift) <= self.most {
+            self.rows[(p / self.seg) as usize] = at as u32 + 1;
+        }
+    }
+}
+
+/// Fills in the L-type suffixes, left to right. `next[c]` is the first slot
+/// of symbol `c`. On entry the LMS suffixes are at the ends of their symbols'
+/// slots and the rest of `sa` is 0.
+#[inline(always)]
+fn sweep_l<T: Sym, G: Goal>(s: &[T], sa: &mut [u32], next: &mut [u32], goal: &mut G) {
     let n = s.len();
-    match n {
-        0 => return Vec::new(),
-        1 => return vec![0],
-        2 => return if s[0] < s[1] { vec![0, 1] } else { vec![1, 0] },
-        _ => {}
-    }
-    let mut sa = vec![NONE; n];
-    // ls[i]: suffix i is smaller than suffix i+1 ("S-type").
-    let mut ls = vec![false; n];
-    for i in (0..n - 1).rev() {
-        ls[i] = if s[i] == s[i + 1] {
-            ls[i + 1]
-        } else {
-            s[i] < s[i + 1]
-        };
-    }
-    // Bucket starts for L-type and S-type suffixes of each symbol.
-    let mut sum_l = vec![0u32; upper + 2];
-    let mut sum_s = vec![0u32; upper + 2];
-    for i in 0..n {
-        if !ls[i] {
-            sum_s[s[i].idx()] += 1;
-        } else {
-            sum_l[s[i].idx() + 1] += 1;
-        }
-    }
-    for i in 0..=upper {
-        sum_s[i] += sum_l[i];
-        sum_l[i + 1] += sum_s[i];
-    }
-    let mut buf = vec![0u32; upper + 2];
-    let mut induce = |sa: &mut [u32], lms: &[u32]| {
-        sa.fill(NONE);
-        buf.copy_from_slice(&sum_s);
-        for &d in lms {
-            let c = s[d as usize].idx();
-            sa[buf[c] as usize] = d;
-            buf[c] += 1;
-        }
-        buf.copy_from_slice(&sum_l);
-        let c = s[n - 1].idx();
-        sa[buf[c] as usize] = (n - 1) as u32;
-        buf[c] += 1;
-        for i in 0..n {
-            let v = sa[i];
-            if v != NONE && v >= 1 && !ls[v as usize - 1] {
-                let c = s[v as usize - 1].idx();
-                sa[buf[c] as usize] = v - 1;
-                buf[c] += 1;
-            }
-        }
-        buf.copy_from_slice(&sum_l);
-        for i in (0..n).rev() {
-            let v = sa[i];
-            if v != NONE && v >= 1 && ls[v as usize - 1] {
-                let c = s[v as usize - 1].idx() + 1;
-                buf[c] -= 1;
-                sa[buf[c] as usize] = v - 1;
-            }
+    let put = |sa: &mut [u32], next: &mut [u32], goal: &mut G, j: usize| {
+        // j is L-type, and so is j - 1 unless its symbol is smaller. Position
+        // 0 compares with itself and stores 0, which no sweep follows.
+        let c = s[j];
+        let turns = (s[j.saturating_sub(1)] < c) as u32;
+        let at = next[c.idx()] as usize;
+        next[c.idx()] += 1;
+        sa[at] = j as u32 | turns << 31;
+        if G::BYTES && j == 0 {
+            goal.landed(0, at);
         }
     };
-
-    // Left-most S-type positions, in text order.
-    let is_lms = |i: usize| i >= 1 && !ls[i - 1] && ls[i];
-    let lms: Vec<u32> = (1..n).filter(|&i| is_lms(i)).map(|i| i as u32).collect();
-    let m = lms.len();
-    induce(&mut sa, &lms);
-    if m > 0 {
-        let mut lms_map = vec![NONE; n + 1];
-        for (k, &p) in lms.iter().enumerate() {
-            lms_map[p as usize] = k as u32;
+    put(sa, next, goal, n - 1);
+    for i in 0..n {
+        if let Some(&p) = sa.get(i + T::LEAD) {
+            prefetch(s, (p & !SKIP) as usize);
         }
-        let mut sorted: Vec<u32> = sa
-            .iter()
-            .copied()
-            .filter(|&v| lms_map[v as usize] != NONE)
-            .collect();
-        // Name each LMS substring; equal substrings share a name.
-        let mut rec_s = vec![0u32; m];
-        let mut rec_upper = 0u32;
-        for i in 1..m {
-            let (mut l, mut r) = (sorted[i - 1] as usize, sorted[i] as usize);
-            let end = |p: usize| {
-                let k = lms_map[p] as usize + 1;
-                if k < m { lms[k] as usize } else { n }
+        if T::LEAD > AHEAD && i + AHEAD < n {
+            look_up(s, sa, next, i + AHEAD, i + AHEAD / 2);
+        }
+        let p = sa[i];
+        if p as i32 > 0 {
+            let j = p as usize - 1;
+            sa[i] = if G::BYTES {
+                goal.landed(p, i);
+                SKIP | s[j].idx() as u32
+            } else {
+                SKIP | p
             };
-            let (end_l, end_r) = (end(l), end(r));
-            let mut same = end_l - l == end_r - r;
-            if same {
-                while l < end_l && s[l] == s[r] {
-                    l += 1;
-                    r += 1;
-                }
-                same = l != n && s[l] == s[r];
-            }
-            if !same {
-                rec_upper += 1;
-            }
-            rec_s[lms_map[sorted[i] as usize] as usize] = rec_upper;
+            put(sa, next, goal, j);
+        } else {
+            // Left for the other sweep.
+            sa[i] = p & !SKIP;
         }
-        drop(lms_map);
-        let rec_sa = sa_is(&rec_s, rec_upper as usize);
-        for (d, &k) in sorted.iter_mut().zip(&rec_sa) {
-            *d = lms[k as usize];
-        }
-        induce(&mut sa, &sorted);
     }
-    sa
+}
+
+/// Fills in the S-type suffixes, right to left, over the LMS suffixes that
+/// started it all. `next[c]` is one past the last slot of symbol `c`.
+#[inline(always)]
+fn sweep_s<T: Sym, G: Goal>(s: &[T], sa: &mut [u32], next: &mut [u32], goal: &mut G) {
+    for i in (0..s.len()).rev() {
+        if i >= T::LEAD {
+            prefetch(s, (sa[i - T::LEAD] & !SKIP) as usize);
+        }
+        if T::LEAD > AHEAD && i >= AHEAD {
+            look_up(s, sa, next, i - AHEAD, i - AHEAD / 2);
+        }
+        let p = sa[i];
+        if p as i32 > 0 {
+            let j = p as usize - 1;
+            let c = s[j];
+            if G::BYTES {
+                goal.landed(p, i);
+                sa[i] = c.idx() as u32;
+            }
+            // j is S-type. If j - 1 is not, j is an LMS suffix.
+            let before = s[j.saturating_sub(1)];
+            let lms = before > c;
+            let at = next[c.idx()] as usize - 1;
+            next[c.idx()] = at as u32;
+            let done = if G::BYTES { before.idx() } else { j };
+            sa[at] = if lms { done as u32 | SKIP } else { j as u32 };
+            if G::BYTES && (lms || j == 0) {
+                goal.landed(j as u32, at);
+            }
+        } else {
+            sa[i] = p & !SKIP;
+        }
+    }
+}
+
+/// Working memory for one level of the sort, kept between blocks.
+#[derive(Default)]
+struct Level {
+    /// The first slot of each symbol, then the number of slots.
+    start: Vec<u32>,
+    /// A slot in use by a sweep, or a count, for each symbol.
+    next: Vec<u32>,
+    /// LMS positions in text order.
+    lms: Vec<u32>,
+    /// At half an LMS position: how far the next one is, then its name.
+    names: Vec<u32>,
+    /// The names that still need sorting, in text order.
+    reduced: Vec<u32>,
+    /// Where each bucket of LMS suffixes starts.
+    buckets: Vec<u32>,
+    /// The bucket being named.
+    group: Vec<Entry>,
+    /// The LMS position of each of those.
+    kept: Vec<u32>,
+}
+
+/// How many more times to split a group once its LMS stretches are known to
+/// be equal, before leaving the rest to the smaller problem.
+const ROUNDS: u32 = 2;
+
+/// Puts LMS suffixes in order and numbers them. Two get the same number only
+/// if they are equal up to the next LMS position and also have that at the
+/// same distance, so the numbers after them settle which is smaller.
+struct Namer<'a, T> {
+    s: &'a [T],
+    /// At half an LMS position: how far the next one is, then its name.
+    names: &'a mut [u32],
+    /// How many names are taken.
+    name: u32,
+}
+
+/// The text after what is known of a suffix, and the suffix.
+type Entry = (u64, u32);
+
+impl<T: Sym> Namer<'_, T> {
+    fn unique(&mut self, p: u32, out: &mut u32) {
+        *out = p;
+        self.names[p as usize / 2] = self.name;
+        self.name += 1;
+    }
+
+    /// Orders and names suffixes that share their first `known` symbols,
+    /// given the word after those, and writes them to `out`.
+    fn split(&mut self, mut group: &mut [Entry], out: &mut [u32], known: usize, rounds: u32) {
+        group.sort_unstable_by_key(|e| e.0);
+        let mut out = out;
+        while let Some(&(key, _)) = group.first() {
+            let len = group.iter().take_while(|e| e.0 == key).count();
+            // The name table is large and this order is random to it.
+            if let Some(e) = group.get(16) {
+                prefetch(self.names, e.1 as usize / 2);
+            }
+            let (tied, rest) = group.split_at_mut(len);
+            let (o, more) = out.split_at_mut(len);
+            self.tied(tied, o, known + T::WORD, rounds);
+            (group, out) = (rest, more);
+        }
+    }
+
+    /// The same for suffixes with no word loaded.
+    fn tied(
+        &mut self,
+        mut group: &mut [Entry],
+        mut out: &mut [u32],
+        mut known: usize,
+        mut rounds: u32,
+    ) {
+        let n = self.s.len();
+        loop {
+            if let [(_, p)] = *group {
+                return self.unique(p, &mut out[0]);
+            }
+            // Where the text ends within what is known, the shorter suffix
+            // is the smaller one, and smaller than any that go on.
+            if group.iter().any(|e| e.1 as usize + known > n) {
+                group.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+                while let Some(&mut (_, p)) = group.first_mut() {
+                    if p as usize + known <= n {
+                        break;
+                    }
+                    self.unique(p, &mut out[0]);
+                    (group, out) = (&mut group[1..], &mut out[1..]);
+                }
+                if group.len() < 2 {
+                    if let Some(&(_, p)) = group.first() {
+                        self.unique(p, &mut out[0]);
+                    }
+                    return;
+                }
+            }
+            // One suffix's next LMS position can fall inside what is known
+            // and another's not: whether a symbol starts a rise depends on
+            // what follows it. So look at every one.
+            let far = |e: &Entry| self.names[e.1 as usize / 2] as usize;
+            if group.iter().all(|e| known > far(e)) {
+                if rounds == 0 {
+                    for (out, &(_, p)) in out.iter_mut().zip(&*group) {
+                        *out = p | SHARED;
+                        self.names[p as usize / 2] = self.name | SHARED;
+                    }
+                    self.name += 1;
+                    return;
+                }
+                rounds -= 1;
+            }
+            for e in group.iter_mut() {
+                e.0 = T::word(self.s, e.1 as usize + known);
+            }
+            if group.iter().any(|e| e.0 != group[0].0) {
+                return self.split(group, out, known, rounds);
+            }
+            known += T::WORD;
+        }
+    }
+}
+
+/// Makes `v` at least `n` long and returns its first `n` items, whatever
+/// they hold.
+fn scratch(v: &mut Vec<u32>, n: usize) -> &mut [u32] {
+    if v.len() < n {
+        v.resize(n, 0);
+    }
+    &mut v[..n]
+}
+
+/// Sorts the suffixes of `s`, whose symbols are below `symbols`, and leaves
+/// what `goal` asks for in `sa`. A shorter suffix sorts before a longer one
+/// it prefixes.
+fn sort<T: Sym, G: Goal>(
+    s: &[T],
+    symbols: usize,
+    sa: &mut [u32],
+    levels: &mut Vec<Level>,
+    depth: usize,
+    goal: &mut G,
+) {
+    let n = s.len();
+    assert!(n >= 1 && sa.len() == n && n < SKIP as usize);
+    if levels.len() == depth {
+        levels.push(Level::default());
+    }
+    let mut level = std::mem::take(&mut levels[depth]);
+    let start = scratch(&mut level.start, symbols + 1);
+    let next = scratch(&mut level.next, symbols);
+
+    // Count the symbols and list the LMS positions, from the end.
+    let lms = scratch(&mut level.lms, n / 2 + 1);
+    let mut m = lms.len();
+    next.fill(0);
+    let mut later = s[n - 1];
+    next[later.idx()] += 1;
+    let mut rising = false;
+    for (i, &c) in s[..n - 1].iter().enumerate().rev() {
+        next[c.idx()] += 1;
+        let r = c < later || (c == later && rising);
+        lms[m - 1] = i as u32 + 1;
+        m -= (rising && !r) as usize;
+        rising = r;
+        later = c;
+    }
+    let lms = &lms[m..];
+    let m = lms.len();
+    let mut sum = 0;
+    for (start, count) in start.iter_mut().zip(&*next) {
+        *start = sum;
+        sum += count;
+    }
+    start[symbols] = sum;
+
+    if m == 0 {
+        sa.fill(0);
+    } else {
+        if m > 1 {
+            // Put them in buckets by their first symbols, then order and
+            // name each bucket.
+            let names = scratch(&mut level.names, n / 2 + 1);
+            for w in lms.windows(2) {
+                names[w[0] as usize / 2] = w[1] - w[0];
+            }
+            names[lms[m - 1] as usize / 2] = n as u32 - lms[m - 1];
+            let buckets = scratch(&mut level.buckets, T::buckets(symbols));
+            buckets.fill(0);
+            for &p in lms {
+                buckets[T::bucket(s, p as usize)] += 1;
+            }
+            let mut sum = 0;
+            for b in buckets.iter_mut() {
+                sum += std::mem::replace(b, sum);
+            }
+            let sorted = &mut sa[n - m..];
+            for &p in lms {
+                let b = &mut buckets[T::bucket(s, p as usize)];
+                sorted[*b as usize] = p;
+                *b += 1;
+            }
+            let mut namer = Namer { s, names, name: 0 };
+            let group = &mut level.group;
+            let mut from = 0;
+            for &to in buckets.iter() {
+                let to = to as usize;
+                if to > from {
+                    group.clear();
+                    for i in from..to {
+                        if let Some(&q) = sorted.get(i + AHEAD) {
+                            prefetch(s, q as usize);
+                        }
+                        let p = sorted[i];
+                        group.push((T::word(s, p as usize + T::FIRST), p));
+                    }
+                    namer.split(group, &mut sorted[from..to], T::FIRST, ROUNDS);
+                    from = to;
+                }
+            }
+            let (names, name) = (namer.names, namer.name);
+
+            // Those that share a name are told apart by the names after
+            // them, up to the first that is unique. So only they and that
+            // one need sorting, as a smaller string made of names.
+            let reduced = scratch(&mut level.reduced, m);
+            let kept = scratch(&mut level.kept, m);
+            let (mut k, mut before) = (0, 0);
+            for &p in lms {
+                let name = names[p as usize / 2];
+                reduced[k] = name & !SHARED;
+                kept[k] = p | name & SHARED;
+                k += ((name | before) >> 31) as usize;
+                before = name;
+            }
+            let (front, sorted) = sa.split_at_mut(n - m);
+            if k > 0 {
+                let order = &mut front[..k];
+                let symbols = name as usize;
+                sort(
+                    &reduced[..k],
+                    symbols,
+                    order,
+                    levels,
+                    depth + 1,
+                    &mut Suffixes,
+                );
+                let mut shared = (0..k).filter_map(|i| {
+                    if let Some(&q) = order.get(i + AHEAD) {
+                        prefetch(kept, q as usize);
+                    }
+                    let p = kept[order[i] as usize];
+                    (p & SHARED != 0).then_some(p & !SHARED)
+                });
+                for p in sorted.iter_mut().filter(|p| **p & SHARED != 0) {
+                    *p = shared.next().unwrap_or(0);
+                }
+            }
+            front[..m].copy_from_slice(sorted);
+        } else {
+            sa[0] = lms[0];
+        }
+
+        // Move them from the front to the ends of their symbols' slots.
+        next.fill(0);
+        for &p in lms {
+            next[s[p as usize].idx()] += 1;
+        }
+        let (mut left, mut clear) = (m, n);
+        for c in (0..symbols).rev() {
+            let k = next[c] as usize;
+            if k > 0 {
+                let end = start[c + 1] as usize;
+                sa.copy_within(left - k..left, end - k);
+                sa[end..clear].fill(0);
+                left -= k;
+                clear = end - k;
+            }
+        }
+        sa[..clear].fill(0);
+    }
+
+    next.copy_from_slice(&start[..symbols]);
+    sweep_l(s, sa, next, goal);
+    next.copy_from_slice(&start[1..]);
+    sweep_s(s, sa, next, goal);
+    levels[depth] = level;
 }
 
 /// Largest block the transform takes: row numbers must fit in 24 bits.
@@ -161,23 +554,32 @@ pub(crate) fn pieces(n: usize) -> (usize, usize) {
     }
 }
 
-/// Writes the transform of `src` to `out` (same length) and, to `rows`, the
-/// row at which each piece of the text starts. Rows are in `1..=src.len()`.
-pub(crate) fn forward(src: &[u8], out: &mut [u8], rows: &mut [u32]) {
-    let n = src.len();
-    let (k, seg) = pieces(n);
-    debug_assert!(n > 0 && n <= MAX_BLOCK && out.len() == n && rows.len() == k);
-    let sa = sa_is(src, 255);
-    out[0] = src[n - 1];
-    let mut o = 1;
-    for (i, &p) in sa.iter().enumerate() {
-        let p = p as usize;
-        if p % seg == 0 {
-            rows[p / seg] = i as u32 + 1;
+/// Computes the transform, keeping its working memory between blocks.
+#[derive(Default)]
+pub(crate) struct Forward {
+    sa: Vec<u32>,
+    levels: Vec<Level>,
+}
+
+impl Forward {
+    /// Writes the transform of `src` to `out` (same length) and, to `rows`,
+    /// the row at which each piece of the text starts. Rows are in
+    /// `1..=src.len()`.
+    pub(crate) fn run(&mut self, src: &[u8], out: &mut [u8], rows: &mut [u32]) {
+        let n = src.len();
+        let (k, seg) = pieces(n);
+        assert!(n > 0 && n <= MAX_BLOCK && out.len() == n && rows.len() == k);
+        let sa = scratch(&mut self.sa, n);
+        let mut goal = Transform::new(rows, seg);
+        sort(src, 256, sa, &mut self.levels, 0, &mut goal);
+        // Row 0 is the end marker's. The row of the whole text has no byte.
+        let first = rows[0] as usize;
+        out[0] = src[n - 1];
+        for (o, &c) in out[1..first].iter_mut().zip(&sa[..first - 1]) {
+            *o = c as u8;
         }
-        if p != 0 {
-            out[o] = src[p - 1];
-            o += 1;
+        for (o, &c) in out[first..].iter_mut().zip(&sa[first..]) {
+            *o = c as u8;
         }
     }
 }
@@ -202,7 +604,7 @@ fn histogram(b: &[u8]) -> [u32; 256] {
 /// Size of the table that finds a row's first byte.
 const FIRST_BITS: u32 = 17;
 
-/// Inverts `forward`, keeping its working memory between blocks.
+/// Inverts [`Forward`], keeping its working memory between blocks.
 #[derive(Default)]
 pub(crate) struct Inverse {
     links: Vec<u32>,
@@ -379,17 +781,74 @@ mod tests {
     #[test]
     fn suffix_array_matches_naive() {
         let mut r = Rng::new(21);
-        for round in 0..3000 {
-            let n = r.below(if round % 10 == 0 { 600 } else { 40 }) as usize;
+        let mut levels = Vec::new();
+        for round in 0..6000 {
+            let n = 1 + r.below(if round % 10 == 0 { 600 } else { 40 }) as usize;
             let alpha = 1 + r.below(4);
-            let s: Vec<u8> = (0..n).map(|_| r.below(alpha) as u8).collect();
-            assert_eq!(sa_is(&s, 255), naive_sa(&s), "{s:?}");
+            let high = r.below(2) as u8 * 252;
+            let mut s: Vec<u8> = (0..n).map(|_| high + r.below(alpha) as u8).collect();
+            if round % 5 == 0 {
+                // Long repeats send the sort several levels deep.
+                let part = s[..n / 3 + 1].to_vec();
+                s.extend(part.iter().chain(&part).chain(&part));
+            }
+            let mut sa = vec![7; s.len()];
+            sort(&s, 256, &mut sa, &mut levels, 0, &mut Suffixes);
+            assert_eq!(sa, naive_sa(&s), "{s:?}");
+        }
+    }
+
+    /// Runs of every length, so that equal stretches of text disagree on
+    /// where the next LMS position is, and repeats that end with the text.
+    #[test]
+    fn runs_and_repeats_sort_right() {
+        let mut r = Rng::new(24);
+        let mut levels = Vec::new();
+        for round in 0..4000 {
+            let mut s = Vec::new();
+            let longest = 1 + r.below(40);
+            for _ in 0..1 + r.below(60) {
+                let c = r.below(3) as u8;
+                s.resize(s.len() + 1 + r.below(longest) as usize, c);
+            }
+            if round % 4 == 0 {
+                // The same start, then a run that rises or falls at its end.
+                s.clear();
+                for _ in 0..2 + r.below(30) {
+                    s.extend_from_slice(&[0, 2]);
+                    s.resize(s.len() + 1 + r.below(longest) as usize, 1);
+                    s.resize(s.len() + 1 + r.below(2) as usize, r.below(2) as u8 * 2);
+                }
+            }
+            if round % 3 == 0 {
+                let from = r.below(s.len() as u32) as usize;
+                s.extend_from_within(from..);
+                s.extend_from_within(from..);
+            }
+            let mut sa = vec![7; s.len()];
+            sort(&s, 256, &mut sa, &mut levels, 0, &mut Suffixes);
+            assert_eq!(sa, naive_sa(&s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn multiples_are_told_apart() {
+        for seg in [1, 2, 3, 6, 4096, 8194, 65_535, 2_097_152] {
+            let mut rows = vec![0; 200_000usize.div_ceil(seg)];
+            let mut t = Transform::new(&mut rows, seg);
+            for p in 0..200_000 {
+                t.landed(p, p as usize);
+            }
+            for (i, &r) in rows.iter().enumerate() {
+                assert_eq!(r as usize, i * seg + 1);
+            }
         }
     }
 
     #[test]
     fn transform_inverts() {
         let mut r = Rng::new(22);
+        let mut fwd = Forward::default();
         let mut inv = Inverse::default();
         let mut cases: Vec<Vec<u8>> = vec![
             b"a".to_vec(),
@@ -415,7 +874,7 @@ mod tests {
         for s in &cases {
             let mut t = vec![0; s.len()];
             let mut rows = vec![0; pieces(s.len()).0];
-            forward(s, &mut t, &mut rows);
+            fwd.run(s, &mut t, &mut rows);
             let mut back = vec![0; s.len()];
             assert!(inv.run(&t, &rows, &mut back));
             assert_eq!(&back, s);
