@@ -3,7 +3,7 @@
 //! where the range coder takes one adaptive bit after another.
 
 /// The most symbols a code has, and the longest a symbol's bits get.
-const MAX: usize = 264;
+const MAX: usize = 528;
 pub(crate) const BITS: u32 = 12;
 
 /// Rebuilding waits for this many symbols at first, then for twice as many
@@ -41,6 +41,15 @@ impl Huff {
         self.count[..self.n].fill(1);
         self.since = 0;
         self.wait = FIRST;
+        self.build();
+    }
+
+    /// Forgets everything but that symbols are as likely as `count` says.
+    pub(crate) fn clear_to(&mut self, count: impl Fn(usize) -> u32) {
+        self.clear();
+        for (i, c) in self.count[..self.n].iter_mut().enumerate() {
+            *c = count(i).max(1);
+        }
         self.build();
     }
 
@@ -83,14 +92,14 @@ impl Huff {
         // Symbols from the rarest to the most common.
         let mut order = [0u32; MAX];
         for (i, o) in order.iter_mut().enumerate().take(n) {
-            *o = self.count[i].min((1 << 22) - 1) << 9 | i as u32;
+            *o = self.count[i].min((1 << 22) - 1) << 10 | i as u32;
         }
         order[..n].sort_unstable();
         // Moffat and Katajainen's in-place method: weights become parents,
         // then depths.
         let mut a = [0u32; MAX];
         for (d, o) in a.iter_mut().zip(&order[..n]) {
-            *d = o >> 9;
+            *d = o >> 10;
         }
         let (mut root, mut leaf) = (0, 0);
         for next in 0..n - 1 {
@@ -146,7 +155,7 @@ impl Huff {
         for l in 1..=BITS {
             for _ in 0..num[l as usize] {
                 i -= 1;
-                let s = order[i] & 511;
+                let s = order[i] & 1023;
                 let bits = (code << (32 - l)).reverse_bits();
                 self.code[s as usize] = l << 16 | bits;
                 let mut at = bits as usize;

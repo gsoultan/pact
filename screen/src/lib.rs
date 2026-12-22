@@ -39,11 +39,11 @@
 //!    and is never larger than the raw pixels plus a few bytes.
 //!
 //! With [`EncoderConfig::fast`] the pixels of 4 are coded another way, for
-//! when CPU matters more than size: a row is the viewer's row there, the
-//! viewer's row a scroll away, the row above, or pixels, each guessed from
-//! its neighbours, of which only the wrong guesses are sent. It is as
-//! exact; packets are under twice as big and take a third of the time to
-//! make.
+//! when CPU matters more than size, on either side: a row is the viewer's
+//! row there, the viewer's row a scroll away, the row above, a row of any
+//! tile in the viewer's cache, or pixels, each guessed from its neighbours,
+//! of which only the wrong guesses are sent (see `fast.rs`). It is as exact,
+//! and takes a third of the time to make and to draw.
 //!
 //! The encoder keeps 128-bit keyed hashes of rows and tiles, not pixels:
 //! about 1 MB for a full HD screen. Both sides keep 2 MB of neighbourhood
@@ -58,13 +58,15 @@
 //!
 //! # Packets
 //!
-//! A packet is a flags byte (bit 0: key, bit 1: has copies, bit 2: motion
-//! vectors point into the screen before the packet, bit 3: has a side
-//! stream), then for a key packet the version (3), the width and height
-//! (u16 little-endian) and the number of cache slots (u16, 0 or a power of
-//! two up to 4096), then the range-coded tiles. With a side stream, the
-//! packet ends with its bytes and their count (u32): the fast mode's runs
-//! and pixels, in Huffman codes both sides build from what came before. A
+//! A packet is a flags byte (bit 0: key, bit 1: has copies, bit 2: some come
+//! from higher up, bit 3: has a side stream), then for a key packet the
+//! version (3), the width and height (u16 little-endian) and the number of
+//! cache slots (u16, 0 or a power of two up to 4096), then the range-coded
+//! tiles. A side stream comes next, and its length (u32): the fast mode's
+//! rows, runs and pixels, in Huffman codes both sides build from what came
+//! before. With bit 2 the packet ends with a bit for each column of tiles
+//! in which something is copied from higher up: there the decoder has to
+//! put what it draws over aside, as it draws from the top down. A
 //! key packet resets the decoder and sends every tile;
 //! the first packet of a stream is one. The packets after it need the ones
 //! before, in order, as on any reliable stream.
@@ -74,6 +76,7 @@
 mod cache;
 mod decoder;
 mod encoder;
+mod fast;
 mod hash;
 mod huff;
 mod picture;
@@ -100,8 +103,8 @@ pub const MAX_CACHE_TILES: u32 = 4096;
 const VERSION: u8 = 3;
 const FLAG_KEY: u8 = 1;
 const FLAG_COPY: u8 = 2;
-/// Motion vectors point into the screen as it was before the packet.
-const FLAG_OLD: u8 = 4;
+/// Some copy, or some shift of the fast mode, is from higher up.
+const FLAG_UP: u8 = 4;
 /// The packet ends with a side stream of Huffman codes and its length (u32).
 const FLAG_SIDE: u8 = 8;
 const KEY_HEADER: usize = 7;
