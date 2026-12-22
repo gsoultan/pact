@@ -62,13 +62,14 @@ tar c dir | pact - | ssh host 'pact -d - | tar x'   # streams, like gzip
 
 Levels 1 (fastest) to 9 use the LZ engine and decompress at 700 to 850 MB/s.
 Level 10 is a different engine for archives: it gives the smallest output
-but runs at about 2 MB/s per core in both directions. Blocks are 4 MiB by
+and decompresses at about 25 MB/s per core. Blocks are 4 MiB by
 default (16 MiB at level 10) and independent, so the one-off functions use
 every core. Each block carries a
 CRC-32C unless turned off. The frame header stores the content size, so a
 reader can size its buffer exactly, and decompression checks every length
-before it writes. The only `unsafe` code is two copy routines in the decoder,
-behind one bounds check; the decoders are fuzzed with cargo-fuzz.
+before it writes. The only `unsafe` code is two copy routines in the LZ
+decoder, behind one bounds check, and one fixed-size SSE2 comparison at
+level 10; the decoders are fuzzed with cargo-fuzz.
 
 ## Screen sharing
 
@@ -86,14 +87,19 @@ sends 27 times fewer bytes than zstd on the same frames. See its README.
   finder (8-byte and 5-byte hash tables, greedy, immediate repeat checks);
   levels 5 to 9 use hash chains with lazy matching.
 - **Level 10** (`src/bwt.rs`, `src/cm.rs`): each block is sorted with the
-  Burrows-Wheeler transform (suffix array by SA-IS), then coded bit by bit.
-  Eight small models predict each bit from the previous bytes and the
-  current run, a mixer weighs them with weights it learns as it goes, two
-  refinement stages correct the result, and a binary arithmetic coder
-  writes it. It uses about 25 MB for the model plus about 14 times the block
-  size while compressing and 5 times while decompressing, and it allocates
-  working memory per block, unlike levels 1 to 9. Each thread needs that
-  much, so set `threads` if memory is tight.
+  Burrows-Wheeler transform (suffix array by SA-IS). Sorted text is mostly
+  runs, so it is coded a run at a time: is it the byte from before the last
+  run, if not which byte, and how long is the run. A small logistic mixer
+  predicts the first answer; the byte and the length are 16-way symbols
+  predicted by four adaptive frequency rows whose trust is learned as they
+  go. rANS writes the result. The model takes under 2 MB per block, so it
+  stays in a server core's second-level cache; that alone made the coder a
+  third faster. The decoder undoes the transform in eight interleaved
+  walks, two bytes per memory lookup. Level 10 uses about 3 MB for the
+  model plus about 14 times the block size while compressing and 5 times
+  while decompressing, per thread. Compressing allocates working memory per
+  block, unlike levels 1 to 9. Smaller blocks (`block_log`) cut memory in
+  proportion: 4 MiB blocks give 23.55% on Silesia in place of 22.98%.
 - **Entropy**: literals use canonical Huffman in four independent streams
   (`src/huff.rs`), so the decoder runs them in parallel. Sequences use
   tANS (`src/fse.rs`) with all three tables and their extra bits in one
@@ -135,19 +141,30 @@ the ratios match it exactly.
 | brotli 1.2.0 -11 | 23.82 | 0.6 | 374 |
 | xz 5.8.4 -6 | 23.35 | 1.9 | 114 |
 | xz 5.8.4 -9 | 23.01 | 1.6 | 114 |
-| bsc 3.4.1 -m0 -e2 | 23.00 | 15.7 | 20.7 |
+| bsc 3.4.1 -m0 -e0 | 23.72 | 20.9 | 40.5 |
+| bsc 3.4.1 -m0 -e1 | 23.26 | 19.0 | 31.2 |
+| bsc 3.4.1 -m0 -e2 | 23.00 | 13.2 | 18.0 |
 | bzip3 1.5.4 -5 | 22.29 | 10.0 | 8.6 |
-| **pact -10** | **22.27** | 2.3 | 1.9 |
+| **pact -10** | 22.98 | 7.0 | 24.5 |
+| **pact -10**, 4 threads | 22.98 | 27.3 | 90.1 |
 
-What this says today: for the smallest output, pact -10 beats every codec
-in the table. Its output is 10.7% smaller than zstd -19, 6.5% smaller than
-brotli -11 and 3.2% smaller than xz -9. The price is decompression at about
-2 MB/s, where zstd does 735, so it suits archives and not anything
-interactive. bzip3, which uses the same family of method, reaches nearly
-the same size 4 to 5 times faster, and that is the next thing to close. Compressors that go clearly smaller on this
-data (zpaq, paq8, cmix) reach roughly 15% to 19% and are slower again; no
-general-purpose lossless codec gets near a 20 times smaller file than zstd,
-because the data does not hold that much redundancy.
+The three bsc rows and the pact -10 rows were measured in turns on one day,
+and each is the median of three runs. This machine's speed drifts: over
+seven runs pact -10 decompressed at 24 to 30 MB/s.
+
+What this says today: pact -10 makes smaller output than zstd -19,
+brotli -11 and xz -9: 7.8% smaller than zstd -19 and 0.1% smaller than
+xz -9. It decompresses at about 25 MB/s on one core and 90 MB/s on four, so
+it suits archives and not anything interactive; zstd does 735 MB/s. It
+matches the size of bsc's strongest setting and decompresses about 1.4
+times faster. bsc -e1 decompresses faster still, for 1.2% more bytes, and
+every bsc setting compresses 2 to 3 times faster than pact -10. bzip3 is 3%
+smaller and decompresses at a third of the speed. The first level 10 coder
+reached 22.27% but decompressed at 1.9 MB/s; this one trades 0.71 points
+for 13 times the speed. Compressors that go clearly smaller on this data (zpaq, paq8, cmix)
+reach roughly 15% to 19% and are far slower; no general-purpose lossless
+codec gets near a 20 times smaller file than zstd, because the data does
+not hold that much redundancy.
 
 For speed, zstd is still ahead. At the same speed zstd's
 output is 1 to 1.5 points smaller, it compresses up to 2 times faster at

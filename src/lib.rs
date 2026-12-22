@@ -27,7 +27,7 @@
 //! A frame is the magic `PACT`, a version byte, a flags byte, the log2 of the
 //! largest block and the u64 content size (or a flag saying it is unknown),
 //! then blocks, then an end byte `0xFF`. Each block is a type byte (0 raw, 1 lz,
-//! 2 bwt), its u32 raw length, its
+//! 3 bwt), its u32 raw length, its
 //! u32 coded length, the coded bytes and, when flag bit 0 is set, the CRC-32C
 //! of the raw bytes. Blocks are independent, so both directions can run them
 //! on many threads. See `docs/format.md` for the full layout.
@@ -64,7 +64,8 @@ const FLAG_CHECKSUM: u8 = 1;
 const FLAG_UNKNOWN_SIZE: u8 = 2;
 const BLOCK_RAW: u8 = 0;
 const BLOCK_LZ: u8 = 1;
-const BLOCK_BWT: u8 = 2;
+/// Type 2 was the first level 10 coder; it is retired and refused.
+const BLOCK_BWT: u8 = 3;
 const END_MARK: u8 = 0xFF;
 const HEADER_LEN: usize = 15;
 const BLOCK_HEADER_LEN: usize = 9;
@@ -217,7 +218,7 @@ fn write_header(dst: &mut Vec<u8>, checksum: bool, block_log: u32, size: Option<
 /// type, raw length and body length. The type must not be the end mark.
 fn parse_block_header(h: &[u8], max_raw: usize) -> Result<(u8, usize, usize), Error> {
     let typ = h[0];
-    if typ > BLOCK_BWT {
+    if typ != BLOCK_RAW && typ != BLOCK_LZ && typ != BLOCK_BWT {
         return Err(Error::Corrupt);
     }
     let raw = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
@@ -767,5 +768,19 @@ mod tests {
             }
             let _ = decompress(&src, &o);
         }
+    }
+
+    #[test]
+    fn retired_block_type_is_refused() {
+        let src = b"level ten level ten level ten ".repeat(100);
+        let opt = Options {
+            level: 10,
+            ..Options::default()
+        };
+        let mut frame = compress(&src, &opt);
+        assert_eq!(frame[HEADER_LEN], BLOCK_BWT);
+        assert!(decompress(&frame, &opt).unwrap() == src);
+        frame[HEADER_LEN] = 2;
+        assert_eq!(decompress(&frame, &opt), Err(Error::Corrupt));
     }
 }
