@@ -145,12 +145,20 @@ fn sa_is<T: Sym>(s: &[T], upper: usize) -> Vec<u32> {
 /// Largest block the transform takes: row numbers must fit in 24 bits.
 pub(crate) const MAX_BLOCK: usize = (1 << 24) - 2;
 
+/// Blocks from this size on are inverted in eight pieces, two bytes a step.
+const SPLIT_FROM: usize = 1 << 16;
+
 /// How many pieces a block of `n` bytes is inverted in, and their length.
 /// The decoder walks the pieces side by side, which hides most of the
-/// cache misses that make the inverse transform slow.
+/// cache misses that make the inverse transform slow. A block that fits in
+/// cache has no need for that. The length is even when there are several
+/// pieces, so that each can be walked two bytes at a time.
 pub(crate) fn pieces(n: usize) -> (usize, usize) {
-    let k = if n < 4096 { 1 } else { 8 };
-    (k, n.div_ceil(k))
+    if n < SPLIT_FROM {
+        (1, n)
+    } else {
+        (8, n.div_ceil(16) * 2)
+    }
 }
 
 /// Writes the transform of `src` to `out` (same length) and, to `rows`, the
@@ -174,75 +182,187 @@ pub(crate) fn forward(src: &[u8], out: &mut [u8], rows: &mut [u32]) {
     }
 }
 
-/// Inverts `forward`: fills `out` from the transform `bwt` and its piece
-/// rows. `links` is scratch space the caller keeps between calls. Returns
-/// false if a row is out of range. Any other input yields some output
-/// without panicking; the caller's checksum tells good from bad.
-pub(crate) fn inverse(bwt: &[u8], rows: &[u32], out: &mut [u8], links: &mut Vec<u32>) -> bool {
-    let n = bwt.len();
-    if n == 0 || n > MAX_BLOCK || out.len() != n {
-        return false;
+/// How often each byte occurs. Four sets of counters, so that a run does not
+/// make every step wait for the one before.
+fn histogram(b: &[u8]) -> [u32; 256] {
+    let mut h = [[0u32; 256]; 4];
+    let quads = b.chunks_exact(4);
+    let rest = quads.remainder();
+    for q in quads {
+        for (h, &c) in h.iter_mut().zip(q) {
+            h[c as usize] += 1;
+        }
     }
-    let (k, seg) = pieces(n);
-    if rows.len() != k || rows.iter().any(|&r| r == 0 || r as usize > n) {
-        return false;
+    for &c in rest {
+        h[0][c as usize] += 1;
     }
-    let p = rows[0] as usize;
-    // Rows are 0..=n; row p holds the end marker and is not in `bwt`.
-    let mut count = [0u32; 256];
-    for &c in bwt {
-        count[c as usize] += 1;
+    std::array::from_fn(|i| h[0][i] + h[1][i] + h[2][i] + h[3][i])
+}
+
+/// Size of the table that finds a row's first byte.
+const FIRST_BITS: u32 = 17;
+
+/// Inverts `forward`, keeping its working memory between blocks.
+#[derive(Default)]
+pub(crate) struct Inverse {
+    links: Vec<u32>,
+    pairs: Vec<u32>,
+    first: Vec<u8>,
+}
+
+impl Inverse {
+    /// Fills `out` from the transform `bwt` and its piece rows. Returns
+    /// false if a row is out of range. Any other input yields some output
+    /// without panicking; the caller's checksum tells good from bad.
+    pub(crate) fn run(&mut self, bwt: &[u8], rows: &[u32], out: &mut [u8]) -> bool {
+        let n = bwt.len();
+        if n == 0 || n > MAX_BLOCK || out.len() != n || rows.len() != pieces(n).0 {
+            return false;
+        }
+        if rows.iter().any(|&r| r == 0 || r as usize > n) {
+            return false;
+        }
+        match rows.try_into() {
+            Ok(rows) => self.by_pairs(bwt, rows, out),
+            Err(_) => self.by_bytes(bwt, rows[0] as usize, out),
+        }
+        true
     }
-    // First row of each byte in the sorted first column; row 0 is the marker.
-    let mut start = [0u32; 256];
-    let mut sum = 1u32;
-    for (s, &c) in start.iter_mut().zip(&count) {
-        *s = sum;
-        sum += c;
-    }
-    // links[x] = (row whose suffix follows x's in the text) << 8 | byte at x.
-    links.clear();
-    links.resize(n + 1, 0);
-    for (j, &c) in bwt.iter().enumerate() {
-        let r = if j < p { j } else { j + 1 };
-        let x = start[c as usize];
-        start[c as usize] += 1;
-        links[x as usize] = (r as u32) << 8 | c as u32;
-    }
-    if k == 1 {
+
+    /// The plain inverse: one byte per step, from row `p`.
+    fn by_bytes(&mut self, bwt: &[u8], p: usize, out: &mut [u8]) {
+        // First row of each byte in the sorted first column. Rows are 0..=n;
+        // row 0 is the marker's, and row p holds it and is not in `bwt`.
+        let mut start = [0u32; 256];
+        let mut sum = 1;
+        for (s, c) in start.iter_mut().zip(histogram(bwt)) {
+            *s = sum;
+            sum += c;
+        }
+        // links[x] = (row whose suffix follows x's in the text) << 8 | byte at x.
+        self.links.clear();
+        self.links.resize(bwt.len() + 1, 0);
+        for (j, &c) in bwt.iter().enumerate() {
+            let r = j + (j >= p) as usize;
+            let x = start[c as usize];
+            start[c as usize] += 1;
+            self.links[x as usize] = (r as u32) << 8 | c as u32;
+        }
         let mut x = p;
-        for o in out.iter_mut() {
-            let e = links[x];
+        for o in out {
+            let e = self.links[x];
             *o = e as u8;
             x = (e >> 8) as usize;
         }
-        return true;
     }
-    // Eight walks, one per piece, interleaved. The last piece may be short.
-    let mut x = [0usize; 8];
-    for (x, &r) in x.iter_mut().zip(rows) {
-        *x = r as usize;
-    }
-    let last = n - 7 * seg;
-    let (head, tail) = out.split_at_mut(7 * seg);
-    for t in 0..last {
-        for (i, x) in x[..7].iter_mut().enumerate() {
-            let e = links[*x];
-            head[i * seg + t] = e as u8;
-            *x = (e >> 8) as usize;
+
+    /// The same for a large block, two bytes per step: each link skips a row
+    /// and keeps the byte it skipped. That halves the slow memory reads. A
+    /// row's own first byte follows from where the row is, by a small table.
+    fn by_pairs(&mut self, bwt: &[u8], rows: &[u32; 8], out: &mut [u8]) {
+        let n = bwt.len();
+        let p = rows[0] as usize;
+        // Where row i's byte is in `bwt`, which leaves row p out.
+        let at = |i: usize| i - (i > p) as usize;
+
+        // Rows start[c]..end[c] begin with the byte c.
+        let count = histogram(bwt);
+        let mut start = [0u32; 256];
+        let mut end = [0u32; 256];
+        let mut sum = 1;
+        for c in 0..256 {
+            start[c] = sum;
+            sum += count[c];
+            end[c] = sum;
         }
-        let e = links[x[7]];
-        tail[t] = e as u8;
-        x[7] = (e >> 8) as usize;
-    }
-    for t in last..seg {
-        for (i, x) in x[..7].iter_mut().enumerate() {
-            let e = links[*x];
-            head[i * seg + t] = e as u8;
-            *x = (e >> 8) as usize;
+
+        // pairs[a << 8 | b]: how many rows begin with a then b, and from that
+        // the first such row. The suffix of one byte has no pair and sorts
+        // before the rest of its byte's rows.
+        self.pairs.resize(1 << 16, 0);
+        let pairs: &mut [u32; 1 << 16] = self.pairs.first_chunk_mut().unwrap();
+        pairs.fill(0);
+        for b in 0..256 {
+            if count[b] > 0 {
+                let h = histogram(&bwt[at(start[b] as usize)..at(end[b] as usize)]);
+                for (a, h) in h.into_iter().enumerate() {
+                    pairs[a << 8 | b] = h;
+                }
+            }
+        }
+        let last = bwt[0] as usize;
+        for a in 0..256 {
+            let mut row = start[a] + (a == last) as u32;
+            for e in &mut pairs[a << 8..(a + 1) << 8] {
+                row += std::mem::replace(e, row);
+            }
+        }
+
+        // first[r >> shift]: the first byte of the first row of r's group.
+        let mut shift = 0;
+        while n >> shift >= 1 << FIRST_BITS {
+            shift += 1;
+        }
+        self.first.resize(1 << FIRST_BITS, 0);
+        let first: &mut [u8; 1 << FIRST_BITS] = self.first.first_chunk_mut().unwrap();
+        let mut c = 0;
+        for (g, f) in first[..=n >> shift].iter_mut().enumerate() {
+            while end[c] as usize <= g << shift {
+                c += 1;
+            }
+            *f = c as u8;
+        }
+        end[255] = u32::MAX; // ends the search below, whatever the row
+
+        // links[x] = (row two bytes after x in the text) << 8 | byte between.
+        // The counts match `bwt` whatever it holds, so the two rows cleared
+        // here and the pairs fill links[..=n] exactly.
+        self.links.resize(self.links.len().max(n + 1), 0);
+        let links = &mut self.links[..n + 1];
+        links[0] = 0;
+        links[start[last] as usize] = 0;
+        let (above, below) = bwt.split_at(p);
+        for (bytes, row) in [(above, 0), (below, p + 1)] {
+            for (j, &b) in bytes.iter().enumerate() {
+                let x = start[b as usize] as usize;
+                start[b as usize] += 1;
+                if x != p {
+                    let e = &mut pairs[(bwt[at(x)] as usize) << 8 | b as usize];
+                    links[*e as usize] = ((row + j) as u32) << 8 | b as u32;
+                    *e += 1;
+                }
+            }
+        }
+
+        // Eight walks, one per piece, interleaved. The last may be short.
+        let step = |x: &mut u32, o: &mut [u8], t: usize| {
+            let r = *x;
+            let mut c = first[(r >> shift) as usize & ((1 << FIRST_BITS) - 1)];
+            while end[c as usize] <= r {
+                c += 1;
+            }
+            let l = links[r as usize];
+            o[2 * t..2 * t + 2].copy_from_slice(&[c, l as u8]);
+            *x = l >> 8;
+        };
+        let mut x = *rows;
+        let mut parts = out.chunks_mut(pieces(n).1);
+        let mut o: [&mut [u8]; 8] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+        let (whole, short) = (o[0].len() / 2, o[7].len() / 2);
+        for t in 0..short {
+            for (x, o) in x.iter_mut().zip(&mut o) {
+                step(x, o, t);
+            }
+        }
+        for t in short..whole {
+            for (x, o) in x[..7].iter_mut().zip(&mut o) {
+                step(x, o, t);
+            }
+        }
+        if n % 2 == 1 {
+            out[n - 1] = last as u8;
         }
     }
-    true
 }
 
 #[cfg(test)]
@@ -270,15 +390,22 @@ mod tests {
     #[test]
     fn transform_inverts() {
         let mut r = Rng::new(22);
-        let mut links = Vec::new();
+        let mut inv = Inverse::default();
         let mut cases: Vec<Vec<u8>> = vec![
             b"a".to_vec(),
             b"banana".to_vec(),
             vec![0; 1000],
             vec![255; 3],
-            vec![9; 4096],
-            vec![9; 4097],
+            vec![9; SPLIT_FROM - 1],
+            vec![9; SPLIT_FROM],
+            vec![9; SPLIT_FROM + 1],
         ];
+        // Odd and even sizes around the split, and one past the size where
+        // the first-byte table groups rows.
+        for n in [0, 1, 2, 7, 14, 15, 16, 17, 31, 40_001, 140_000] {
+            let alpha = 1 + r.below(256);
+            cases.push((0..SPLIT_FROM + n).map(|_| r.below(alpha) as u8).collect());
+        }
         cases.push(b"the quick brown fox jumps over the lazy dog. ".repeat(500));
         for i in 0..300 {
             let n = 1 + r.below(if i % 4 == 0 { 9000 } else { 2000 }) as usize;
@@ -290,7 +417,7 @@ mod tests {
             let mut rows = vec![0; pieces(s.len()).0];
             forward(s, &mut t, &mut rows);
             let mut back = vec![0; s.len()];
-            assert!(inverse(&t, &rows, &mut back, &mut links));
+            assert!(inv.run(&t, &rows, &mut back));
             assert_eq!(&back, s);
         }
     }
@@ -298,17 +425,18 @@ mod tests {
     #[test]
     fn bad_rows_are_refused_and_garbage_is_safe() {
         let mut r = Rng::new(23);
-        let mut links = Vec::new();
-        for n in [100usize, 5000] {
+        let mut inv = Inverse::default();
+        for n in [100usize, SPLIT_FROM, SPLIT_FROM + 5001] {
             let k = pieces(n).0;
             let mut out = vec![0; n];
             let t: Vec<u8> = (0..n).map(|_| r.next() as u8).collect();
-            assert!(!inverse(&t, &vec![0; k], &mut out, &mut links));
-            assert!(!inverse(&t, &vec![n as u32 + 1; k], &mut out, &mut links));
-            assert!(!inverse(&t, &[1], &mut out, &mut links) || k == 1);
+            assert!(!inv.run(&t, &vec![0; k], &mut out));
+            assert!(!inv.run(&t, &vec![n as u32 + 1; k], &mut out));
+            assert!(!inv.run(&t, &[1], &mut out) || k == 1);
+            assert!(!inv.run(&t, &[], &mut out));
             for _ in 0..50 {
                 let rows: Vec<u32> = (0..k).map(|_| 1 + r.below(n as u32)).collect();
-                assert!(inverse(&t, &rows, &mut out, &mut links));
+                assert!(inv.run(&t, &rows, &mut out));
             }
         }
     }

@@ -111,24 +111,41 @@ A bwt block expands to at most 16,777,214 bytes.
 
 ```
 u32 x K  piece rows, little endian, each in 1..=raw len
-bytes    range-coded transform
+chunks   coded transform
 ```
 
 The transform is the Burrows-Wheeler transform of the block: the last column
 of its sorted rotations, with the suffixes ordered as if the block ended in a
-symbol smaller than every byte. The block is cut into K pieces of
-ceil(raw len / K) bytes, where K is 1 below 4096 bytes and 8 otherwise. Piece
-row `i` is the row of the rotation that starts at the piece's first byte, so
-row 0 is the primary index. A decoder may walk the pieces side by side.
+symbol smaller than every byte. The block is cut into K pieces: one below
+65,536 bytes, and otherwise 8 pieces of `2 * ceil(raw len / 16)` bytes, the
+last one shorter. Piece row `i` is the row of the rotation that starts at the
+piece's first byte, so row 0 is the primary index. A decoder may walk the
+pieces side by side.
 
-Each byte of the transform is coded as up to two yes/no questions (is it the
-previous byte, is it the byte from before the current run) and, if both
-fail, two 16-way symbols for its high and low halves. The coder is a 32-bit
-carryless range coder (`low`, `range`; 12-bit probabilities for questions,
-15-bit cumulative counts for symbols; a byte leaves when the top byte of
-`low` and `low + range` agree, and a range under 2^16 is cut at the next
-64 KiB boundary; four bytes of `low` at the end). Probabilities come from an
-adaptive model that the decoder mirrors exactly. The model's tables,
-contexts, update rules and constants are part of the format; `src/cm.rs` is
-their definition until the format is frozen. A decoder rejects a body
-shorter than raw len / 32768.
+The transform is coded as a list of runs. Each run is, in order:
+
+1. a yes/no answer: is its byte the one from before the last run?
+2. if not, the byte, as two 16-way symbols, high half first;
+3. its length, as a 16-way symbol and that symbol's plain bits.
+
+| Length symbol | 0 to 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
+|---|---|---|---|---|---|---|---|---|---|
+| Shortest length | 1 to 8 | 9 | 11 | 15 | 23 | 39 | 71 | 135 | 391 |
+| Plain bits | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 15 |
+
+A run longer than 33,158 bytes is cut into several.
+
+The runs are coded in chunks of 32,768, the last one shorter. A chunk is a
+u64 rANS state followed by u32 words. The state starts in 2^31 to 2^63-1.
+Probabilities are out of 2^15. To read a span `[start, start + width)`, take
+`v`, the low 15 bits of the state, find the span that holds it, and set the
+state to `width * (state >> 15) + v - start`; if that is below 2^31, shift it
+up 32 bits and add the next word. `n` plain bits are a span of width
+`2^(15-n)`. The state is exactly 2^31 at the end of a chunk, and the last
+chunk ends at the end of the body.
+
+The spans come from an adaptive model that the decoder mirrors exactly. Its
+tables, contexts, update rules and constants are part of the format;
+`src/cm.rs` is their definition until the format is frozen. A decoder rejects
+a body shorter than raw len / 32768, a run that passes the end of the block,
+and a chunk that breaks the rules above.
