@@ -410,3 +410,89 @@ fn random_small_screens() {
         );
     }
 }
+
+/// Noise too narrow to be taken for a photo: the fast coder gives up
+/// guessing and sends the rest as it is, within the promised size.
+#[test]
+fn fast_mode_gives_up_on_noise() {
+    let mut r = Rng(11);
+    for (w, h) in [(7, 700), (64, 7), (3, 3), (71, 130)] {
+        let mut frames: Vec<Vec<u8>> = (0..3)
+            .map(|_| (0..w * h * 4).map(|_| r.next() as u8).collect())
+            .collect();
+        frames.push(draw(w, h, 1, 0));
+        frames.push(draw(w, h, 1, 3));
+        let fast = EncoderConfig {
+            fast: true,
+            ..EncoderConfig::default()
+        };
+        let total = check_stream(&frames, w, h, fast);
+        assert!(total < 5 * (w * h * 3 + 600 * (h / 64 + 1)), "{total}");
+    }
+}
+
+/// Screens that change as real ones do, a few things at a time: parts scroll
+/// up and down, move, come back, turn into photos or are cleared.
+#[test]
+fn random_edits() {
+    let mut r = Rng(77);
+    for round in 0..60 {
+        let w = 60 + r.next() as usize % 340;
+        let h = 60 + r.next() as usize % 340;
+        let mut frames = vec![draw(w, h, round as u64, 0)];
+        for k in 0..14 {
+            let mut f = frames[frames.len() - 1].clone();
+            for _ in 0..1 + r.next() % 3 {
+                let (x0, y0) = (r.next() as usize % w, r.next() as usize % h);
+                let x1 = (x0 + 1 + r.next() as usize % w).min(w);
+                let y1 = (y0 + 1 + r.next() as usize % h).min(h);
+                // Often whole tiles, so that they are copied as such.
+                let (x0, x1) = match r.next() % 3 {
+                    0 => (0, w),
+                    1 => (x0 / 64 * 64, x1.next_multiple_of(64).min(w)),
+                    _ => (x0, x1),
+                };
+                let from = f.clone();
+                let other = &frames[r.next() as usize % frames.len()];
+                let what = r.next() % 6;
+                let by = 1 + r.next() as usize % 100;
+                let tint = r.next();
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let at = |f: &[u8], y: usize| {
+                            let o = (y * w + x) * 4;
+                            [f[o], f[o + 1], f[o + 2], 0]
+                        };
+                        let v = match what {
+                            0 => at(&from, (y + by).min(h - 1)),
+                            1 => at(&from, y.saturating_sub(by)),
+                            2 => at(other, y),
+                            3 => tint.to_le_bytes(),
+                            4 => {
+                                let n = r.next() as usize % (1 + by / 8);
+                                [(x + n) as u8, (y * 2 + n) as u8, (x + y) as u8, 0]
+                            }
+                            _ => at(other, (y + by) % h),
+                        };
+                        let o = (y * w + x) * 4;
+                        f[o..o + 4].copy_from_slice(&v);
+                    }
+                }
+            }
+            if k == 9 {
+                f = frames[0].clone();
+            }
+            frames.push(f);
+        }
+        check_stream(
+            &frames,
+            w,
+            h,
+            EncoderConfig {
+                cache_tiles: [2048, 16, 4, 0][round % 4],
+                fast: round % 3 != 0,
+                ..EncoderConfig::default()
+            },
+        );
+    }
+}

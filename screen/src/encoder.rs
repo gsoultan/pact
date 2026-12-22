@@ -1,11 +1,12 @@
 use crate::cache::CacheIndex;
+use crate::fast::{self, Fast, RowIndex, Work};
 use crate::hash::{H128, Key};
 use crate::rc::{Coder, RcEnc, tree};
 use crate::tile::{
     self, MODE_PICTURE, MODE_PIXELS, MODE_RAW, MODE_SOLID, Model, Pred, Session, TILE, TILE_PX,
 };
 use crate::{
-    Error, FLAG_COPY, FLAG_KEY, FLAG_OLD, FLAG_SIDE, Frame, MAX_CACHE_TILES, PixelFormat, VERSION,
+    Error, FLAG_COPY, FLAG_KEY, FLAG_SIDE, FLAG_UP, Frame, MAX_CACHE_TILES, PixelFormat, VERSION,
     check_size,
 };
 
@@ -26,10 +27,10 @@ pub struct EncoderConfig {
     /// With `picture_quality` on: how many frames a lossy tile must stay
     /// unchanged before it is sent again exactly. 0 never sends it again.
     pub sharpen_after: u32,
-    /// Trades size for CPU: off by default. When on, the encoder codes
-    /// changed pixels as runs copied from pixels it sent before instead of
-    /// predicting each one, and keeps no copy of the viewer's screen. Still
-    /// exact; packets are bigger, encoding takes a fraction of the time.
+    /// Trades size for CPU: off by default. When on, the encoder guesses each
+    /// changed pixel from its neighbours with one table lookup and sends only
+    /// the wrong guesses, and keeps no copy of the viewer's screen. Still
+    /// exact; encoding and decoding take a fraction of the time.
     pub fast: bool,
 }
 
@@ -93,11 +94,16 @@ pub struct Encoder {
     actions: Vec<Action>,
     changed: Vec<bool>,
     col_dy: Vec<[i32; 2]>,
+    /// A bit for each column of tiles with something copied from higher up.
+    up: Vec<u8>,
     cache: CacheIndex,
     model: Box<Model>,
     snap: Box<Model>,
     sess: Session,
     pred: Pred,
+    fast: Fast,
+    work: Work,
+    row_index: RowIndex,
     px: Box<[u32; TILE_PX]>,
     old: Box<[u32; TILE_PX]>,
     /// The viewer's pixels at a literal tile's motion vector.
@@ -150,11 +156,15 @@ impl Encoder {
             actions: Vec::new(),
             changed: Vec::new(),
             col_dy: Vec::new(),
+            up: Vec::new(),
             cache: CacheIndex::new(n as usize),
             model: Box::new(Model::new()),
             snap: Box::new(Model::new()),
             sess: Session::default(),
             pred: Pred::new(),
+            fast: Fast::new(),
+            work: Work::new(),
+            row_index: RowIndex::new(if cfg.fast { n as usize } else { 0 }),
             px: Box::new([0; TILE_PX]),
             old: Box::new([0; TILE_PX]),
             moved: Box::new([0; TILE_PX]),
@@ -194,12 +204,15 @@ impl Encoder {
         self.changed.resize(tiles, false);
         self.col_dy.clear();
         self.col_dy.resize(self.cols, [0; 2]);
+        self.up.clear();
+        self.up.resize(self.cols.div_ceil(8), 0);
         self.screen.clear();
         if self.cfg.fast {
             // Every tile at its largest, and one that is then sent raw.
+            // Every tile at its largest.
             self.side.clear();
             self.side
-                .reserve(crate::max_packet_len(w as u32, h as u32) + 4 * TILE_PX);
+                .resize(crate::max_packet_len(w as u32, h as u32), 0);
         } else {
             self.screen.resize(w * h, 0);
         }
@@ -235,12 +248,9 @@ impl Encoder {
         let has_copy = self.decide(f, key);
 
         out.clear();
-        // The fast coder takes shifted rows from the screen before the packet.
-        let has_old = self.cfg.fast && !key && self.col_dy.iter().any(|d| *d != [0; 2]);
         out.push(
             if key { FLAG_KEY } else { 0 }
                 | if has_copy { FLAG_COPY } else { 0 }
-                | if has_old { FLAG_OLD } else { 0 }
                 | if self.cfg.fast { FLAG_SIDE } else { 0 },
         );
         if key {
@@ -253,7 +263,10 @@ impl Encoder {
             key,
             ..EncodeStats::default()
         };
-        self.code(f, key, has_copy, out, &mut stats);
+        if self.code(f, key, has_copy, out, &mut stats) {
+            out[0] |= FLAG_UP;
+            out.extend_from_slice(&self.up);
+        }
         stats.bytes = out.len();
 
         std::mem::swap(&mut self.rows_cur, &mut self.rows_prev);
@@ -285,15 +298,20 @@ impl Encoder {
             }
             _ => self.look.fill(true),
         }
-        // Row by row through memory, as the frame lies.
-        for y in 0..h {
-            let ty = y / TILE;
-            let line = &f.data[y * f.stride..y * f.stride + w * 4];
+        // Eight rows at a time: the processor then fetches eight lines of
+        // the frame ahead at once, which takes half the time one after the
+        // other does. Reading the frame is most of the cost.
+        const TOGETHER: usize = 8;
+        for y0 in (0..h).step_by(TOGETHER) {
+            let ty = y0 / TILE;
             for c in 0..cols {
-                if self.look[ty * cols + c] {
-                    let x0 = c * TILE;
-                    let x1 = (x0 + TILE).min(w);
-                    self.rows_cur[c * h + y] = self.key.row(&line[x0 * 4..x1 * 4]);
+                if !self.look[ty * cols + c] {
+                    continue;
+                }
+                let (x0, x1) = (c * TILE * 4, (c * TILE + TILE).min(w) * 4);
+                for y in y0..(y0 + TOGETHER).min(h) {
+                    let line = &f.data[y * f.stride..];
+                    self.rows_cur[c * h + y] = self.key.row(&line[x0..x1]);
                 }
             }
         }
@@ -468,7 +486,16 @@ impl Encoder {
             seen += 1;
         }
         votes.sort_unstable_by_key(|v| std::cmp::Reverse(v.1));
-        [votes[0].0, votes[1].0]
+        let [(a, for_a), (b, for_b), ..] = votes;
+        // Copies from higher up cost the viewer twice: it first has to put
+        // aside what they may need. When as much of the column could go the
+        // other way, as where lines repeat, the fast mode takes that, and
+        // finds the other rows in the cache instead.
+        match (self.cfg.fast, a.signum(), b.signum()) {
+            (true, 1, -1) => [a, 0],
+            (true, -1, 1) if for_b * 2 >= for_a => [b, 0],
+            _ => [a, b],
+        }
     }
 
     /// Whether tile (c, ty) is exactly what the viewer showed `dy` rows below.
@@ -493,6 +520,7 @@ impl Encoder {
         })
     }
 
+    /// Codes the tiles. Returns whether anything is copied from higher up.
     fn code(
         &mut self,
         f: &Frame,
@@ -500,12 +528,15 @@ impl Encoder {
         has_copy: bool,
         out: &mut Vec<u8>,
         st: &mut EncodeStats,
-    ) {
+    ) -> bool {
         if key {
             *self.model = Model::new();
             self.sess = Session::default();
             self.pred.clear();
+            self.fast.clear();
+            self.row_index.clear();
         }
+        self.up.fill(0);
         let n = self.cache.len() as u32;
         // Where the viewer's next insertion goes, as it decodes this packet.
         let mut ins = if n == 0 {
@@ -530,7 +561,6 @@ impl Encoder {
         let mut mv_miss = 0u32;
         let fast = self.cfg.fast;
         self.sess.fast = fast;
-        self.side.clear();
         let mut rc = RcEnc::new(out, &mut self.side);
         let m = &mut *self.model;
         for i in 0..self.actions.len() {
@@ -560,6 +590,7 @@ impl Encoder {
                 Action::Skip => {}
                 Action::Copy { dy } => {
                     st.copied += 1;
+                    self.up[c / 8] |= ((dy < 0) as u8) << (c % 8);
                     let (x0, y0) = (c * TILE, ty * TILE);
                     let (w, h) = (TILE.min(self.width - x0), TILE.min(self.height - y0));
                     if !fast {
@@ -599,6 +630,7 @@ impl Encoder {
                         }
                     }
                     self.sess.last_slot = slot;
+                    self.sess.row_base = (slot + 1) * TILE as u32;
                 }
                 Action::Literal { solid, picture } => {
                     st.literal += 1;
@@ -607,7 +639,7 @@ impl Encoder {
                     if solid {
                         // `code_tile` fills in the rest.
                         load(f, x0, y0, 1, 1, &mut self.px[..]);
-                    } else {
+                    } else if !fast || picture {
                         load(f, x0, y0, w, h, &mut self.px[..]);
                     }
                     let mv = if key {
@@ -617,7 +649,7 @@ impl Encoder {
                             None
                         } else if fast {
                             fast_hints(
-                                &mut self.pred.hint,
+                                &mut self.work.kind,
                                 &self.rows_cur,
                                 &self.rows_prev,
                                 &self.lossy,
@@ -647,10 +679,15 @@ impl Encoder {
                         }
                         let mv = tile::code_mv(&mut rc, m, &mut self.sess, mv).unwrap_or(None);
                         st.moved += mv.is_some() as u32;
+                        let up = fast && mv.is_some_and(|v| v.1 < 0);
+                        self.up[c / 8] |= (up as u8) << (c % 8);
                         if let (Some(v), false) = (mv, fast) {
                             let (sw, sh, scr) = (self.width, self.height, &self.screen);
                             tile::fetch(
-                                |x, y| scr[y * sw + x],
+                                |x, y, out: &mut [u32]| {
+                                    let o = y * sw + x;
+                                    out.copy_from_slice(&scr[o..o + out.len()]);
+                                },
                                 sw,
                                 sh,
                                 x0,
@@ -665,38 +702,64 @@ impl Encoder {
                     };
                     if solid {
                         st.solid += 1;
-                        let _ = tile::code_tile(
-                            &mut rc,
-                            m,
-                            &mut self.pred,
-                            &mut self.sess,
-                            &mut self.px[..],
-                            None,
-                            None,
-                            w,
-                            h,
-                            MODE_SOLID,
-                        );
+                        let v = self.px[0];
+                        let _ = tile::code_mode(&mut rc, m, &self.sess, MODE_SOLID);
+                        tile::code_solid(&mut rc, m, &mut self.sess, v);
                         self.lossy[i] = false;
                         if !fast {
+                            self.px[..w * h].fill(v);
                             show(&mut self.screen, self.width, &self.px[..], x0, y0, w, h);
                         }
                         continue;
                     }
                     let mode = if picture { MODE_PICTURE } else { MODE_PIXELS };
                     self.sess.quality = self.cfg.picture_quality;
-                    self.sess.plain = !picture && {
+                    self.sess.plain = false;
+                    if fast && !picture {
+                        self.sess.edges = self.cfg.picture_quality == 0;
+                        if key {
+                            self.work.kind.fill(0);
+                        }
+                        let col = c * self.height + y0;
+                        let above = (self.sess.edges && y0 > 0).then(|| self.rows_cur[col - 1]);
+                        let rows = &self.rows_cur[col..col + h];
+                        let base = self.sess.row_base;
+                        let index = &self.row_index;
+                        let coded = index.mark(&mut self.work, rows, above, w, base, ins);
+                        let photo = load_fast(f, &mut self.work, coded, x0, y0, w, h);
+                        let _ = tile::code_mode(&mut rc, m, &self.sess, mode);
+                        // The fast coder never needs to go back: it sends
+                        // pixels as they are itself when that is smaller.
+                        if photo {
+                            load(f, x0, y0, w, h, &mut self.px[..]);
+                            let px = &self.px[..w * h];
+                            fast::code_photo(&mut rc, m, &mut self.fast, px, w, h);
+                        } else {
+                            fast::code(
+                                &mut rc,
+                                m,
+                                &mut self.sess,
+                                &mut self.fast,
+                                &mut self.work,
+                                n * TILE as u32,
+                                w,
+                                h,
+                            );
+                        }
+                        if n > 0 {
+                            self.row_index.insert(ins, rows, w);
+                            ins = (ins + 1) % n;
+                            self.sess.row_base = self.sess.row_base.wrapping_add(TILE as u32);
+                        }
+                        self.lossy[i] = false;
+                        continue;
+                    } else if !picture {
                         let px = &self.px[..w * h];
-                        // The fast coder looks at fewer rows to tell.
-                        pictureish(|x, y| px[y * w + x], w, h, if fast { 8 } else { 2 })
-                    };
-                    if key {
-                        self.pred.hint.fill(0);
+                        self.sess.plain = pictureish(|x, y| px[y * w + x], w, h, 2);
                     }
-                    let prev = if key {
+                    // Only the tiles of the other mode are guessed from it.
+                    let prev = if key || fast {
                         None
-                    } else if fast {
-                        Some(&self.old[..w * h])
                     } else {
                         for r in 0..h {
                             let o = (y0 + r) * self.width + x0;
@@ -711,11 +774,12 @@ impl Encoder {
                     Model::clone_from(&mut self.snap, m);
                     let sess = self.sess;
                     self.pred.begin();
+                    let mode = tile::code_mode(&mut rc, m, &self.sess, mode).unwrap_or(mode);
                     let _ = tile::code_tile(
                         &mut rc,
                         m,
                         &mut self.pred,
-                        &mut self.sess,
+                        &self.sess,
                         &mut self.px[..],
                         prev,
                         mv.map(|_| &self.moved[..w * h]),
@@ -734,11 +798,12 @@ impl Encoder {
                         load(f, x0, y0, w, h, &mut self.px[..]);
                         self.sess.raw_keep = !picture;
                         lossy = false;
+                        let _ = tile::code_mode(&mut rc, m, &self.sess, MODE_RAW);
                         let _ = tile::code_tile(
                             &mut rc,
                             m,
                             &mut self.pred,
-                            &mut self.sess,
+                            &self.sess,
                             &mut self.px[..],
                             None,
                             None,
@@ -754,6 +819,7 @@ impl Encoder {
                     }
                     if !picture && n > 0 {
                         ins = (ins + 1) % n;
+                        self.sess.row_base = self.sess.row_base.wrapping_add(TILE as u32);
                     }
                     self.lossy[i] = lossy;
                     if !fast {
@@ -762,11 +828,12 @@ impl Encoder {
                 }
             }
         }
-        rc.finish();
+        let used = rc.finish();
         if fast {
-            out.extend_from_slice(&self.side);
-            out.extend_from_slice(&(self.side.len() as u32).to_le_bytes());
+            out.extend_from_slice(&self.side[..used]);
+            out.extend_from_slice(&(used as u32).to_le_bytes());
         }
+        self.up.iter().any(|b| *b != 0)
     }
 }
 
@@ -971,6 +1038,35 @@ fn show(screen: &mut [u32], width: usize, px: &[u32], x0: usize, y0: usize, w: u
         let o = (y0 + r) * width + x0;
         screen[o..o + w].copy_from_slice(&px[r * w..(r + 1) * w]);
     }
+}
+
+/// Loads what the fast coder needs of a tile with `coded` rows to code:
+/// them, what is around the tile, and the rows they are guessed from.
+/// Returns whether the tile is a photo, which is better coded as one.
+fn load_fast(
+    f: &Frame,
+    t: &mut Work,
+    coded: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+) -> bool {
+    if coded == 0 {
+        return false;
+    }
+    let (kind, pad) = (&t.kind, &mut t.pad);
+    fast::fill_edges(pad, f.width as usize, x0, y0, w, h, |x, y, out| {
+        load(f, x, y, out.len(), 1, out)
+    });
+    for r in 0..h {
+        if kind[r..h.min(r + 3)].contains(&fast::CODED) {
+            let o = fast::F_ORIGIN + r * fast::F_STRIDE;
+            load(f, x0, y0 + r, w, 1, &mut pad[o..o + w]);
+        }
+    }
+    let at = |x: usize, y: usize| pad[fast::F_ORIGIN + y * fast::F_STRIDE + x];
+    coded * 4 > h * 3 && fast::busy(pad, w, h) && pictureish(at, w, h, 8)
 }
 
 /// For the fast coder: marks the rows of tile `i` the viewer already
