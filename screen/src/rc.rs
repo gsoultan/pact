@@ -283,22 +283,44 @@ impl<'a> RcDec<'a> {
         b
     }
 
-    /// Has at least 24 bits in hand, unless the side stream ends first.
+    /// Has at least 56 bits in hand, unless the side stream ends first.
     #[inline(always)]
-    fn refill(&mut self) {
-        if self.held < 24 {
-            if let Some((b, rest)) = self.side.split_first_chunk::<4>() {
-                self.acc |= (u32::from_le_bytes(*b) as u64) << self.held;
-                self.held += 32;
-                self.side = rest;
-            } else {
-                while let (true, Some((&b, rest))) = (self.held < 24, self.side.split_first()) {
-                    self.acc |= (b as u64) << self.held;
-                    self.held += 8;
-                    self.side = rest;
-                }
-            }
+    pub(crate) fn refill(&mut self) {
+        if let Some(b) = self.side.first_chunk::<8>() {
+            // Whole bytes only; what does not fit comes again next time.
+            self.acc |= u64::from_le_bytes(*b) << self.held;
+            self.side = &self.side[((63 - self.held) >> 3) as usize..];
+            self.held |= 56;
+        } else {
+            self.refill_last();
         }
+    }
+
+    #[cold]
+    fn refill_last(&mut self) {
+        while let (true, Some((&b, rest))) = (self.held < 56, self.side.split_first()) {
+            // Its bits may be there already, and are then the same.
+            self.acc |= (b as u64) << self.held;
+            self.held += 8;
+            self.side = rest;
+        }
+    }
+
+    /// The next symbol, from the bits in hand.
+    #[inline(always)]
+    pub(crate) fn take(&mut self, h: &mut Huff) -> usize {
+        let (s, n) = h.lookup(self.acc as u32);
+        self.drop_bits(n);
+        h.seen(s);
+        s
+    }
+
+    /// The next `n` bits, from the bits in hand.
+    #[inline(always)]
+    pub(crate) fn take_bits(&mut self, n: u32) -> u32 {
+        let v = self.acc as u32 & ((1 << n) - 1);
+        self.drop_bits(n);
+        v
     }
 
     #[inline(always)]
@@ -356,18 +378,13 @@ impl Coder for RcDec<'_> {
     #[inline(always)]
     fn raw(&mut self, _v: u32, n: u32) -> u32 {
         self.refill();
-        let v = self.acc as u32 & ((1 << n) - 1);
-        self.drop_bits(n);
-        v
+        self.take_bits(n)
     }
 
     #[inline(always)]
     fn sym(&mut self, h: &mut Huff, _s: usize) -> usize {
         self.refill();
-        let (s, n) = h.lookup(self.acc as u32);
-        self.drop_bits(n);
-        h.seen(s);
-        s
+        self.take(h)
     }
 
     fn put(&mut self, _v: u64, _n: u32) {}
