@@ -41,8 +41,9 @@ pub(crate) const MODE_SOLID: u32 = 0;
 pub(crate) const MODE_PICTURE: u32 = 1;
 pub(crate) const MODE_PIXELS: u32 = 2;
 pub(crate) const MODE_RAW: u32 = 3;
-/// What `code_tile` returns for a raw tile the viewer does not cache.
-pub(crate) const MODE_RAW_UNCACHED: u32 = 4;
+/// The other two ways to code `MODE_PIXELS`: as a photo, and the fast way.
+pub(crate) const MODE_PLAIN: u32 = 4;
+pub(crate) const MODE_FAST: u32 = 5;
 
 /// Every adaptive probability of a stream. It lives as long as the stream
 /// (until the next key packet), so each packet starts from what the ones
@@ -72,8 +73,7 @@ pub(crate) struct Model {
     pub row: [[u16; 4]; 3],
     pub flat: [u16; 12],
     pub tc_mant: [[[u16; 8]; 9]; 3],
-    pub fast: [u16; 1],
-    pub f_row: [[u16; 2]; 3],
+    pub fast: [u16; 3],
 }
 
 impl Model {
@@ -102,8 +102,7 @@ impl Model {
             row: [[PROB_INIT; 4]; 3],
             flat: [PROB_INIT; 12],
             tc_mant: [[[PROB_INIT; 8]; 9]; 3],
-            fast: [PROB_INIT; 1],
-            f_row: [[PROB_INIT; 2]; 3],
+            fast: [PROB_INIT; 3],
         }
     }
 }
@@ -129,59 +128,32 @@ const VALID: u32 = 1 << 26;
 /// colour and, in its top byte, how many times in a row it was right.
 pub(crate) struct Pred {
     t: Vec<u32>,
+    /// Whether anything is in it: the fast mode never touches it.
+    used: bool,
     /// Entries changed since `begin`, to put back on `undo`.
     log: Vec<(u32, u32)>,
     pub pic: Box<PicWork>,
-    /// The fast coder's window: the pixels of the last fast tiles, which
-    /// both sides keep alike and matches point into.
-    hist: Vec<u32>,
-    hlen: usize,
-    /// The stream position of `hist[0]`, wrapping.
-    habs: u32,
-    /// Encoder only: where three pixels were last seen, as stream positions.
-    htab: Vec<u32>,
-    rep: u32,
-    /// What `undo` puts back of the above.
-    fsave: Option<(usize, u32)>,
-    /// Encoder only: what each row of the tile repeats (1 the viewer's row
-    /// there, 2 the viewer's row at the tile's vertical shift).
-    pub hint: [u8; TILE],
 }
-
-/// How many pixels back a fast match reaches at least. The window never
-/// holds more than 65536, so a distance fits two bytes.
-const F_WIN: usize = 30720;
-const F_CAP: usize = 2 * F_WIN + TILE_PX;
-const F_HASH_BITS: u32 = 15;
 
 impl Pred {
     pub(crate) fn new() -> Pred {
         Pred {
             t: vec![0; 2 * PRED_SIZE + (1 << CC_BITS)],
+            used: false,
             log: Vec::with_capacity(3 * TILE_PX),
             pic: PicWork::new(),
-            hist: vec![0; F_CAP],
-            hlen: 0,
-            habs: 0,
-            htab: vec![0; 1 << F_HASH_BITS],
-            rep: 1,
-            fsave: None,
-            hint: [0; TILE],
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.t.fill(0);
+        if std::mem::take(&mut self.used) {
+            self.t.fill(0);
+        }
         self.log.clear();
-        self.hlen = 0;
-        self.habs = 0;
-        self.rep = 1;
-        self.fsave = None;
     }
 
     pub(crate) fn begin(&mut self) {
         self.log.clear();
-        self.fsave = None;
     }
 
     pub(crate) fn undo(&mut self) {
@@ -189,21 +161,6 @@ impl Pred {
             self.t[i as usize] = v;
         }
         self.log.clear();
-        if let Some((hlen, rep)) = self.fsave.take() {
-            self.hlen = hlen;
-            self.rep = rep;
-        }
-    }
-
-    /// Makes room in the window for one more tile. Both sides do it before
-    /// every tile, so their windows always start at the same pixel.
-    fn settle(&mut self) {
-        if self.hlen + TILE_PX > F_CAP {
-            let shift = self.hlen - F_WIN;
-            self.hist.copy_within(shift..self.hlen, 0);
-            self.hlen = F_WIN;
-            self.habs = self.habs.wrapping_add(shift as u32);
-        }
     }
 
     #[inline]
@@ -253,6 +210,12 @@ pub(crate) struct Session {
     pub last_mv: (i32, i32),
     /// Encoder only: whether to code pixel tiles the fast way.
     pub fast: bool,
+    /// Encoder only: whether the pixels around a tile are as the viewer
+    /// shows them, so the fast coder may guess from them.
+    pub edges: bool,
+    /// Where in the cache the fast coder expects a tile's first row, from
+    /// the last row it found there.
+    pub row_base: u32,
 }
 
 /// The tile data was not something an encoder writes.
@@ -270,39 +233,53 @@ fn code_color<C: Coder>(c: &mut C, m: &mut Model, prev: u32, v: u32) -> u32 {
     out
 }
 
-/// Codes a tile in `mode`. In the encoder `px` holds the pixels; in the
-/// decoder it is filled in. `prev` is what the viewer showed in the tile
-/// before, when it showed anything.
+/// Codes how a tile is coded: `mode`, and for pixels which of the three ways.
+pub(crate) fn code_mode<C: Coder>(
+    c: &mut C,
+    m: &mut Model,
+    s: &Session,
+    mode: u32,
+) -> Result<u32, Bad> {
+    let mode = tree(c, &mut m.mode, 2, mode);
+    Ok(if mode != MODE_PIXELS {
+        mode
+    } else if c.bit(&mut m.plain[0], s.plain as u32) == 1 {
+        // A photo: no guessing, each pixel straight from its neighbours.
+        MODE_PLAIN
+    } else if c.bit(&mut m.fast[0], s.fast as u32) == 1 {
+        MODE_FAST
+    } else {
+        MODE_PIXELS
+    })
+}
+
+/// Codes a solid tile's colour.
+pub(crate) fn code_solid<C: Coder>(c: &mut C, m: &mut Model, s: &mut Session, v: u32) -> u32 {
+    if c.bit(&mut m.solid_same[0], (v == s.last_solid) as u32) == 0 {
+        s.last_solid = code_color(c, m, s.last_solid, v);
+    }
+    s.last_solid
+}
+
+/// Codes the pixels of a tile in a `mode` other than solid and fast. In the
+/// encoder `px` holds them; in the decoder it is filled in. `prev` is what
+/// the viewer showed in the tile before, when it showed anything. Returns
+/// whether the viewer caches the tile.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn code_tile<C: Coder>(
     c: &mut C,
     m: &mut Model,
     pr: &mut Pred,
-    s: &mut Session,
+    s: &Session,
     px: &mut [u32],
     prev: Option<&[u32]>,
     moved: Option<&[u32]>,
     w: usize,
     h: usize,
     mode: u32,
-) -> Result<u32, Bad> {
+) -> Result<bool, Bad> {
     let px = &mut px[..w * h];
-    pr.settle();
-    let mode = tree(c, &mut m.mode, 2, mode);
     match mode {
-        MODE_SOLID => {
-            let same = c.bit(&mut m.solid_same[0], (px[0] == s.last_solid) as u32);
-            let v = if same == 1 {
-                s.last_solid
-            } else {
-                code_color(c, m, s.last_solid, px[0])
-            };
-            s.last_solid = v;
-            // The fast encoder has no use for the pixels.
-            if !(C::ENCODER && s.fast) {
-                px.fill(v);
-            }
-        }
         MODE_RAW => {
             // Whether the viewer caches it: not when it stands in for a
             // picture tile, which the encoder never counts on being cached.
@@ -310,34 +287,30 @@ pub(crate) fn code_tile<C: Coder>(
             for p in px.iter_mut() {
                 *p = c.direct(*p, 24);
             }
-            if keep == 0 {
-                return Ok(MODE_RAW_UNCACHED);
-            }
+            return Ok(keep == 1);
         }
+        MODE_PLAIN => code_plain(c, m, px, w, h)?,
         MODE_PIXELS => {
-            // A photo: no guessing, each pixel straight from its neighbours.
-            if c.bit(&mut m.plain[0], s.plain as u32) == 1 {
-                code_plain(c, m, px, w, h)?
-            } else if c.bit(&mut m.fast[0], s.fast as u32) == 1 {
-                code_fast(c, m, pr, px, prev, moved, w, h)?
-            } else {
-                // Whether the old pixels are worth guessing from: not when
-                // the tile now shows something else altogether.
-                let prev = match prev {
-                    Some(pv) => {
-                        let alike = C::ENCODER
-                            && px.iter().zip(pv).filter(|(a, b)| a == b).count() * 8 >= px.len();
-                        (c.bit(&mut m.use_old[0], alike as u32) == 1).then_some(pv)
-                    }
-                    None => None,
-                };
-                code_pixels(c, m, pr, px, prev, moved, w, h)?
-            }
+            pr.used = true;
+            // Whether the old pixels are worth guessing from: not when
+            // the tile now shows something else altogether.
+            let prev = match prev {
+                Some(pv) => {
+                    let alike = C::ENCODER
+                        && px.iter().zip(pv).filter(|(a, b)| a == b).count() * 8 >= px.len();
+                    (c.bit(&mut m.use_old[0], alike as u32) == 1).then_some(pv)
+                }
+                None => None,
+            };
+            code_pixels(c, m, pr, px, prev, moved, w, h)?
         }
-        MODE_PICTURE => code_picture(c, &mut m.pic, &mut pr.pic, px, w, h, s.quality)?,
+        MODE_PICTURE => {
+            code_picture(c, &mut m.pic, &mut pr.pic, px, w, h, s.quality)?;
+            return Ok(false);
+        }
         _ => return Err(Bad),
     }
-    Ok(mode)
+    Ok(true)
 }
 
 /// The neighbours of a pixel that are inside the tile.
@@ -707,10 +680,10 @@ pub(crate) fn code_mv<C: Coder>(
 pub(crate) const MAX_MV: i32 = 256;
 
 /// Fills `out` with the `w` by `h` block of the screen at `(x0 + dx, y0 +
-/// dy)`, read with `at(x, y)`, with `NONE` where it falls outside.
+/// dy)`, read with `at(x, y, row)`, with `NONE` where it falls outside.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fetch(
-    at: impl Fn(usize, usize) -> u32,
+    at: impl Fn(usize, usize, &mut [u32]),
     width: usize,
     height: usize,
     x0: usize,
@@ -729,222 +702,9 @@ pub(crate) fn fetch(
         if y < 0 || y >= height as i64 {
             continue;
         }
-        for col in c0..c1 {
-            let x = (x0 as i64 + col as i64 + mv.0 as i64) as usize;
-            out[r * w + col] = at(x, y as usize);
+        if c0 < c1 {
+            let x = (x0 as i64 + c0 as i64 + mv.0 as i64) as usize;
+            at(x, y as usize, &mut out[r * w + c0..r * w + c1]);
         }
     }
-}
-
-/// Sends pixels as they are: runs of up to 64, three bytes a pixel.
-#[inline]
-fn put_literals<C: Coder>(c: &mut C, px: &[u32]) {
-    for run in px.chunks(64) {
-        c.side((run.len() - 1) as u8);
-        for &p in run {
-            c.side((p >> 16) as u8);
-            c.side((p >> 8) as u8);
-            c.side(p as u8);
-        }
-    }
-}
-
-#[inline]
-fn hash3(a: u32, b: u32, c: u32) -> usize {
-    let x = (a as u64 | (b as u64) << 24 | (c as u64) << 48).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (c as u64 >> 16).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    (x >> (64 - F_HASH_BITS)) as usize
-}
-
-/// How many of the `max` pixels from `p` on repeat the ones `off` before.
-#[inline]
-fn run(hist: &[u32], p: usize, off: usize, max: usize) -> usize {
-    let (a, b) = (&hist[p..p + max], &hist[p - off..p - off + max]);
-    let mut n = 0;
-    while n + 8 <= max && a[n..n + 8] == b[n..n + 8] {
-        n += 8;
-    }
-    while n < max && a[n] == b[n] {
-        n += 1;
-    }
-    n
-}
-
-/// The fast way to code a tile, for when CPU matters more than size: a row
-/// is the viewer's row there, the viewer's row at the tile's vertical
-/// shift, the row above, or pixels; and pixels are runs copied from the
-/// pixels before them (in this tile and the fast tiles before it) or
-/// colours. Nothing is learned per pixel, which is what the other coder
-/// spends its time on.
-#[allow(clippy::too_many_arguments)]
-fn code_fast<C: Coder>(
-    c: &mut C,
-    m: &mut Model,
-    pr: &mut Pred,
-    px: &mut [u32],
-    prev: Option<&[u32]>,
-    moved: Option<&[u32]>,
-    w: usize,
-    h: usize,
-) -> Result<(), Bad> {
-    let b = pr.hlen;
-    if pr.fsave.is_none() {
-        pr.fsave = Some((b, pr.rep));
-    }
-    let Pred {
-        hist,
-        htab,
-        rep,
-        hint,
-        habs,
-        ..
-    } = pr;
-    let hist = &mut hist[..b + w * h];
-    if C::ENCODER {
-        hist[b..].copy_from_slice(px);
-    }
-    let mut rctx = [0usize; 3];
-    for y in 0..h {
-        let r0 = b + y * w;
-        let hint = if C::ENCODER { hint[y] } else { 0 };
-        if let Some(old) = prev {
-            let bit = c.bit(&mut m.f_row[0][rctx[0]], (hint == 1) as u32);
-            rctx[0] = bit as usize;
-            if bit == 1 {
-                if !C::ENCODER {
-                    hist[r0..r0 + w].copy_from_slice(&old[y * w..(y + 1) * w]);
-                }
-                continue;
-            }
-        }
-        if let Some(mv) = moved {
-            let bit = c.bit(&mut m.f_row[1][rctx[1]], (hint == 2) as u32);
-            rctx[1] = bit as usize;
-            if bit == 1 {
-                if !C::ENCODER {
-                    let row = &mv[y * w..(y + 1) * w];
-                    if row[0] == NONE || row[w - 1] == NONE {
-                        return Err(Bad);
-                    }
-                    hist[r0..r0 + w].copy_from_slice(row);
-                }
-                continue;
-            }
-        }
-        if y > 0 {
-            let same = C::ENCODER && hist[r0..r0 + w] == hist[r0 - w..r0];
-            let bit = c.bit(&mut m.f_row[2][rctx[2]], same as u32);
-            rctx[2] = bit as usize;
-            if bit == 1 {
-                if !C::ENCODER {
-                    hist.copy_within(r0 - w..r0, r0);
-                }
-                continue;
-            }
-        }
-        if C::ENCODER {
-            // Literals wait here until a match or the row's end closes them.
-            let (mut x, mut lit) = (0, 0);
-            while x < w {
-                let p = r0 + x;
-                let left = w - x;
-                let (mut kind, mut len, mut off) = (0u8, 0usize, 0usize);
-                let cur = hist[p];
-                let r = *rep as usize;
-                if p >= 1 && cur == hist[p - 1] {
-                    (kind, len, off) = (1, run(hist, p, 1, left), 1);
-                }
-                // A good enough run is taken as it is: looking further
-                // costs more time than it saves bytes.
-                if len < 8 && len < left {
-                    if p >= w && cur == hist[p - w] {
-                        let n = run(hist, p, w, left);
-                        if n > len {
-                            (kind, len, off) = (2, n, w);
-                        }
-                    }
-                    if len < 8 && len + 2 < left {
-                        if r <= p && cur == hist[p - r] {
-                            let n = run(hist, p, r, left);
-                            if n >= 3 && n > len + 2 {
-                                (kind, len, off) = (3, n, r);
-                            }
-                        }
-                        if len < 8 {
-                            let k = hash3(cur, hist[p + 1], hist[p + 2]);
-                            let at = htab[k].wrapping_sub(*habs) as usize;
-                            htab[k] = habs.wrapping_add(p as u32);
-                            if at < p && cur == hist[at] {
-                                let n = run(hist, p, p - at, left);
-                                if n >= 3 && n > len + 2 {
-                                    (kind, len, off) = (3, n, p - at);
-                                }
-                            }
-                        }
-                    }
-                }
-                if len == 0 {
-                    lit += 1;
-                    x += 1;
-                    continue;
-                }
-                put_literals(c, &hist[p - lit..p]);
-                lit = 0;
-                c.side(kind << 6 | (len - 1) as u8);
-                if kind == 3 {
-                    let o = if off == r { 0 } else { off as u16 };
-                    c.side(o as u8);
-                    c.side((o >> 8) as u8);
-                    *rep = off as u32;
-                }
-                x += len;
-            }
-            put_literals(c, &hist[r0 + w - lit..r0 + w]);
-        } else {
-            let mut x = 0;
-            while x < w {
-                let p = r0 + x;
-                let t = c.side(0).ok_or(Bad)?;
-                let len = (t & 63) as usize + 1;
-                if len > w - x {
-                    return Err(Bad);
-                }
-                let off = match t >> 6 {
-                    0 => {
-                        for q in &mut hist[p..p + len] {
-                            let (b0, b1, b2) = (c.side(0), c.side(0), c.side(0));
-                            let (Some(b0), Some(b1), Some(b2)) = (b0, b1, b2) else {
-                                return Err(Bad);
-                            };
-                            *q = (b0 as u32) << 16 | (b1 as u32) << 8 | b2 as u32;
-                        }
-                        x += len;
-                        continue;
-                    }
-                    1 => 1,
-                    2 => w,
-                    _ => {
-                        let o =
-                            c.side(0).ok_or(Bad)? as usize | (c.side(0).ok_or(Bad)? as usize) << 8;
-                        if o != 0 {
-                            *rep = o as u32;
-                        }
-                        *rep as usize
-                    }
-                };
-                if off > p {
-                    return Err(Bad);
-                }
-                for j in p..p + len {
-                    hist[j] = hist[j - off];
-                }
-                x += len;
-            }
-        }
-    }
-    if !C::ENCODER {
-        px.copy_from_slice(&hist[b..]);
-    }
-    pr.hlen = b + w * h;
-    Ok(())
 }

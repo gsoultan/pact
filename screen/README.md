@@ -12,7 +12,7 @@ level 3** on the same frames (39 times by geometric mean), **6 times fewer
 than what Argus sends for exact pixels today** even after zstd, fewer than
 every lossless image and video codec tried on every session, 4.7 times
 fewer than SVT-AV1's lossy screen-content mode while staying lossless, and
-1,273 times fewer than the raw pixels, encoding a frame in 7.1 ms on one
+1,273 times fewer than the raw pixels, encoding a frame in 4.8 ms on one
 core on average. Once warmed up it allocates nothing, and it has no `unsafe`
 code.
 
@@ -80,14 +80,19 @@ cheapest of:
 
 `EncoderConfig { fast: true, .. }` trades size for CPU; it is off by
 default. Steps 1 to 3 and 5 stay as they are. The pixels of step 4 are coded
-another way: each row of a tile is the row the viewer already shows there,
-the row it shows a scroll away, the row above, or runs copied from pixels
-sent a little earlier (in this tile and the 30,000 pixels before it) and new
-colours, written as plain bytes that cost no arithmetic. The encoder then
-keeps no copy of the viewer's screen and learns nothing per pixel. Photo
-tiles are still coded as residuals. It is exactly as lossless; packets are
-about five times bigger than the default's and still seven times smaller
-than zstd's, for less than half the encoder time (see below).
+another way. Each row of a tile is the row the viewer already shows there,
+the row it shows a scroll away, the row above, a row of any tile in the
+viewer's cache, or coded. A coded pixel is guessed: the colour of its
+neighbours where they are all alike, else the pixel that last followed the
+same six neighbours. All that is sent is how many guesses in a row are right
+and, after each run, the pixel that was not, in Huffman codes that both sides
+rebuild from what they have coded, so no table is ever sent. Photo tiles are
+sent as residuals, mostly one symbol a pixel. The encoder keeps no copy of
+the viewer's screen, and the decoder draws straight onto its own, touching
+only the rows that changed. It is exactly as lossless; packets are 7% bigger
+than the default's in all (smaller in the terminal and when switching
+windows) and 32 times smaller than zstd level 3's, for less than half of
+zstd's CPU time to encode and half to decode (see below).
 
 All the learning carries over from packet to packet until the next key
 packet, so the hundredth frame of a session is cheaper than the first. The
@@ -106,20 +111,20 @@ less the time to read the PNG frames).
 
 | codec | typing | scroll | terminal | switching | dashboard | all | quality | encode ms/frame |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
-| **pact-screen** | 9,558x | 2,859x | 3,183x | 623x | 445x | 1,273x | lossless | 6.0 |
-| pact-screen fast | 2,720x | 546x | 418x | 84x | 198x | 262x | lossless | 2.8 |
-| pact-screen no cache | 9,549x | 2,867x | 2,506x | 242x | 439x | 808x | lossless | 8.2 |
-| pact-screen pictures q85 | 9,558x | 2,859x | 3,183x | 623x | 626x | 1,454x | lossy pictures (51.1 dB), rest exact | 6.4 |
-| pact-screen pictures q70 | 9,558x | 2,859x | 3,183x | 623x | 639x | 1,464x | lossy pictures (48.5 dB), rest exact | 6.5 |
-| pact-screen pictures q85 then exact after 10 still frames | 9,558x | 2,859x | 3,183x | 623x | 428x | 1,252x | lossy pictures (57.1 dB), rest exact | 6.5 |
-| argus today (tiles + RLE + moves) | 1,061x | 251x | 29x | 15x | 107x | 46x | lossless | 16.7 |
-| argus today + zstd-3 | 1,870x | 486x | 191x | 74x | 162x | 200x | lossless | 17.5 |
+| **pact-screen** | 9,558x | 2,859x | 3,181x | 623x | 445x | 1,273x | lossless | 4.8 |
+| pact-screen fast | 6,803x | 2,239x | 3,607x | 968x | 320x | 1,185x | lossless | 1.5 |
+| pact-screen no cache | 9,549x | 2,867x | 2,505x | 242x | 439x | 808x | lossless | 6.7 |
+| pact-screen pictures q85 | 9,558x | 2,859x | 3,181x | 623x | 626x | 1,454x | lossy pictures (51.1 dB), rest exact | 5.2 |
+| pact-screen pictures q70 | 9,558x | 2,859x | 3,181x | 623x | 639x | 1,464x | lossy pictures (48.5 dB), rest exact | 5.3 |
+| pact-screen pictures q85 then exact after 10 still frames | 9,558x | 2,859x | 3,181x | 623x | 428x | 1,252x | lossy pictures (57.1 dB), rest exact | 5.4 |
+| argus today (tiles + RLE + moves) | 1,061x | 251x | 29x | 15x | 107x | 46x | lossless | 16.2 |
+| argus today + zstd-3 | 1,870x | 486x | 192x | 74x | 162x | 200x | lossless | 17.0 |
 | zstd-1 per frame | 61x | 41x | 40x | 45x | 9x | 28x | lossless | 3.2 |
-| zstd-3 per frame | 77x | 51x | 96x | 70x | 10x | 37x | lossless | 3.9 |
-| zstd-19 per frame | 104x | 71x | 142x | 98x | 13x | 49x | lossless | 331.8 |
+| zstd-3 per frame | 77x | 51x | 96x | 70x | 10x | 37x | lossless | 3.8 |
+| zstd-19 per frame | 104x | 71x | 142x | 98x | 13x | 49x | lossless | 325.0 |
 | lz4 per frame | 31x | 20x | 12x | 18x | 7x | 15x | lossless | 3.7 |
 | pact-3 per frame | 73x | 49x | 84x | 66x | 10x | 36x | lossless | 4.7 |
-| zstd-3 on frame XOR previous | 2,846x | 21x | 50x | 25x | 127x | 42x | lossless | 4.1 |
+| zstd-3 on frame XOR previous | 2,846x | 21x | 50x | 25x | 127x | 42x | lossless | 4.2 |
 | png (each frame) | 43x | 26x | 16x | 24x | 10x | 20x | lossless | 41.0 |
 | qoi (each frame) | 33x | 17x | 10x | 16x | 11x | 15x | lossless | 16.6 |
 | webp (each frame) | 135x | 87x | 158x | 120x | 30x | 82x | lossless | 159.3 |
@@ -137,8 +142,8 @@ less the time to read the PNG frames).
 | pact-screen is smaller than | typing | scroll | terminal | switching | dashboard | all bytes | geometric mean |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | zstd-3 per frame | 124.2x | 55.9x | 33.2x | 8.9x | 43.9x | 34.4x | 39.0x |
-| zstd-19 per frame | 92.1x | 40.4x | 22.5x | 6.4x | 34.7x | 26.0x | 28.4x |
-| argus today (tiles + RLE + moves) | 9.0x | 11.4x | 108.9x | 41.6x | 4.2x | 27.5x | 18.1x |
+| zstd-19 per frame | 92.1x | 40.4x | 22.4x | 6.4x | 34.7x | 26.0x | 28.4x |
+| argus today (tiles + RLE + moves) | 9.0x | 11.4x | 108.6x | 41.6x | 4.2x | 27.5x | 18.1x |
 | argus today + zstd-3 | 5.1x | 5.9x | 16.6x | 8.4x | 2.7x | 6.4x | 6.5x |
 | webp (each frame) | 70.9x | 32.8x | 20.2x | 5.2x | 15.0x | 15.5x | 20.5x |
 | h264 lossless rgb (x264 veryslow) | 7.1x | 10.6x | 10.0x | 39.7x | 1.1x | 16.5x | 8.0x |
@@ -149,21 +154,27 @@ What the table says:
 
 - Against **general compressors** on whole frames (zstd, LZ4, pact itself),
   pact-screen is 9 to 124 times smaller depending on the session, and 34
-  times smaller overall than zstd level 3, at 1.5 times zstd-3's CPU time
+  times smaller overall than zstd level 3, at 1.3 times zstd-3's CPU time
   (less than zstd-3 on the dashboard and when typing, more where much
   new text appears at once). The win is smallest when switching windows, where zstd also finds
   the repeated lines of text, and largest when typing, where almost nothing
   changes and pact-screen sends almost nothing.
-- The **fast mode** takes less CPU than zstd level 3 overall (2.8 ms a
-  frame against 3.9) while staying 7 times smaller than it. By session,
-  in ms a frame, fast mode against zstd-3: typing 1.9 and 2.5, scroll 2.4
-  and 3.4, terminal 2.6 and 2.5, switching windows 3.8 and 2.8, dashboard
-  3.8 and 10.4. It is behind where every frame redraws the whole screen
-  with new text (switching windows): hashing the frame to find what changed
-  takes 1.9 ms by itself there, and zstd, which keeps no state between
-  frames, has nothing of the kind to pay. Its worst frame takes 4 to 7 ms
-  (42 ms for the dashboard's first frame, which is mostly a photo), against
-  18 to 62 ms for the default mode.
+- The **fast mode** takes less CPU than zstd level 3 to encode on every
+  session, less than half overall (1.5 ms a frame against 3.8), and is 32
+  times smaller. Decoding takes half of zstd's time overall, and as long as
+  zstd's when switching windows:
+
+  | fast mode / zstd-3 | typing | scroll | terminal | switching | dashboard |
+  |---|---:|---:|---:|---:|---:|
+  | encode ms/frame | 1.1 / 2.7 | 1.5 / 3.5 | 1.4 / 2.5 | 1.7 / 2.8 | 1.9 / 9.0 |
+  | decode ms/frame | 0.16 / 1.44 | 0.64 / 1.59 | 0.77 / 0.84 | 1.29 / 1.27 | 1.05 / 2.77 |
+  | times smaller | 88x | 44x | 38x | 14x | 32x |
+
+  About 0.9 ms of every frame's encoding is reading the frame from memory and
+  hashing it to find what changed, which passing dirty rectangles in `Frame`
+  avoids. A window switch changes the whole screen, and only writing a full
+  HD screen to memory takes 0.3 ms. The fast mode's worst frame takes 4 to
+  11 ms to encode, against 20 to 59 ms for the default mode.
 - Against **what Argus sends today** for exact pixels (changed tiles as RDP
   interleaved RLE, scrolls as moves; modelled generously in the benchmark),
   it is 4.2 to 108 times smaller (27 times overall), and 2.7 to 17 times
@@ -189,9 +200,9 @@ What the table says:
   reach 50 dB and 762 KB to reach 53 dB, more than pact-screen needs for
   the exact pixels.
 
-Decoding takes 0.4 to 7.8 ms a frame (0.2 to 3.1 in fast mode). The worst
-single frame to encode is the first (a key packet with every tile): 18 to
-62 ms for full HD.
+Decoding takes 0.4 to 6.2 ms a frame (0.2 to 1.3 in fast mode). The worst
+single frame to encode is the first (a key packet with every tile): 20 to
+59 ms for full HD.
 
 Reproduce:
 
