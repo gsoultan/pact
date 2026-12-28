@@ -2,7 +2,7 @@
 name = "pact"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "Apache-2.0"
 description = "A fast lossless compression library and tool"
 repository = "https://github.com/gsoultan/pact"

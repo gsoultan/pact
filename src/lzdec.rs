@@ -1,0 +1,807 @@
+//! Decoder for the LZ engine; see `lz` for the format.
+
+use crate::Error;
+use crate::huff;
+use crate::lz::*;
+use crate::varint;
+
+/// Bytes past the end of a buffer that short copies may read or write.
+const SLACK: usize = 32;
+
+/// Expands blocks. Keep one per thread to reuse its buffers.
+pub(crate) struct Decoder {
+    codes: [huff::Decoder; 4],
+    lits: Box<[u8]>,
+    cmds: Box<[u8]>,
+    lens: Box<[u8]>,
+    off_syms: Box<[u8]>,
+    offs: Box<[u32]>,
+    fast_x86: bool,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Decoder {
+            codes: Default::default(),
+            lits: vec![0; MAX_LITS + SLACK].into(),
+            cmds: vec![0; MAX_SEQS].into(),
+            lens: vec![0; 2 * MAX_SEQS + 2].into(),
+            off_syms: vec![0; MAX_SEQS].into(),
+            offs: vec![0; MAX_SEQS + 1].into(),
+            fast_x86: crate::cpu::fast_x86(),
+        }
+    }
+}
+
+/// Everything one chunk's sequences are made from.
+struct Chunk<'a> {
+    cmds: &'a [u8],
+    /// Length bytes, with at least `2 * cmds.len() + 2` readable.
+    lens: &'a [u8],
+    n_lens: usize,
+    /// New offsets, with at least `cmds.len() + 1` readable.
+    offs: &'a [u32],
+    n_offs: usize,
+    longs: &'a [u8],
+    lits: &'a [u8],
+    /// Short copies may start in `lits` before here and end past it.
+    fast_lits: usize,
+}
+
+/// Sequences unpacked at a time.
+const BATCH: usize = 256;
+/// Stands for a length that is in `Batch::big` instead.
+const BIG: u8 = 255;
+
+/// Unpacked sequences. Unpacking has no hard branches and copying has nothing
+/// but branches, so splitting them keeps the processor busy in both.
+struct Batch {
+    /// Literal count and match length.
+    len: [[u8; 2]; BATCH],
+    off: [u32; BATCH],
+    /// Lengths that do not fit a byte, in order.
+    big: [u32; 2 * BATCH],
+}
+
+/// Totals and extremes of a batch.
+struct Sums {
+    /// How many lengths are [`BIG`]. They count as that in the totals.
+    big: usize,
+    lits: usize,
+    /// Literals and matches.
+    total: usize,
+    nearest: u32,
+    farthest: u32,
+}
+
+impl Batch {
+    /// Sums up the first `n` sequences.
+    #[inline(always)]
+    fn sums(&self, n: usize) -> Sums {
+        let (mut lits, mut matches, mut big) = (0u32, 0u32, 0u32);
+        for &[l, m] in &self.len[..n] {
+            lits += l as u32;
+            matches += m as u32;
+            big += (l == BIG) as u32 + (m == BIG) as u32;
+        }
+        let (mut nearest, mut farthest) = (u32::MAX, 0);
+        for &o in &self.off[..n] {
+            nearest = nearest.min(o);
+            farthest = farthest.max(o);
+        }
+        Sums {
+            big: big as usize,
+            lits: lits as usize,
+            total: (lits + matches) as usize,
+            nearest,
+            farthest,
+        }
+    }
+}
+
+/// Where unpacking a chunk has got to.
+struct Cursor<'a> {
+    lens_at: usize,
+    offs_at: usize,
+    longs: &'a [u8],
+    reps: [u32; 3],
+}
+
+/// Where decoding a block has got to.
+struct State<'a> {
+    out: &'a mut [u8],
+    op: usize,
+    reps: [u32; 3],
+}
+
+impl Decoder {
+    /// The same without the code for newer CPUs.
+    #[cfg(test)]
+    pub(crate) fn plain(mut self) -> Self {
+        self.fast_x86 = false;
+        self.codes = self.codes.map(huff::Decoder::plain);
+        self
+    }
+
+    /// Decodes the block `src` into `out`, which must be exactly the block's
+    /// raw length.
+    pub(crate) fn decode(&mut self, out: &mut [u8], src: &[u8]) -> Result<(), Error> {
+        for c in &mut self.codes {
+            c.reset();
+        }
+        let mut st = State {
+            out,
+            op: 0,
+            reps: FIRST_REPS,
+        };
+        let mut p = 0;
+        while p < src.len() {
+            p = self.chunk(&mut st, src, p)?;
+        }
+        if st.op != st.out.len() {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Decodes the chunk at `src[p..]` and returns where it ends.
+    fn chunk(&mut self, st: &mut State, src: &[u8], mut p: usize) -> Result<usize, Error> {
+        let flags = src[p];
+        p += 1;
+        if flags & !(FLAG_DELTA | FLAG_NEAR) != 0 {
+            return Err(Error::Corrupt);
+        }
+        let number = |p: &mut usize, max: usize| -> Result<usize, Error> {
+            let (v, k) = varint::get(src.get(*p..).ok_or(Error::Corrupt)?).ok_or(Error::Corrupt)?;
+            *p += k;
+            if v > max as u64 {
+                return Err(Error::Corrupt);
+            }
+            Ok(v as usize)
+        };
+        let n_lits = number(&mut p, MAX_LITS)?;
+        let n_seqs = number(&mut p, MAX_SEQS)?;
+        if n_lits + n_seqs == 0 {
+            return Err(Error::Corrupt);
+        }
+        let [lit_code, cmd_code, len_code, off_code] = &mut self.codes;
+        // Raw literals are used in place.
+        let (lits, after) = match lit_code.decode_or_borrow(&mut self.lits, n_lits, src, &mut p)? {
+            Some(raw) => (raw, src.len() - p),
+            None => (&self.lits[..n_lits], SLACK),
+        };
+        let delta = flags & FLAG_DELTA != 0;
+        if n_seqs == 0 {
+            st.last_literals(lits, delta)?;
+            return Ok(p);
+        }
+        let fast_lits = if after >= SLACK {
+            n_lits
+        } else {
+            n_lits.saturating_sub(SLACK)
+        };
+
+        let n_offs = number(&mut p, n_seqs)?;
+        let n_lens = number(&mut p, 2 * n_seqs)?;
+        let n_longs = number(&mut p, 8 * n_seqs)?;
+        cmd_code.decode(&mut self.cmds, n_seqs, src, &mut p)?;
+        len_code.decode(&mut self.lens, n_lens, src, &mut p)?;
+        if flags & FLAG_NEAR != 0 {
+            let raw = src.get(p..p + 2 * n_offs).ok_or(Error::Corrupt)?;
+            p += 2 * n_offs;
+            for (o, b) in self.offs.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *o = u16::from_le_bytes(*b) as u32;
+            }
+        } else {
+            off_code.decode(&mut self.off_syms, n_offs, src, &mut p)?;
+            let syms = &self.off_syms[..n_offs];
+            let n = number(&mut p, 4 * n_offs)?;
+            if n > src.len() - p {
+                return Err(Error::Corrupt);
+            }
+            let (offs, src) = (&mut self.offs[..n_offs], &src[p..]);
+            match self.fast_x86 {
+                // SAFETY: `fast_x86` is set only on CPUs with these features.
+                #[cfg(target_arch = "x86_64")]
+                true => unsafe { read_offsets_x86(offs, syms, src, n) },
+                _ => read_offsets(offs, syms, src, n),
+            }?;
+            p += n;
+        }
+        let longs = src.get(p..p + n_longs).ok_or(Error::Corrupt)?;
+        p += n_longs;
+
+        let c = Chunk {
+            cmds: &self.cmds[..n_seqs],
+            lens: &self.lens,
+            n_lens,
+            offs: &self.offs,
+            n_offs,
+            longs,
+            lits,
+            fast_lits,
+        };
+        let used = match (self.fast_x86, delta) {
+            // SAFETY: `fast_x86` is set only on CPUs with these features.
+            #[cfg(target_arch = "x86_64")]
+            (true, false) => unsafe { run_x86::<false>(st, &c) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            (true, true) => unsafe { run_x86::<true>(st, &c) },
+            (_, false) => run::<Plain, false>(st, &c),
+            (_, true) => run::<Plain, true>(st, &c),
+        }?;
+        st.last_literals(&lits[used..], delta)?;
+        Ok(p)
+    }
+}
+
+/// Joins offset symbols with their extra bits, LSB-first in the first `n`
+/// bytes of `src`.
+#[inline(always)]
+fn read_offsets(offs: &mut [u32], syms: &[u8], src: &[u8], n: usize) -> Result<(), Error> {
+    let mut at = 0usize;
+    // While a word can be loaded from every byte the next four offsets touch.
+    let safe = (src.len() as isize - 8 - 3 * 8) * 8;
+    let mut i = 0;
+    while i + 4 <= syms.len() && (at as isize) < safe {
+        for j in i..i + 4 {
+            let t = OFFSETS[syms[j] as usize];
+            let bits = (t >> 32) as u32;
+            // SAFETY: `at` was below `safe`, and each of the up to three
+            // offsets before this one moved it by at most 64 bits.
+            let w = unsafe {
+                debug_assert!((at >> 3) + 8 <= src.len());
+                u64::from_le(src.as_ptr().add(at >> 3).cast::<u64>().read_unaligned())
+            };
+            let x = w >> (at & 7) & ((1u64 << (bits & 63)) - 1);
+            offs[j] = t as u32 + ((x as u32) << 3);
+            at += bits as usize;
+        }
+        i += 4;
+    }
+    for (o, &s) in offs[i..].iter_mut().zip(&syms[i..]) {
+        let t = OFFSETS[s as usize];
+        let bits = (t >> 32) as u32;
+        let mut b = [0; 8];
+        let rest = src.get(at >> 3..).unwrap_or(&[]);
+        let k = rest.len().min(8);
+        b[..k].copy_from_slice(&rest[..k]);
+        let x = u64::from_le_bytes(b) >> (at & 7) & ((1u64 << (bits & 63)) - 1);
+        *o = (t as u32).wrapping_add((x as u32) << 3);
+        at += bits as usize;
+    }
+    // A symbol that does not exist counts 64 bits and has a base of 0, so
+    // its offset is refused when it is used, or it makes the count wrong.
+    if at.div_ceil(8) != n {
+        return Err(Error::Corrupt);
+    }
+    Ok(())
+}
+
+/// [`read_offsets`] compiled for x86-64-v3.
+///
+/// # Safety
+/// The CPU must have AVX2, BMI1 and BMI2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+unsafe fn read_offsets_x86(
+    offs: &mut [u32],
+    syms: &[u8],
+    src: &[u8],
+    n: usize,
+) -> Result<(), Error> {
+    read_offsets(offs, syms, src, n)
+}
+
+impl State<'_> {
+    /// Copies the literals that end a chunk.
+    fn last_literals(&mut self, lits: &[u8], delta: bool) -> Result<(), Error> {
+        let to = self
+            .out
+            .get_mut(self.op..self.op + lits.len())
+            .ok_or(Error::Corrupt)?;
+        if delta {
+            copy_delta(self.out, self.op, self.reps[0] as usize, lits);
+        } else {
+            to.copy_from_slice(lits);
+        }
+        self.op += lits.len();
+        Ok(())
+    }
+
+    /// One sequence with every byte checked, for the ends of the buffers.
+    #[cold]
+    fn careful(
+        &mut self,
+        lits: &[u8],
+        ll: usize,
+        ml: usize,
+        off: usize,
+        delta: bool,
+        last: usize,
+    ) -> Result<(), Error> {
+        let lits = lits.get(..ll).ok_or(Error::Corrupt)?;
+        let mid = self.op + ll;
+        let end = mid + ml;
+        if end > self.out.len() || off == 0 || off > mid {
+            return Err(Error::Corrupt);
+        }
+        if delta {
+            copy_delta(self.out, self.op, last, lits);
+        } else {
+            self.out[self.op..mid].copy_from_slice(lits);
+        }
+        if off >= ml {
+            self.out.copy_within(mid - off..mid - off + ml, mid);
+        } else {
+            for i in mid..end {
+                self.out[i] = self.out[i - off];
+            }
+        }
+        self.op = end;
+        Ok(())
+    }
+}
+
+/// Writes delta literals at `op`, against the bytes `off` back.
+fn copy_delta(out: &mut [u8], op: usize, off: usize, lits: &[u8]) {
+    for (i, &l) in lits.iter().enumerate() {
+        let i = op + i;
+        out[i] = l.wrapping_add(if i >= off { out[i - off] } else { 0 });
+    }
+}
+
+/// The parts of the decoder that have a version for newer CPUs.
+trait Kernel {
+    /// Unpacks `cmds`, at most [`BATCH`], into `b`.
+    fn unpack(cmds: &[u8], c: &Chunk, at: &mut Cursor, b: &mut Batch) -> Result<(), Error>;
+
+    /// Repeats the `off`-byte pattern before `dst`, for `off` below 16, until
+    /// `n` bytes are written; up to 15 more may be.
+    ///
+    /// # Safety
+    /// `dst - off` to `dst + n + 16` must be valid.
+    unsafe fn repeat(dst: *mut u8, off: usize, n: usize);
+}
+
+/// Reads the length for a length byte of at least [`LONG`] and puts it, plus
+/// `base`, in `big`.
+#[cold]
+fn unpack_long(
+    byte: u32,
+    base: u32,
+    longs: &mut &[u8],
+    big: &mut [u32],
+    n_big: &mut usize,
+) -> Result<(), Error> {
+    // No block is this long. Refusing it here keeps sums of lengths far from
+    // overflow.
+    const TOO_LONG: u32 = 1 << 28;
+    let v = long_length(byte, longs).ok_or(Error::Corrupt)?;
+    if v >= TOO_LONG {
+        return Err(Error::Corrupt);
+    }
+    big[*n_big] = v + base;
+    *n_big += 1;
+    Ok(())
+}
+
+/// Unpacks sequences `from..` of a batch one at a time.
+#[inline(always)]
+fn unpack_from(
+    cmds: &[u8],
+    from: usize,
+    c: &Chunk,
+    at: &mut Cursor,
+    b: &mut Batch,
+    n_big: &mut usize,
+) -> Result<(), Error> {
+    for (i, &cmd) in cmds.iter().enumerate().skip(from) {
+        let t = COMMANDS[cmd as usize];
+        let x = c.lens[at.lens_at] & (t >> 16) as u8;
+        at.lens_at += (t >> 32) as usize & 1;
+        let y = c.lens[at.lens_at] & (t >> 24) as u8;
+        at.lens_at += (t >> 40) as usize & 1;
+        b.len[i] = [(t as u8).wrapping_add(x), ((t >> 8) as u8).wrapping_add(y)];
+        if x as u32 >= LONG {
+            unpack_long(x as u32, LL_MORE, &mut at.longs, &mut b.big, n_big)?;
+            b.len[i][0] = BIG;
+        }
+        if y as u32 >= LONG {
+            let base = ML_MORE + MIN_MATCH as u32;
+            unpack_long(y as u32, base, &mut at.longs, &mut b.big, n_big)?;
+            b.len[i][1] = BIG;
+        }
+        let [p, q, r] = at.reps;
+        let new = c.offs[at.offs_at];
+        at.offs_at += (t >> 48) as usize;
+        at.reps = match cmd >> 6 {
+            0 => [p, q, r],
+            1 => [q, p, r],
+            2 => [r, p, q],
+            _ => [new, p, q],
+        };
+        b.off[i] = at.reps[0];
+    }
+    Ok(())
+}
+
+struct Plain;
+
+impl Kernel for Plain {
+    fn unpack(cmds: &[u8], c: &Chunk, at: &mut Cursor, b: &mut Batch) -> Result<(), Error> {
+        unpack_from(cmds, 0, c, at, b, &mut 0)
+    }
+
+    #[inline(always)]
+    unsafe fn repeat(dst: *mut u8, off: usize, n: usize) {
+        // SAFETY: the caller vouches for the range.
+        unsafe {
+            for i in 0..n {
+                *dst.add(i) = *dst.add(i).sub(off);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    /// Kernel for x86-64-v3. Its methods are only for code compiled for that.
+    pub(super) struct V3;
+
+    /// Byte shuffles that repeat the first `off` bytes, and how far to step to
+    /// keep the pattern in phase.
+    static REPEAT: ([[u8; 16]; 16], [u8; 16]) = {
+        let mut m = [[0; 16]; 16];
+        let mut step = [16; 16];
+        let mut off = 1;
+        while off < 16 {
+            let mut i = 0;
+            while i < 16 {
+                m[off][i] = (i % off) as u8;
+                i += 1;
+            }
+            step[off] = (16 - 16 % off) as u8;
+            off += 1;
+        }
+        (m, step)
+    };
+
+    /// For the offset kinds of four sequences, two bits each: which of the
+    /// three recent offsets (0 to 2) or next four new ones (3 to 6) ends up in
+    /// each place of the recent list (bytes 0 to 2) and as each sequence's
+    /// offset (bytes 4 to 7).
+    static TAKE4: [[u8; 8]; 256] = {
+        let mut t = [[0; 8]; 256];
+        let mut kinds = 0;
+        while kinds < 256 {
+            let mut r = [0u8, 1, 2];
+            let mut new = 3;
+            let mut i = 0;
+            while i < 4 {
+                r = match kinds >> (2 * i) & 3 {
+                    0 => r,
+                    1 => [r[1], r[0], r[2]],
+                    2 => [r[2], r[0], r[1]],
+                    _ => {
+                        new += 1;
+                        [new - 1, r[0], r[1]]
+                    }
+                };
+                t[kinds][4 + i] = r[0];
+                i += 1;
+            }
+            t[kinds][0] = r[0];
+            t[kinds][1] = r[1];
+            t[kinds][2] = r[2];
+            kinds += 1;
+        }
+        t
+    };
+
+    impl Kernel for V3 {
+        /// Works on four sequences at a time: PDEP drops the length bytes into
+        /// the places that take one, and one table lookup and shuffle update
+        /// the recent offsets.
+        #[inline(always)]
+        fn unpack(cmds: &[u8], c: &Chunk, at: &mut Cursor, b: &mut Batch) -> Result<(), Error> {
+            /// Multiplies a 16-bit pattern into all four lanes.
+            const LANES: u64 = 0x0001_0001_0001_0001;
+            const LOW3: i32 = 0b111;
+            let n = cmds.len();
+            let mut n_big = 0;
+            let mut i = 0;
+            // The four sequences read 8 length bytes and 5 offsets past the
+            // current ones at most, and three offsets before them.
+            let whole = |at: &Cursor| {
+                at.offs_at >= 3 && at.offs_at + 5 <= c.offs.len() && at.lens_at + 8 <= c.lens.len()
+            };
+            // The vector code looks three offsets back: get past the start.
+            while i < n && at.offs_at < 3 {
+                let to = (i + 1).min(n);
+                unpack_from(&cmds[..to], i, c, at, b, &mut n_big)?;
+                i = to;
+            }
+            // SAFETY: only used in code compiled for x86-64-v3. `i + 4 <= n`
+            // keeps the command loads and batch stores in bounds, and `whole`
+            // the others.
+            unsafe {
+                let mut reps = _mm256_castsi128_si256(_mm_setr_epi32(
+                    at.reps[0] as i32,
+                    at.reps[1] as i32,
+                    at.reps[2] as i32,
+                    0,
+                ));
+                while i + 4 <= n && whole(at) {
+                    let four = cmds.as_ptr().add(i).cast::<u32>().read_unaligned();
+                    // A byte for each literal count and match length; the
+                    // kinds land above and are dropped.
+                    let len = _pdep_u64(four as u64, 0xcf03 * LANES) & (0x0f03 * LANES);
+                    // 1 in each byte whose field is all ones.
+                    let more = (len + 0x0101 * LANES) >> 2 & LANES
+                        | ((len + 0x0101 * LANES) >> 4) & (0x0100 * LANES);
+                    let bytes = c.lens.as_ptr().add(at.lens_at).cast::<u64>();
+                    let mut x = _pdep_u64(bytes.read_unaligned(), more * 255);
+                    at.lens_at += more.count_ones() as usize;
+                    let long = x & x << 1 & x << 2 & (0x8080 * LANES);
+                    x &= !((long >> 7) * 255);
+                    let mut len = len + 0x0300 * LANES + x;
+                    if long != 0 {
+                        // The bytes were consumed in this order.
+                        let start = at.lens_at - more.count_ones() as usize;
+                        let mut left = long;
+                        while left != 0 {
+                            let j = left.trailing_zeros() / 8;
+                            let nth = (more & ((1 << (8 * j)) - 1)).count_ones() as usize;
+                            let base = if j & 1 == 0 {
+                                LL_MORE
+                            } else {
+                                ML_MORE + MIN_MATCH as u32
+                            };
+                            let byte = c.lens[start + nth] as u32;
+                            unpack_long(byte, base, &mut at.longs, &mut b.big, &mut n_big)?;
+                            len |= (BIG as u64) << (8 * j);
+                            left &= left - 1;
+                        }
+                    }
+                    b.len.as_mut_ptr().add(i).cast::<u64>().write_unaligned(len);
+                    let kinds = _pext_u32(four, 0xc0c0_c0c0) as usize;
+                    let new = _mm256_loadu_si256(c.offs.as_ptr().add(at.offs_at - 3).cast());
+                    let all = _mm256_blend_epi32::<LOW3>(new, reps);
+                    let take = _mm256_cvtepu8_epi32(_mm_loadl_epi64(TAKE4[kinds].as_ptr().cast()));
+                    reps = _mm256_permutevar8x32_epi32(all, take);
+                    _mm_storeu_si128(
+                        b.off.as_mut_ptr().add(i).cast(),
+                        _mm256_extracti128_si256::<1>(reps),
+                    );
+                    at.offs_at += (kinds & kinds >> 1 & 0x55).count_ones() as usize;
+                    i += 4;
+                }
+                let r = _mm256_castsi256_si128(reps);
+                at.reps = [
+                    _mm_cvtsi128_si32(r) as u32,
+                    _mm_extract_epi32::<1>(r) as u32,
+                    _mm_extract_epi32::<2>(r) as u32,
+                ];
+            }
+            unpack_from(cmds, i, c, at, b, &mut n_big)
+        }
+
+        #[inline(always)]
+        unsafe fn repeat(dst: *mut u8, off: usize, n: usize) {
+            // SAFETY: the caller vouches for the range; the load reads 16
+            // bytes from `dst - off`, of which only the first `off` are used.
+            unsafe {
+                let v = _mm_loadu_si128(dst.sub(off).cast());
+                let v = _mm_shuffle_epi8(v, _mm_loadu_si128(REPEAT.0[off & 15].as_ptr().cast()));
+                let step = REPEAT.1[off & 15] as usize;
+                let mut i = 0;
+                while i < n {
+                    _mm_storeu_si128(dst.add(i).cast(), v);
+                    i += step;
+                }
+            }
+        }
+    }
+}
+
+/// [`run`] compiled for x86-64-v3.
+///
+/// # Safety
+/// The CPU must have AVX2, BMI1 and BMI2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+unsafe fn run_x86<const DELTA: bool>(st: &mut State, c: &Chunk) -> Result<usize, Error> {
+    run::<x86::V3, DELTA>(st, c)
+}
+
+/// Copies 16 bytes.
+///
+/// # Safety
+/// Both ranges must be valid.
+#[inline(always)]
+unsafe fn copy16(from: *const u8, to: *mut u8) {
+    // SAFETY: the caller vouches for both; a u128 is read whole, then
+    // written, so overlap is fine.
+    unsafe {
+        to.cast::<u128>()
+            .write_unaligned(from.cast::<u128>().read_unaligned())
+    }
+}
+
+/// Adds the 16 bytes at `base` to those at `from` and writes them to `to`.
+///
+/// # Safety
+/// All three ranges must be valid.
+#[inline(always)]
+unsafe fn add16(from: *const u8, base: *const u8, to: *mut u8) {
+    // SAFETY: the caller vouches for the ranges.
+    unsafe {
+        let a = from.cast::<[u8; 16]>().read_unaligned();
+        let b = base.cast::<[u8; 16]>().read_unaligned();
+        let mut c = [0; 16];
+        for i in 0..16 {
+            c[i] = a[i].wrapping_add(b[i]);
+        }
+        to.cast::<[u8; 16]>().write_unaligned(c);
+    }
+}
+
+/// Runs a chunk's sequences and returns how many literals they used.
+#[inline(always)]
+fn run<K: Kernel, const DELTA: bool>(st: &mut State, c: &Chunk) -> Result<usize, Error> {
+    let mut b = Batch {
+        len: [[0; 2]; BATCH],
+        off: [0; BATCH],
+        big: [0; 2 * BATCH],
+    };
+    let mut at = Cursor {
+        lens_at: 0,
+        offs_at: 0,
+        longs: c.longs,
+        reps: st.reps,
+    };
+    let mut lp = 0;
+    for cmds in c.cmds.chunks(BATCH) {
+        let last = at.reps[0] as usize;
+        K::unpack(cmds, c, &mut at, &mut b)?;
+        // Checking a whole batch at once costs next to nothing, and nearly
+        // all of them pass.
+        let n = cmds.len();
+        let sums = b.sums(n);
+        let room = st.out.len().saturating_sub(SLACK + 16);
+        // Long lengths are in the list, not in the totals. No batch has room
+        // for more than its longest one, so this cannot overflow.
+        let long = b.big[..sums.big].iter().map(|&v| v as usize).max();
+        let long = long.unwrap_or(0) * sums.big;
+        let sure = st.op + sums.total + long <= room
+            && lp + sums.lits + long <= c.fast_lits
+            && sums.nearest > 0
+            && sums.farthest as usize <= st.op
+            && last <= st.op;
+        lp = match (sure, sums.big > 0) {
+            (true, false) => copy_batch::<K, DELTA, true, false>(st, c, &b, n, lp, last),
+            (true, true) => copy_batch::<K, DELTA, true, true>(st, c, &b, n, lp, last),
+            (false, _) => copy_batch::<K, DELTA, false, true>(st, c, &b, n, lp, last),
+        }?;
+    }
+    st.reps = at.reps;
+    if at.lens_at != c.n_lens || at.offs_at != c.n_offs || !at.longs.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    Ok(lp)
+}
+
+/// Runs the first `n` sequences of a batch. `lp` literals are used already
+/// and `last` is the offset before the batch. With `SURE`, the batch was found
+/// to have no long lengths and to stay clear of the ends of all buffers.
+/// Returns the new `lp`.
+#[inline(always)]
+fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
+    st: &mut State,
+    c: &Chunk,
+    b: &Batch,
+    n: usize,
+    mut lp: usize,
+    mut last: usize,
+) -> Result<usize, Error> {
+    // A sequence that ends by here may write SLACK bytes too many.
+    let fast_out = st.out.len().saturating_sub(SLACK + 16);
+    let fast_lits = c.fast_lits;
+    let mut op = st.op;
+    let mut base = st.out.as_mut_ptr();
+    let lits = c.lits.as_ptr();
+    let mut bigs = b.big.iter();
+    for i in 0..n {
+        let [ll, ml] = b.len[i];
+        let (mut ll, mut ml) = (ll as usize, ml as usize);
+        let off = b.off[i] as usize;
+        if LONG && ll.max(ml) == BIG as usize {
+            if ll == BIG as usize {
+                ll = *bigs.next().ok_or(Error::Corrupt)? as usize;
+            }
+            if ml == BIG as usize {
+                ml = *bigs.next().ok_or(Error::Corrupt)? as usize;
+            }
+        }
+        let mid = op + ll;
+        let end = mid + ml;
+        if !SURE && (end > fast_out || lp + ll > fast_lits || (DELTA && op < last)) {
+            st.op = op;
+            let rest = c.lits.get(lp..).ok_or(Error::Corrupt)?;
+            st.careful(rest, ll, ml, off, DELTA, last)?;
+            base = st.out.as_mut_ptr();
+            op = end;
+            lp += ll;
+            last = off;
+            continue;
+        }
+        if !SURE && off.wrapping_sub(1) >= mid {
+            return Err(Error::Corrupt);
+        }
+        // SAFETY: `end + SLACK + 16 <= out.len()`, copies below write at most
+        // 32 bytes past `mid` or `end`, and `off <= mid`. Literal reads end
+        // at most 16 bytes past `fast_lits`, where SLACK bytes are readable.
+        unsafe {
+            let from = lits.add(lp);
+            let to = base.add(op);
+            if DELTA {
+                let back = to.sub(last);
+                if last >= 16 {
+                    let mut i = 0;
+                    loop {
+                        add16(from.add(i), back.add(i), to.add(i));
+                        i += 16;
+                        if i >= ll {
+                            break;
+                        }
+                    }
+                } else {
+                    for i in 0..ll {
+                        *to.add(i) = (*from.add(i)).wrapping_add(*back.add(i));
+                    }
+                }
+            } else {
+                copy16(from, to);
+                if ll > 16 {
+                    let mut i = 16;
+                    loop {
+                        copy16(from.add(i), to.add(i));
+                        i += 16;
+                        if i >= ll {
+                            break;
+                        }
+                    }
+                }
+            }
+            let to = base.add(mid);
+            if off >= 16 {
+                let from = to.sub(off).cast_const();
+                copy16(from, to);
+                copy16(from.add(16), to.add(16));
+                if ml > 32 {
+                    let mut i = 32;
+                    loop {
+                        copy16(from.add(i), to.add(i));
+                        copy16(from.add(i + 16), to.add(i + 16));
+                        i += 32;
+                        if i >= ml {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                K::repeat(to, off, ml);
+            }
+        }
+        op = end;
+        lp += ll;
+        last = off;
+    }
+    st.op = op;
+    Ok(lp)
+}
