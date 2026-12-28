@@ -1,0 +1,107 @@
+//! Proves that warmed-up contexts do not allocate, in either direction, at
+//! any level. Levels 8 and up sort suffixes, which takes working memory that
+//! depends on the data: those compressors are warm once they have seen the
+//! like of it. All others are warm after one block of the full size. The counting allocator is per process, so this has its own
+//! test binary with a single test.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+struct Counting;
+
+// SAFETY: everything is passed on to the system allocator.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        CALLS.fetch_add(1, Relaxed);
+        // SAFETY: as the caller promises.
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: as the caller promises.
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        CALLS.fetch_add(1, Relaxed);
+        // SAFETY: as the caller promises.
+        unsafe { System.alloc_zeroed(l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        CALLS.fetch_add(1, Relaxed);
+        // SAFETY: as the caller promises.
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Pseudo-random bytes.
+fn noise(seed: u32, n: usize) -> Vec<u8> {
+    let mut x = seed;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x >> 24) as u8
+    };
+    (0..n).map(|_| next()).collect()
+}
+
+/// Text, numbers, noise and runs: every kind of section.
+fn sample(seed: u32) -> Vec<u8> {
+    let dice = noise(seed, 60_000);
+    let mut s = Vec::new();
+    for (i, &d) in dice.iter().enumerate() {
+        match d {
+            0..200 => s.extend_from_slice(
+                ["the ", "quick ", "brown ", "fox\n"][d as usize & 3].as_bytes(),
+            ),
+            200..240 => s.extend_from_slice(&(i as u32 * 3).to_le_bytes()),
+            240..255 => s.extend_from_slice(&dice[i..(i + 40).min(dice.len())]),
+            255 => s.extend(std::iter::repeat_n(b'-', 700)),
+        }
+    }
+    s
+}
+
+#[test]
+fn warm_contexts_do_not_allocate() {
+    let warm = sample(1);
+    // Different data of the same size or less, and data that does not shrink.
+    let mut inputs = vec![
+        sample(2),
+        noise(9, 300_000),
+        vec![0; 100_000],
+        b"tiny".to_vec(),
+    ];
+    for s in &mut inputs {
+        s.truncate(warm.len());
+    }
+    let mut frame = Vec::with_capacity(pact::compress_bound(warm.len()));
+    let mut out = vec![0u8; warm.len()];
+    for level in pact::MIN_LEVEL..=pact::MAX_LEVEL {
+        let mut c = pact::Compressor::new(level);
+        let mut d = pact::Decompressor::new();
+        let more = if level < 8 { &[] } else { &inputs[..] };
+        for s in std::iter::once(&warm).chain(more) {
+            frame.clear();
+            c.compress_into(s, &mut frame);
+        }
+        frame.clear();
+        c.compress_into(&warm, &mut frame);
+        d.decompress_to_slice(&frame, &mut out).unwrap();
+        for (i, s) in inputs.iter().enumerate() {
+            frame.clear();
+            let before = CALLS.load(Relaxed);
+            c.compress_into(s, &mut frame);
+            let packed = CALLS.load(Relaxed);
+            let n = d.decompress_to_slice(&frame, &mut out).unwrap();
+            let after = CALLS.load(Relaxed);
+            assert!(out[..n] == s[..], "level {level} input {i}");
+            assert_eq!(packed - before, 0, "compress, level {level} input {i}");
+            assert_eq!(after - packed, 0, "decompress, level {level} input {i}");
+        }
+    }
+}

@@ -2,13 +2,14 @@
 //! in lzbench's column order so results line up with other codecs.
 //!
 //! ```text
-//! pactbench [-levels 1,3,5] [-runs 3] [-T 1] [-b 22] file...
+//! pactbench [-levels 1,3,5] [-runs 3] [-druns 3] [-T 1] [-b 22] file...
 //! ```
 
 use std::time::{Duration, Instant};
 
 fn main() {
     let (mut levels, mut runs, mut threads) = ("1,2,3,4,5,6,7,8,9".to_string(), 3, 1);
+    let mut dec_runs = 0;
     let mut block_log = 0;
     let mut files = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -20,6 +21,12 @@ fn main() {
                     .next()
                     .and_then(|v| v.parse().ok())
                     .expect("-runs needs a number")
+            }
+            "-druns" => {
+                dec_runs = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .expect("-druns needs a number")
             }
             "-T" => {
                 threads = args
@@ -36,6 +43,9 @@ fn main() {
             _ => files.push(a),
         }
     }
+    if dec_runs == 0 {
+        dec_runs = runs;
+    }
     println!(
         "Compressor name,Compression speed,Decompression speed,Original size,Compressed size,Ratio,Filename"
     );
@@ -50,16 +60,34 @@ fn main() {
                 block_log,
                 ..Default::default()
             };
-            let mut enc = Vec::new();
-            let ct = best(runs, || {
-                enc.clear();
-                pact::compress_into(&mut enc, &src, &opt);
-            });
-            let mut out = Vec::with_capacity(src.len());
-            let dt = best(runs, || {
-                out.clear();
-                pact::decompress_into(&mut out, &enc, &opt).expect("decompress");
-            });
+            // Buffers are made and touched before the clock starts, as lzbench
+            // does for the codecs it runs.
+            let mut enc = vec![1; pact::compress_bound(src.len())];
+            let mut out = vec![1; src.len()];
+            let (ct, dt);
+            if threads == 1 {
+                let mut c = pact::Compressor::new(level).checksum(false);
+                if block_log > 0 {
+                    c = c.block_log(block_log);
+                }
+                ct = best(runs, || {
+                    enc.clear();
+                    c.compress_into(&src, &mut enc);
+                });
+                let mut d = pact::Decompressor::new();
+                dt = best(dec_runs, || {
+                    d.decompress_to_slice(&enc, &mut out).expect("decompress");
+                });
+            } else {
+                ct = best(runs, || {
+                    enc.clear();
+                    pact::compress_into(&mut enc, &src, &opt);
+                });
+                dt = best(dec_runs, || {
+                    out.clear();
+                    pact::decompress_into(&mut out, &enc, &opt).expect("decompress");
+                });
+            }
             assert!(out == src, "round trip mismatch");
             let mb = src.len() as f64 / 1e6;
             let name = std::path::Path::new(f)

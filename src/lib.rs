@@ -26,10 +26,9 @@
 //!
 //! A frame is the magic `PACT`, a version byte, a flags byte, the log2 of the
 //! largest block and the u64 content size (or a flag saying it is unknown),
-//! then blocks, then an end byte `0xFF`. Each block is a type byte (0 raw, 1 lz,
-//! 3 bwt), its u32 raw length, its
-//! u32 coded length, the coded bytes and, when flag bit 0 is set, the CRC-32C
-//! of the raw bytes. Blocks are independent, so both directions can run them
+//! then blocks, then an end byte `0xFF`. Each block is a type byte (0 raw, 3 bwt,
+//! 4 lz), its u32 raw length, its u32 coded length, the coded bytes and, when
+//! flag bit 0 is set, the CRC-32C of the raw bytes. Blocks are independent, so both directions can run them
 //! on many threads. See `docs/format.md` for the full layout.
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
@@ -37,10 +36,16 @@
 mod bitio;
 mod bwt;
 mod cm;
-mod fse;
+mod cpu;
 mod huff;
 mod lz;
+mod lzdec;
+mod lzenc;
+mod optimal;
+mod parse;
+mod rows;
 pub mod stream;
+mod suffix;
 #[cfg(test)]
 mod testrng;
 mod varint;
@@ -63,13 +68,13 @@ const VERSION: u8 = 2;
 const FLAG_CHECKSUM: u8 = 1;
 const FLAG_UNKNOWN_SIZE: u8 = 2;
 const BLOCK_RAW: u8 = 0;
-const BLOCK_LZ: u8 = 1;
-/// Type 2 was the first level 10 coder; it is retired and refused.
+/// Types 1 and 2 were the first LZ and level 10 coders; they are retired and
+/// refused.
+const BLOCK_LZ: u8 = 4;
 const BLOCK_BWT: u8 = 3;
 const END_MARK: u8 = 0xFF;
 const HEADER_LEN: usize = 15;
 const BLOCK_HEADER_LEN: usize = 9;
-const DEFAULT_BLOCK_LOG: u32 = 22; // 4 MiB
 const MAX_LEVEL_BLOCK_LOG: u32 = 24; // 16 MiB, the default and cap at level 10
 const MIN_BLOCK_LOG: u32 = 16;
 const MAX_BLOCK_LOG: u32 = 26;
@@ -106,7 +111,9 @@ pub struct Options {
     pub threads: usize,
     /// Add a CRC-32C to every block.
     pub checksum: bool,
-    /// log2 of the block size, 16 to 26; 0 means 22 (4 MiB).
+    /// log2 of the block size, 16 to 26; 0 means the level's own: 4 MiB
+    /// for levels 1 to 4, 8 MiB for 5 and 6, 32 MiB for 9, and 16 MiB for 7, 8
+    /// and 10.
     pub block_log: u32,
     /// The most bytes [`decompress`] will produce; 0 means 1 GiB.
     pub max_output: usize,
@@ -155,14 +162,6 @@ fn level_or_default(level: u32) -> u32 {
         DEFAULT_LEVEL
     } else {
         level.min(MAX_LEVEL)
-    }
-}
-
-fn block_log_or_default(block_log: u32) -> u32 {
-    if block_log == 0 {
-        DEFAULT_BLOCK_LOG
-    } else {
-        block_log.clamp(MIN_BLOCK_LOG, MAX_BLOCK_LOG)
     }
 }
 
@@ -240,7 +239,7 @@ fn parse_block_header(h: &[u8], max_raw: usize) -> Result<(u8, usize, usize), Er
 /// sizes cost nothing.
 #[allow(clippy::large_enum_variant)]
 enum Engine {
-    Lz(lz::Encoder),
+    Lz(lzenc::Encoder),
     Bwt(cm::Encoder),
 }
 
@@ -249,7 +248,7 @@ impl Engine {
         if level >= MAX_LEVEL {
             Engine::Bwt(cm::Encoder::new())
         } else {
-            Engine::Lz(lz::Encoder::new(level))
+            Engine::Lz(lzenc::Encoder::new(level))
         }
     }
 
@@ -265,12 +264,15 @@ impl Engine {
 
 /// The block size a level uses: `block_log` of 0 means its default.
 fn block_log_for(level: u32, block_log: u32) -> u32 {
-    if level < MAX_LEVEL {
-        block_log_or_default(block_log)
-    } else if block_log == 0 {
-        MAX_LEVEL_BLOCK_LOG
+    let (default, max) = if level < MAX_LEVEL {
+        (parse::block_log(level), MAX_BLOCK_LOG)
     } else {
-        block_log.clamp(MIN_BLOCK_LOG, MAX_LEVEL_BLOCK_LOG)
+        (MAX_LEVEL_BLOCK_LOG, MAX_LEVEL_BLOCK_LOG)
+    };
+    if block_log == 0 {
+        default
+    } else {
+        block_log.clamp(MIN_BLOCK_LOG, max)
     }
 }
 
@@ -316,7 +318,8 @@ pub struct Compressor {
 
 impl Compressor {
     /// A compressor for a level from 1 to [`MAX_LEVEL`] (0 for the default),
-    /// with checksums on and 4 MiB blocks (16 MiB at level 10).
+    /// with checksums on and the level's own block size (see
+    /// [`Options::block_log`]).
     pub fn new(level: u32) -> Self {
         let level = level_or_default(level);
         Compressor {
@@ -363,7 +366,7 @@ pub struct Decompressor {
 /// on first use.
 #[derive(Default)]
 struct Dec {
-    lz: lz::Decoder,
+    lz: lzdec::Decoder,
     bwt: Option<Box<cm::Decoder>>,
 }
 
@@ -780,7 +783,9 @@ mod tests {
         let mut frame = compress(&src, &opt);
         assert_eq!(frame[HEADER_LEN], BLOCK_BWT);
         assert!(decompress(&frame, &opt).unwrap() == src);
-        frame[HEADER_LEN] = 2;
-        assert_eq!(decompress(&frame, &opt), Err(Error::Corrupt));
+        for old in [1, 2] {
+            frame[HEADER_LEN] = old;
+            assert_eq!(decompress(&frame, &opt), Err(Error::Corrupt));
+        }
     }
 }

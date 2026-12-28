@@ -709,8 +709,8 @@ impl Decoder {
             return false;
         }
         let mut rows = [0u32; 8];
-        for (r, b) in rows.iter_mut().zip(src[..4 * k].chunks_exact(4)) {
-            *r = u32::from_le_bytes(b.try_into().unwrap());
+        for (r, b) in rows.iter_mut().zip(src[..4 * k].as_chunks().0) {
+            *r = u32::from_le_bytes(*b);
         }
         self.bwt.resize(out.len(), 0);
         let mut c = RansDec {

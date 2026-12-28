@@ -86,18 +86,23 @@ impl Sym for u32 {
     }
 }
 
-/// Asks for the cache line of `s[i]`; does nothing if there is no such item.
+/// Asks for the cache line at `p`, which may be any address.
 #[inline(always)]
-fn prefetch<T>(s: &[T], i: usize) {
+pub(crate) fn ask<T>(p: *const T) {
     #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        // SAFETY: SSE is part of x86-64, a prefetch never faults whatever
-        // the address, and `wrapping_add` may leave the slice.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>(s.as_ptr().wrapping_add(i).cast()) };
+    // SAFETY: a prefetch does not touch memory; any address will do.
+    unsafe {
+        use std::arch::x86_64::*;
+        _mm_prefetch::<_MM_HINT_T0>(p.cast());
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (s, i);
+    let _ = p;
+}
+
+/// Asks for the cache line of `s[i]`; does nothing if there is no such item.
+#[inline(always)]
+pub(crate) fn prefetch<T>(s: &[T], i: usize) {
+    ask(s.as_ptr().wrapping_add(i));
 }
 
 /// How many entries ahead to ask for text.
@@ -255,17 +260,15 @@ struct Level {
     start: Vec<u32>,
     /// A slot in use by a sweep, or a count, for each symbol.
     next: Vec<u32>,
-    /// LMS positions in text order.
-    lms: Vec<u32>,
-    /// At half an LMS position: how far the next one is, then its name.
-    names: Vec<u32>,
-    /// The names that still need sorting, in text order.
-    reduced: Vec<u32>,
+    /// First half: LMS positions in text order. Second: at half an LMS
+    /// position, how far the next one is, then its name.
+    halves: Vec<u32>,
     /// Where each bucket of LMS suffixes starts.
     buckets: Vec<u32>,
     /// The bucket being named.
     group: Vec<Entry>,
-    /// The LMS position of each of those.
+    /// First half: the names that still need sorting, in text order. Second:
+    /// the LMS position of each.
     kept: Vec<u32>,
 }
 
@@ -369,10 +372,18 @@ impl<T: Sym> Namer<'_, T> {
     }
 }
 
+/// The length of [`Level::halves`] for a text of `n` symbols.
+pub(crate) fn half_len(n: usize) -> usize {
+    2 * (n / 2 + 1)
+}
+
 /// Makes `v` at least `n` long and returns its first `n` items, whatever
 /// they hold.
 fn scratch(v: &mut Vec<u32>, n: usize) -> &mut [u32] {
     if v.len() < n {
+        // A little to spare, so that growing with every block ends soon, but
+        // not double.
+        v.reserve_exact(n + v.len() / 8 - v.len());
         v.resize(n, 0);
     }
     &mut v[..n]
@@ -399,7 +410,7 @@ fn sort<T: Sym, G: Goal>(
     let next = scratch(&mut level.next, symbols);
 
     // Count the symbols and list the LMS positions, from the end.
-    let lms = scratch(&mut level.lms, n / 2 + 1);
+    let (lms, names) = scratch(&mut level.halves, half_len(n)).split_at_mut(n / 2 + 1);
     let mut m = lms.len();
     next.fill(0);
     let mut later = s[n - 1];
@@ -428,7 +439,6 @@ fn sort<T: Sym, G: Goal>(
         if m > 1 {
             // Put them in buckets by their first symbols, then order and
             // name each bucket.
-            let names = scratch(&mut level.names, n / 2 + 1);
             for w in lms.windows(2) {
                 names[w[0] as usize / 2] = w[1] - w[0];
             }
@@ -471,8 +481,7 @@ fn sort<T: Sym, G: Goal>(
             // Those that share a name are told apart by the names after
             // them, up to the first that is unique. So only they and that
             // one need sorting, as a smaller string made of names.
-            let reduced = scratch(&mut level.reduced, m);
-            let kept = scratch(&mut level.kept, m);
+            let (reduced, kept) = scratch(&mut level.kept, 2 * m).split_at_mut(m);
             let (mut k, mut before) = (0, 0);
             for &p in lms {
                 let name = names[p as usize / 2];
@@ -535,6 +544,29 @@ fn sort<T: Sym, G: Goal>(
     levels[depth] = level;
 }
 
+/// Sorts the suffixes of blocks, keeping its working memory between them.
+#[derive(Default)]
+pub(crate) struct Sorter(Vec<Level>);
+
+impl Sorter {
+    /// Writes the positions of the suffixes of `s` to `sa`, smallest suffix
+    /// first. A suffix sorts before the longer ones it prefixes. Works in the
+    /// memory of `a` and `b` and leaves anything there; it does not grow them
+    /// if they hold [`half_len`] of the length of `s`, and that length.
+    pub(crate) fn run(&mut self, s: &[u8], sa: &mut [u32], a: &mut Vec<u32>, b: &mut Vec<u32>) {
+        if self.0.is_empty() {
+            self.0.push(Level::default());
+        }
+        let mut lend = |levels: &mut Vec<Level>| {
+            std::mem::swap(&mut levels[0].halves, a);
+            std::mem::swap(&mut levels[0].kept, b);
+        };
+        lend(&mut self.0);
+        sort(s, 256, sa, &mut self.0, 0, &mut Suffixes);
+        lend(&mut self.0);
+    }
+}
+
 /// Largest block the transform takes: row numbers must fit in 24 bits.
 pub(crate) const MAX_BLOCK: usize = (1 << 24) - 2;
 
@@ -588,8 +620,7 @@ impl Forward {
 /// make every step wait for the one before.
 fn histogram(b: &[u8]) -> [u32; 256] {
     let mut h = [[0u32; 256]; 4];
-    let quads = b.chunks_exact(4);
-    let rest = quads.remainder();
+    let (quads, rest) = b.as_chunks::<4>();
     for q in quads {
         for (h, &c) in h.iter_mut().zip(q) {
             h[c as usize] += 1;
