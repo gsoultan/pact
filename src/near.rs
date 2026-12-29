@@ -16,9 +16,13 @@ use crate::{huff, varint};
 
 /// The table has `1 << LOG` entries.
 const LOG: u32 = 14;
-/// How far before the end of the input the fast search stops, because it
+/// Inputs of up to `SHORT` bytes use only `1 << SHORT_LOG` of them. Clearing
+/// all would take longer than the rest.
+const SHORT_LOG: u32 = 11;
+const SHORT: usize = 1 << 12;
+/// The fast search stops this far before the end of the input, because it
 /// reads past the position it is at.
-const PAST: usize = 128;
+const PAST: usize = 72;
 /// The base moves when positions reach this. Those that are looked at from
 /// just below it still fit 16 bits.
 const LIMIT: isize = (1 << 16) - PAST as isize;
@@ -46,8 +50,8 @@ const ML: usize = ML_MORE as usize + MIN_MATCH;
 /// Hashes seven bytes and a bit of the next. With fewer there would be more
 /// matches, but short ones that save little and take as long as any.
 #[inline(always)]
-fn hash(v: u64) -> usize {
-    (v.wrapping_mul(0x9E37_79B1_85EB_CA87 << 7) >> (64 - LOG)) as usize
+fn hash<const BITS: u32>(v: u64) -> usize {
+    (v.wrapping_mul(0x9E37_79B1_85EB_CA87 << 7) >> (64 - BITS)) as usize
 }
 
 /// The last position with each hash. Aligned because moving the base goes
@@ -123,11 +127,15 @@ impl Encoder {
     /// Appends the coded block for `src` to `dst`. Returns false, leaving
     /// `dst` as it was, if the block does not shrink.
     pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
-        match self.fast_x86 {
+        match (self.fast_x86, src.len() <= SHORT) {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
-            true => unsafe { self.encode_x86(dst, src) },
-            _ => self.encode_any::<Plain>(dst, src),
+            (true, true) => unsafe { self.encode_x86::<SHORT_LOG>(dst, src) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            (true, false) => unsafe { self.encode_x86::<LOG>(dst, src) },
+            (_, true) => self.encode_any::<Plain, SHORT_LOG>(dst, src),
+            (_, false) => self.encode_any::<Plain, LOG>(dst, src),
         }
     }
 
@@ -137,16 +145,17 @@ impl Encoder {
     /// The CPU must have AVX2, BMI1, BMI2 and LZCNT.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-    unsafe fn encode_x86(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
-        self.encode_any::<x86::V3>(dst, src)
+    unsafe fn encode_x86<const BITS: u32>(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+        self.encode_any::<x86::V3, BITS>(dst, src)
     }
 
+    /// The coder, for a table of `1 << BITS` entries.
     #[inline(always)]
-    fn encode_any<K: Kernel>(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+    fn encode_any<K: Kernel, const BITS: u32>(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
         if src.len() < 64 {
             return false;
         }
-        self.table.0.fill(FIRST as u16 - 1);
+        self.table.0[..1 << BITS].fill(FIRST as u16 - 1);
         let mut at = Place {
             base: 0,
             pos: FIRST,
@@ -163,9 +172,9 @@ impl Encoder {
             let mut end = (chunk + STOP).min(src.len());
             let (last, second) = (at.last, at.second);
             self.chunk.clear();
-            self.search::<K>(src, &mut at, end.min(src.len().saturating_sub(PAST)));
+            self.search::<K, BITS>(src, &mut at, end.min(src.len().saturating_sub(PAST)));
             if end == src.len() {
-                self.search_end(src, &mut at);
+                self.search_end::<BITS>(src, &mut at);
             }
             let from = (at.base as isize + at.from) as usize;
             // The last match may have gone past the end.
@@ -198,7 +207,7 @@ impl Encoder {
     /// Finds matches from `at` on until input position `end`, which must be
     /// at least [`PAST`] before the end of the input, or 0.
     #[inline(always)]
-    fn search<K: Kernel>(&mut self, src: &[u8], at: &mut Place, end: usize) {
+    fn search<K: Kernel, const BITS: u32>(&mut self, src: &[u8], at: &mut Place, end: usize) {
         assert!(end == 0 || end + PAST <= src.len());
         let (t, c) = (&mut self.table.0, &mut self.chunk);
         let mut out = Out {
@@ -227,10 +236,11 @@ impl Encoder {
                 break;
             }
             let text = Text::new(src, base);
-            // SAFETY: a round starts at least PAST bytes before the end of the
-            // input. It looks at up to 28 positions more, compares up to 36
-            // bytes there, and reads eight at the end of the match. Longer
-            // matches are left to `more`, which stops eight bytes early.
+            // SAFETY: a round starts more than PAST bytes before the end of
+            // the input. It looks at up to 26 positions after that, compares
+            // up to 36 bytes there, and reads up to eight more from where the
+            // match ends: 70 in all. Longer matches are left to `more`, which
+            // stops eight bytes early.
             //
             // Table entries and recent offsets lead to earlier positions, and
             // to ones with eight bytes in front of them. For entries this is
@@ -255,9 +265,10 @@ impl Encoder {
                     let (cand, mut n, whole) = 'found: {
                         while pos < stop {
                             let v = text.u64(pos);
-                            let e = &mut t[hash(v)];
+                            let e = &mut t[hash::<BITS>(v)];
                             let cand = *e as isize;
                             *e = pos as u16;
+                            debug_assert!(cand < pos && pos < 1 << 16);
                             if text.u32(cand) == v as u32 {
                                 let same = text.same::<K>(pos + 4, cand + 4);
                                 let n = 4 + same.trailing_ones();
@@ -315,8 +326,8 @@ impl Encoder {
                     let found = pos;
                     pos += n as isize;
                     from = pos;
-                    t[hash(text.u64(pos - 2))] = (pos - 2) as u16;
-                    t[hash(text.u64(found + 2))] = (found + 2) as u16;
+                    t[hash::<BITS>(text.u64(pos - 2))] = (pos - 2) as u16;
+                    t[hash::<BITS>(text.u64(found + 2))] = (found + 2) as u16;
                     // Text often goes on at the offset before.
                     if text.u32(pos) == text.u32(pos + second) && pos < limit {
                         unlikely();
@@ -330,7 +341,7 @@ impl Encoder {
                         if n >= ML + LONG as usize {
                             *out.lens.sub(1) = long(&mut c.longs, n - ML);
                         }
-                        t[hash(text.u64(pos))] = pos as u16;
+                        t[hash::<BITS>(text.u64(pos))] = pos as u16;
                         pos += n as isize;
                         from = pos;
                         (last, second) = (second, last);
@@ -359,12 +370,13 @@ impl Encoder {
     /// Finds the last matches, where [`search`](Self::search) has no room.
     /// Every step is checked.
     #[inline(never)]
-    fn search_end(&mut self, src: &[u8], at: &mut Place) {
+    fn search_end<const BITS: u32>(&mut self, src: &[u8], at: &mut Place) {
         let text = Bytes(src);
         let mut pos = at.base + at.pos as usize;
         let mut from = (at.base as isize + at.from) as usize;
         while let Some(v) = src.get(pos..pos + 8) {
-            let e = &mut self.table.0[hash(u64::from_le_bytes(v.try_into().unwrap()))];
+            let h = hash::<BITS>(u64::from_le_bytes(v.try_into().unwrap()));
+            let e = &mut self.table.0[h];
             let cand = at.base + *e as usize;
             // This still fits: the search went on until PAST bytes before the
             // end and left off below LIMIT.
@@ -761,7 +773,7 @@ mod tests {
     fn short_inputs() {
         let mut r = Rng::new(1);
         let mut c = Check::new();
-        for n in 0..3 * PAST {
+        for n in (0..5 * PAST).chain(SHORT - 2..SHORT + 3) {
             for period in [1, 2, 3, 4, 5, 8, 9, 31, 32, 33, 64, 100] {
                 let word = noise(&mut r, period);
                 let src: Vec<u8> = word.iter().cycle().take(n).copied().collect();
@@ -771,6 +783,29 @@ mod tests {
             for symbols in [2, 4, 16] {
                 let src: Vec<u8> = (0..n).map(|_| r.below(symbols) as u8).collect();
                 c.run(&src);
+            }
+        }
+    }
+
+    /// Matches in the places and of the lengths that take the fast search
+    /// closest to the end of the input.
+    #[test]
+    fn matches_near_the_end() {
+        let mut r = Rng::new(8);
+        let mut c = Check::new();
+        let (x, w) = (noise(&mut r, 8), noise(&mut r, 48));
+        for gap in [0, 1, 2, 24, 25, 26, 27, 28, 29] {
+            for n in [4, 7, 8, 28, 31, 32, 35, 36, 37, 48] {
+                for after in 0..PAST + 4 {
+                    let (a, b) = (noise(&mut r, gap), noise(&mut r, gap));
+                    let after = noise(&mut r, after);
+                    // The second `x` is a match, so the search starts anew
+                    // right after it. The next is at the same offset or not.
+                    for first in [[&x[..], &a, &w], [&w[..], &a, &x]] {
+                        let src = [&first.concat(), &x, &b, &w[..n], &after].concat();
+                        c.run(&src);
+                    }
+                }
             }
         }
     }
@@ -903,14 +938,16 @@ mod tests {
         }
     }
 
-    /// What was coded before makes no difference.
+    /// What was coded before makes no difference, whichever part of the table
+    /// it used.
     #[test]
     fn history_does_not_matter() {
         let mut r = Rng::new(7);
-        let inputs: Vec<Vec<u8>> = (0..12)
+        let inputs: Vec<Vec<u8>> = (0..24)
             .map(|i| {
                 let symbols = 2 + i % 5;
-                let n = r.below(200_000) as usize;
+                let most = [200_000, SHORT as u32][i as usize % 2];
+                let n = r.below(most) as usize;
                 (0..n).map(|_| r.below(symbols) as u8).collect()
             })
             .collect();
