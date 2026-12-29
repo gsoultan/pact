@@ -335,12 +335,14 @@ impl State<'_> {
         } else {
             self.out[self.op..mid].copy_from_slice(lits);
         }
-        if off >= ml {
-            self.out.copy_within(mid - off..mid - off + ml, mid);
-        } else {
-            for i in mid..end {
-                self.out[i] = self.out[i - off];
-            }
+        // What is there from `from` on repeats, so each copy can take all of it
+        // and doubles it. A run may go on for the whole block.
+        let from = mid - off;
+        let mut at = mid;
+        while at < end {
+            let n = (at - from).min(end - at);
+            self.out.copy_within(from..from + n, at);
+            at += n;
         }
         self.op = end;
         Ok(())
