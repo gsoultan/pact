@@ -14,7 +14,7 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    /// An encoder for a level from 1 to [`parse::MAX_LEVEL`]; others are
+    /// An encoder for a level from 2 to [`parse::MAX_LEVEL`]; others are
     /// clamped.
     pub(crate) fn new(level: u32) -> Self {
         Encoder {
@@ -81,8 +81,6 @@ pub(crate) struct Style {
     pub(crate) min_gain: u32,
     /// Try delta literals.
     pub(crate) delta: bool,
-    /// Code nothing: every section is raw, and all offsets fit 16 bits.
-    pub(crate) raw: bool,
 }
 
 /// The chunk being gathered. Its buffers never grow.
@@ -201,9 +199,6 @@ impl Chunks {
         if self.n_lits + self.n_seqs == 0 {
             return;
         }
-        if self.style.raw {
-            return self.write_raw(dst);
-        }
         let lits = &self.lits[..self.n_lits];
         let gain = self.style.min_gain;
         let mut flags = 0;
@@ -246,30 +241,6 @@ impl Chunks {
         varint::put(dst, self.bits.len() as u64);
         dst.extend_from_slice(&self.bits);
         dst.extend_from_slice(&self.longs);
-        self.clear();
-    }
-
-    /// Writes the chunk with nothing coded.
-    #[inline(always)]
-    fn write_raw(&mut self, dst: &mut Vec<u8>) {
-        dst.push(FLAG_NEAR);
-        varint::put(dst, self.n_lits as u64);
-        varint::put(dst, self.n_seqs as u64);
-        huff::raw(dst, &self.lits[..self.n_lits]);
-        if self.n_seqs > 0 {
-            varint::put(dst, self.n_offs as u64);
-            varint::put(dst, self.n_lens as u64);
-            varint::put(dst, self.longs.len() as u64);
-            huff::raw(dst, &self.cmds[..self.n_seqs]);
-            huff::raw(dst, &self.lens[..self.n_lens]);
-            let offs = &self.offs[..self.n_offs];
-            let at = dst.len();
-            dst.resize(at + 2 * offs.len(), 0);
-            for (d, &o) in dst[at..].as_chunks_mut::<2>().0.iter_mut().zip(offs) {
-                *d = (o as u16).to_le_bytes();
-            }
-            dst.extend_from_slice(&self.longs);
-        }
         self.clear();
     }
 }

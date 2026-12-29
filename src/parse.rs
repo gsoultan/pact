@@ -1,4 +1,4 @@
-//! Match finders and parsers for the LZ engine, one style per level.
+//! Match finders and parsers for the LZ engine, one style per level from 2 on.
 
 use crate::lz::CHUNK;
 use crate::lzenc::{Sink, Style};
@@ -8,10 +8,8 @@ use crate::rows::Rows;
 /// How a level looks for matches.
 #[derive(Clone, Copy)]
 enum Plan {
-    /// Greedy, a table of `1 << log` positions, offsets below 64 KiB. One
-    /// more byte is skipped at a time for every `skip` without a match.
-    Near { log: u32, skip: usize },
-    /// The same at any offset.
+    /// Greedy, a table of `1 << log` positions. One more byte is skipped at a
+    /// time for every `skip` without a match.
     Fast { log: u32, skip: usize },
     /// Greedy with two tables: 8-byte hashes for long matches and 5-byte ones
     /// for short.
@@ -22,13 +20,14 @@ enum Plan {
     Optimal { passes: u32, thorough: bool },
 }
 
-/// The strongest level of this engine.
+/// The weakest and strongest level planned here. Level 1 has an encoder of
+/// its own, `near`.
+const MIN_LEVEL: u32 = 2;
 pub(crate) const MAX_LEVEL: u32 = 9;
 
 /// Each level's plan and default block size, as a power of two.
 #[rustfmt::skip]
-const PLANS: [(Plan, u32); MAX_LEVEL as usize] = [
-    (Plan::Near { log: 14, skip: 32 }, 22),
+const PLANS: [(Plan, u32); (MAX_LEVEL - MIN_LEVEL + 1) as usize] = [
     (Plan::Fast { log: 16, skip: 64 }, 22),
     (Plan::Double { long: 17, short: 16 }, 22),
     (Plan::Lazy { ways: 4, log: 16, lazy: 1 }, 22),
@@ -39,9 +38,14 @@ const PLANS: [(Plan, u32); MAX_LEVEL as usize] = [
     (Plan::Optimal { passes: 2, thorough: true }, 25),
 ];
 
-/// The block size a level uses unless told otherwise, as a power of two.
+fn plan(level: u32) -> (Plan, u32) {
+    PLANS[(level.clamp(MIN_LEVEL, MAX_LEVEL) - MIN_LEVEL) as usize]
+}
+
+/// The block size a level uses unless told otherwise, as a power of two. The
+/// levels below these have the same as the first.
 pub(crate) fn block_log(level: u32) -> u32 {
-    PLANS[level.clamp(1, MAX_LEVEL) as usize - 1].1
+    plan(level).1
 }
 
 /// How a level writes its chunks.
@@ -50,13 +54,11 @@ pub(crate) fn style(level: u32) -> Style {
         chunk: CHUNK,
         min_gain: 6,
         delta: level >= 3,
-        raw: level == 1,
     }
 }
 
 pub(crate) struct Parser {
     plan: Plan,
-    near: Vec<u16>,
     long: Vec<u32>,
     short: Vec<u32>,
     rows: Rows,
@@ -240,8 +242,7 @@ fn fresh(t: &mut Vec<u32>, log: u32, len: usize) -> (u32, Table<'_>) {
 impl Parser {
     pub(crate) fn new(level: u32) -> Self {
         Parser {
-            plan: PLANS[level.clamp(1, MAX_LEVEL) as usize - 1].0,
-            near: Vec::new(),
+            plan: plan(level).0,
             long: Vec::new(),
             short: Vec::new(),
             rows: Rows::default(),
@@ -255,7 +256,6 @@ impl Parser {
             return;
         }
         match self.plan {
-            Plan::Near { log, skip } => self.near(out, log, skip),
             Plan::Fast { log, skip } => self.fast(out, log, skip),
             Plan::Double { long, short } => self.double(out, long, short),
             Plan::Lazy { ways, log, lazy } => match ways {
@@ -278,22 +278,6 @@ impl Parser {
             let h = hash::<8, true>(v, log);
             let e = t.swap(h, i);
             std::hint::select_unpredictable(e.found(), i.wrapping_sub(e.pos()), 0)
-        });
-    }
-
-    /// The same with offsets below 65536 only, which lets the table be small
-    /// enough for the first-level cache.
-    #[inline(always)]
-    fn near(&mut self, out: &mut Sink, log: u32, skip: usize) {
-        self.near.clear();
-        self.near.resize(1 << log, 0);
-        let t = &mut self.near[..];
-        greedy(out, skip, |i, v| {
-            let h = hash::<7, false>(v, log).slot;
-            debug_assert!(h < t.len());
-            // SAFETY: every hash has `log` bits.
-            let e = unsafe { t.get_unchecked_mut(h) };
-            (i as u16).wrapping_sub(std::mem::replace(e, i as u16)) as usize
         });
     }
 

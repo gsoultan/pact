@@ -41,6 +41,7 @@ mod huff;
 mod lz;
 mod lzdec;
 mod lzenc;
+mod near;
 mod optimal;
 mod parse;
 mod rows;
@@ -239,16 +240,27 @@ fn parse_block_header(h: &[u8], max_raw: usize) -> Result<(u8, usize, usize), Er
 /// sizes cost nothing.
 #[allow(clippy::large_enum_variant)]
 enum Engine {
+    Near(near::Encoder),
     Lz(lzenc::Encoder),
     Bwt(cm::Encoder),
 }
 
 impl Engine {
     fn new(level: u32) -> Self {
-        if level >= MAX_LEVEL {
-            Engine::Bwt(cm::Encoder::new())
-        } else {
-            Engine::Lz(lzenc::Encoder::new(level))
+        match level {
+            ..=1 => Engine::Near(near::Encoder::new()),
+            2..MAX_LEVEL => Engine::Lz(lzenc::Encoder::new(level)),
+            _ => Engine::Bwt(cm::Encoder::new()),
+        }
+    }
+
+    /// The same without the code for newer CPUs, for levels that have any.
+    #[cfg(test)]
+    fn plain(self) -> Self {
+        match self {
+            Engine::Near(e) => Engine::Near(e.plain()),
+            Engine::Lz(e) => Engine::Lz(e.plain()),
+            bwt => bwt,
         }
     }
 
@@ -256,6 +268,7 @@ impl Engine {
     /// if it would not shrink.
     fn encode(&mut self, dst: &mut Vec<u8>, raw: &[u8]) -> Option<u8> {
         match self {
+            Engine::Near(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
             Engine::Lz(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
             Engine::Bwt(e) => e.encode(dst, raw).then_some(BLOCK_BWT),
         }

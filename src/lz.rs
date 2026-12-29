@@ -1,5 +1,5 @@
-//! The format shared by the encoder (`lzenc`) and decoder (`lzdec`) of
-//! pact's LZ engine, levels 1 to 9.
+//! The format shared by the encoders (`near` for level 1, `lzenc` for the
+//! others) and the decoder (`lzdec`) of pact's LZ engine, levels 1 to 9.
 //!
 //! A block is a list of chunks of about 256 KiB. Matches may reach back to the
 //! start of the block. A chunk is a list of sequences: copy `ll` literals,
@@ -149,8 +149,8 @@ pub(crate) fn command(ll: u32, ml: u32, kind: u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Engine;
     use crate::lzdec::Decoder;
-    use crate::lzenc::Encoder;
     use crate::parse::MAX_LEVEL;
     use crate::testrng::Rng;
 
@@ -217,12 +217,12 @@ mod tests {
     fn round_trips_every_level() {
         let mut decoders = [Decoder::default(), Decoder::default().plain()];
         for level in 1..=MAX_LEVEL {
-            let mut e = Encoder::new(level);
-            let mut plain = Encoder::new(level).plain();
+            let mut e = Engine::new(level);
+            let mut plain = Engine::new(level).plain();
             for (i, src) in corpus().iter().enumerate() {
                 let (mut enc, mut same) = (b"x".to_vec(), Vec::new());
-                let shrank = e.encode(&mut enc, src);
-                assert_eq!(plain.encode(&mut same, src), shrank);
+                let shrank = e.encode(&mut enc, src).is_some();
+                assert_eq!(plain.encode(&mut same, src).is_some(), shrank);
                 assert_eq!(enc[1..], same, "level {level} case {i}");
                 assert_eq!(enc.len() > 1, shrank);
                 if !shrank {
@@ -247,7 +247,7 @@ mod tests {
     fn random_round_trips() {
         let mut r = Rng::new(13);
         let mut d = Decoder::default();
-        let mut encoders: Vec<_> = (1..=MAX_LEVEL).map(Encoder::new).collect();
+        let mut encoders: Vec<_> = (1..=MAX_LEVEL).map(Engine::new).collect();
         for case in 0..3000 {
             let n = r.below(5000) as usize;
             let alpha = 1 + r.below(8);
@@ -258,7 +258,7 @@ mod tests {
             }
             let mut enc = Vec::new();
             let e = &mut encoders[case % MAX_LEVEL as usize];
-            if !e.encode(&mut enc, &src) {
+            if e.encode(&mut enc, &src).is_none() {
                 continue;
             }
             let mut out = vec![0; n];
@@ -274,11 +274,11 @@ mod tests {
         let (mut d, mut plain) = (Decoder::default(), Decoder::default().plain());
         let mut seeds = Vec::new();
         for level in [1, 2, 3, 5, 8] {
-            let mut e = Encoder::new(level);
+            let mut e = Engine::new(level);
             for src in &corpus()[3..] {
                 let src = &src[..src.len().min(20_000)];
                 let mut enc = Vec::new();
-                if e.encode(&mut enc, src) {
+                if e.encode(&mut enc, src).is_some() {
                     seeds.push((enc, src.len()));
                 }
             }

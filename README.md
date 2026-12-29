@@ -123,12 +123,12 @@ sends 34 times fewer bytes than zstd -3 on the same frames. See its README.
   unpacks 256 commands into lengths and offsets without a branch on any of
   them, four at a time with AVX2 and BMI2, then checks their sums once, then
   copies.
-- **Finding matches** (`src/parse.rs`, `src/rows.rs`, `src/suffix.rs`,
-  `src/optimal.rs`):
+- **Finding matches** (`src/near.rs`, `src/parse.rs`, `src/rows.rs`,
+  `src/suffix.rs`, `src/optimal.rs`):
 
   | Level | Method | Table |
   |---|---|---:|
-  | 1 | one candidate per position, offsets under 64 KiB, nothing entropy coded | 32 KB |
+  | 1 | an encoder of its own: one candidate per position, offsets under 64 KiB, the last offset tried at 29 positions at once, nothing entropy coded | 32 KB |
   | 2 | one candidate per position | 256 KB |
   | 3 | a long and a short candidate per position | 768 KB |
   | 4 to 7 | rows of 4, 8, 16 and 32 recent positions with the same hash, compared at once by a tag kept beside each | 1, 4, 4 and 8 MB |
