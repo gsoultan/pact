@@ -748,7 +748,7 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
         }
         // SAFETY: `end + SLACK + 16 <= out.len()`, copies below write at most
         // 32 bytes past `mid` or `end`, and `off <= mid`. Literal reads end
-        // at most 16 bytes past `fast_lits`, where SLACK bytes are readable.
+        // at most SLACK bytes past `fast_lits`, and those are readable.
         unsafe {
             let from = lits.add(lp);
             let to = base.add(op);
@@ -769,12 +769,13 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
                     }
                 }
             } else {
-                copy16(from, to);
-                if ll > 16 {
-                    let mut i = 16;
+                // More than 16 are common enough to be hard to foresee.
+                copy32(from, to);
+                if ll > 32 {
+                    let mut i = 32;
                     loop {
-                        copy16(from.add(i), to.add(i));
-                        i += 16;
+                        copy32(from.add(i), to.add(i));
+                        i += 32;
                         if i >= ll {
                             break;
                         }

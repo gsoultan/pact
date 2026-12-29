@@ -431,19 +431,6 @@ fn long(longs: &mut Vec<u8>, n: usize) -> u8 {
     b
 }
 
-/// Copies 32 bytes.
-///
-/// # Safety
-/// Both ranges must be valid.
-#[inline(always)]
-unsafe fn copy32(from: *const u8, to: *mut u8) {
-    // SAFETY: the caller vouches for both.
-    unsafe {
-        let v = from.cast::<[u8; 32]>().read_unaligned();
-        to.cast::<[u8; 32]>().write_unaligned(v);
-    }
-}
-
 /// The input, read without bounds checks. Positions count from the base.
 #[derive(Clone, Copy)]
 struct Text<'a> {

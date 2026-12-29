@@ -146,6 +146,19 @@ pub(crate) fn command(ll: u32, ml: u32, kind: u32) -> u8 {
     (ll.min(LL_MORE) | (ml - MIN_MATCH as u32).min(ML_MORE) << 2 | kind << 6) as u8
 }
 
+/// Copies 32 bytes.
+///
+/// # Safety
+/// Both ranges must be valid.
+#[inline(always)]
+pub(crate) unsafe fn copy32(from: *const u8, to: *mut u8) {
+    // SAFETY: the caller vouches for both.
+    unsafe {
+        let v = from.cast::<[u8; 32]>().read_unaligned();
+        to.cast::<[u8; 32]>().write_unaligned(v);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
