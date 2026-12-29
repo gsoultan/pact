@@ -44,7 +44,8 @@ struct Chunk<'a> {
     n_offs: usize,
     longs: &'a [u8],
     lits: &'a [u8],
-    /// Short copies may start in `lits` before here and end past it.
+    /// Literals that end by here can be taken with short copies: [`SLACK`]
+    /// more bytes are readable.
     fast_lits: usize,
 }
 
@@ -165,9 +166,15 @@ impl Decoder {
             return Err(Error::Corrupt);
         }
         let [lit_code, cmd_code, len_code, off_code] = &mut self.codes;
-        // Raw literals are used in place.
-        let (lits, after) = match lit_code.decode_or_borrow(&mut self.lits, n_lits, src, &mut p)? {
-            Some(raw) => (raw, src.len() - p),
+        let raw = lit_code.decode_or_borrow(&mut self.lits, n_lits, src, &mut p)?;
+        let (lits, after) = match raw {
+            // Raw literals are used in place.
+            Some(raw) if n_lits + src.len() - p >= SLACK => (raw, src.len() - p),
+            // Even a copy of none would read past the end of the input.
+            Some(raw) => {
+                self.lits[..n_lits].copy_from_slice(raw);
+                (&self.lits[..n_lits], SLACK)
+            }
             None => (&self.lits[..n_lits], SLACK),
         };
         let delta = flags & FLAG_DELTA != 0;
@@ -175,11 +182,7 @@ impl Decoder {
             st.last_literals(lits, delta)?;
             return Ok(p);
         }
-        let fast_lits = if after >= SLACK {
-            n_lits
-        } else {
-            n_lits.saturating_sub(SLACK)
-        };
+        let fast_lits = n_lits.min(n_lits + after - SLACK);
 
         let n_offs = number(&mut p, n_seqs)?;
         let n_lens = number(&mut p, 2 * n_seqs)?;

@@ -150,6 +150,7 @@ pub(crate) fn command(ll: u32, ml: u32, kind: u32) -> u8 {
 mod tests {
     use super::*;
     use crate::Engine;
+    use crate::huff;
     use crate::lzdec::Decoder;
     use crate::parse::MAX_LEVEL;
     use crate::testrng::Rng;
@@ -299,6 +300,39 @@ mod tests {
             let result = d.decode(&mut a, &src);
             assert_eq!(result, plain.decode(&mut b, &src));
             assert!(result.is_err() || a == b);
+        }
+    }
+
+    /// A chunk at the end of a block with few literals and few bytes after
+    /// them. Copies must not read past the end, not even copies of nothing.
+    /// Debug builds and sanitizers check that.
+    #[test]
+    fn few_literals_at_the_end() {
+        let mut decoders = [Decoder::default(), Decoder::default().plain()];
+        for n in 0..40 {
+            for ll in 0..3.min(n + 1) {
+                let mut src = vec![FLAG_NEAR, 100, 0];
+                huff::raw(&mut src, &[200; 100]);
+                // Two matches at the offset that blocks start with, 1.
+                src.extend([FLAG_NEAR, n, 2]);
+                let lits: Vec<u8> = (0..n).collect();
+                huff::raw(&mut src, &lits);
+                // No new offsets, one length byte and no long lengths.
+                src.extend([0, 1, 0]);
+                huff::raw(&mut src, &[command(ll as u32, 17, 0), command(0, 218, 0)]);
+                huff::raw(&mut src, &[218 - 18]);
+                let src = src.into_boxed_slice();
+
+                let (used, rest) = lits.split_at(ll as usize);
+                let mut want = [&[200; 100], used].concat();
+                want.resize(want.len() + 17 + 218, *want.last().unwrap());
+                want.extend_from_slice(rest);
+                for d in &mut decoders {
+                    let mut out = vec![0; want.len()];
+                    d.decode(&mut out, &src).expect("valid");
+                    assert!(out == want, "{n} {ll}");
+                }
+            }
         }
     }
 
