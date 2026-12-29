@@ -19,7 +19,7 @@ change before v1.0.
 
 | Field    | Size | Meaning                                            |
 |----------|------|----------------------------------------------------|
-| type     | 1    | `0` raw, `1` lz, `3` bwt (`2` is retired)          |
+| type     | 1    | `0` raw, `3` bwt, `4` lz (`1` and `2` are retired and refused) |
 | raw len  | 4    | bytes this block expands to, at most 1<<blocklog   |
 | body len | 4    | bytes of body; equals raw len for a raw block, and is less than raw len for an lz or bwt block |
 | body     | ...  | raw bytes, an lz body or a bwt body                |
@@ -35,75 +35,116 @@ raw lengths. Any block may be shorter than `1 << blocklog`, so a streaming
 encoder can end a block early to flush what it has. A decoder may stop
 reading at the end byte, so frames can be sent back to back on one stream.
 
-## Bit streams
-
-Every bit stream is backward. The writer appends bits LSB-first, last item
-first, then a single 1 bit as an end mark, then zero padding to a byte. The
-reader finds the highest set bit of the last byte and reads bits downward
-from just below it. A read of `n` bits returns them as an integer whose most
-significant bit is the highest-positioned bit. A stream is valid only if the
-reader ends exactly at bit 0.
-
 ## lz body
 
+An lz body is a list of chunks that ends with the body. A chunk is a list of
+sequences: copy `ll` literals, then `ml` bytes from `off` bytes back. After its
+last sequence, the literals left in the chunk are copied. A match may reach
+back to the start of the block and may overlap what it writes.
+
 ```
-varint  literal count
-varint  sequence count
-literal section
-if sequence count > 0:
-    table header  literal-length codes
-    table header  match-length codes
-    table header  offset codes
-    u32           sequence stream length
-    bytes         sequence stream
+u8       flags: bit 0 literals are deltas, bit 1 offsets are plain u16;
+         other bits must be 0
+varint   literals, at most 2^18
+varint   sequences, at most 2^16; not 0 when there are no literals either
+section  literals
+if sequences > 0:
+    varint   new offsets, at most one a sequence
+    varint   length bytes, at most two a sequence
+    varint   long length bytes, at most eight a sequence
+    section  commands, one byte a sequence
+    section  length bytes
+    offsets  see below
+    bytes    long length bytes
 ```
 
-Each sequence copies `litLen` literals, then `matchLen` bytes from `offset`
-bytes back. After the last sequence the remaining literals are copied.
+The encoder ends a chunk after about 256 KiB of raw data; a decoder must not
+rely on that.
 
-Values are sent as a code plus extra bits. A value below 16 is its own code
-with no extra bits. Otherwise, with `hb` the index of the top set bit,
-`code = 16 + (hb-4)*2 + bit(hb-1)`, followed by the low `hb-1` bits.
+### Commands and lengths
 
-- Literal length: the value is the length.
-- Match length: the value is `matchLen - 4`.
-- Offset: 1, 2 and 3 name the first, second and third most recent offsets;
-  larger values are `offset + 3`. Repeats start as 1, 4, 8 in each block.
-  Using repeat 2 swaps the first two; repeat 3 moves the third to the front;
-  a new offset is pushed to the front.
+| Bits | Field        | Meaning                                              |
+|------|--------------|------------------------------------------------------|
+| 0-1  | literals     | 0 to 2: the count; 3: 3 plus a length byte           |
+| 2-5  | match length | 0 to 14: the length less 3; 15: 18 plus a length byte |
+| 6-7  | offset       | 0, 1, 2: the last, second and third most recent offset; 3: the next new offset |
 
-## Literal section
+The offset a sequence uses moves to the front of the recent list and the ones
+that were ahead of it move back by one; a new offset pushes the third out. The
+list starts as 1, 4, 8 in each block and carries over from chunk to chunk.
 
-| Mode    | Byte | Contents                                               |
-|---------|------|--------------------------------------------------------|
-| raw     | 0    | the literals as bytes                                  |
-| rle     | 1    | one byte, repeated for the whole count                 |
-| huffman | 4    | max symbol, code lengths, 4 stream lengths, 4 streams  |
+A sequence takes its literal length byte first, then its match length byte. A
+length byte below 224 is the value. A larger one takes more bytes, little
+endian, from the long length bytes:
 
-Huffman sections need at least 64 literals. Code lengths are 4 bits per
-symbol from 0 to max symbol, low nibble first; 0 means the symbol is absent
-and no length exceeds 11. The lengths must form a complete code. Codes are
-canonical: shorter codes first, ties by symbol value, assigned in increasing
-numeric order. The four stream lengths are u32. With `q = ceil(n/4)`, stream
-`j` holds literals `j*q` to `min((j+1)*q, n)`, each read as its code.
+| Length byte `b` | Long bytes `x` | Value                              |
+|-----------------|----------------|------------------------------------|
+| 224 to 239      | 1              | `224 + ((b - 224) << 8) + x`       |
+| 240 to 247      | 2              | `4320 + ((b - 240) << 16) + x`     |
+| 248 to 254      |                | not valid                          |
+| 255             | 4              | `x`, below 2^28                    |
 
-## Table header and sequence stream
+### Offsets
 
-A table header is the table log (5 to 9), the max symbol, then a varint
-normalised count for each symbol from 0 to max symbol. Counts sum to
-`1 << tableLog`. Symbols are spread over the table with step
-`(size>>1) + (size>>3) + 3`, starting at 0, symbol by symbol in increasing
-order. For each table position `u` holding symbol `s`, taking the counts of
-`s` in order starting from its normalised count `x`: `nbBits = tableLog -
-floor(log2(x))` and `newState = (x << nbBits) - size`.
+With flag bit 1 set, each new offset is a u16.
 
-The sequence stream is read as: the literal-length state, the offset state
-and the match-length state (each `tableLog` bits of its table). Then for each
-sequence: look up the three codes from the current states; read the offset
-extra bits, the match-length extra bits and the literal-length extra bits;
-then read `nbBits` for the literal-length, match-length and offset states in
-that order, each new state being `newState + bits`. All three states must be
-0 at the end.
+Otherwise the offsets are a section of symbols, one a new offset, then a varint
+`n` and `n` bytes of extra bits. An offset is sent as `v = off + 7`. With `t`
+the position of the top bit of `v`, the symbol is `(t - 3) * 8 + (v & 7)`, and
+the `t - 3` bits of `v` between its top bit and its low three bits are the
+extra bits. Symbols above 191 are not valid. The extra bits are packed LSB
+first, from the first byte on, and must need exactly `n` bytes.
+
+An offset of 0, or one that reaches before the block, is not valid. The
+commands must use up the length bytes, new offsets and long length bytes
+exactly, and must not take more literals than there are.
+
+### Delta literals
+
+With flag bit 0 set, each literal is sent as its difference, modulo 256, from
+the byte at the most recent offset: the one in front of the recent list before
+the sequence's own offset is applied. Where that is before the block, the
+difference is from 0. The literals after the last sequence follow the same
+rule.
+
+## Sections
+
+A section holds a known number of bytes `n`, called symbols here.
+
+| Mode | Contents                                                          |
+|------|-------------------------------------------------------------------|
+| 0    | the `n` bytes                                                     |
+| 1    | one byte, repeated `n` times                                      |
+| 2    | code lengths, then streams                                        |
+| 3    | streams, coded with the code of the last mode 2 section of the same kind in this block |
+
+The mode is one byte. The kinds are literals, commands, length bytes and offset
+symbols. Modes 2 and 3 need at least 32 symbols, and mode 3 needs an earlier
+mode 2 section.
+
+**Streams.** There are `s = 8` streams when `n` is 1024 or more, and otherwise
+2. First come the lengths of all but the last stream, a u16 each, then the
+length of all streams together, 3 bytes, then the streams. With
+`q = ceil(n / s)`, stream `j` holds symbols `j*q` to `min((j+1)*q, n)`.
+
+A stream is backward. The writer appends the last symbol's code first, least
+significant bits first, then ends with a single 1 bit and zeros up to a byte.
+The reader finds the highest set bit of the last byte and reads down from just
+below it, so it meets the first symbol first, and the most significant bit of
+each code first. It must end exactly at bit 0.
+
+**Codes.** No code is longer than 11 bits, and the lengths must form a complete
+code. Codes are canonical, with the longer codes at the low values: sort the
+symbols by length, longest first, ties by symbol value, and give each the next
+free value, counted in units of its own length.
+
+**Code lengths.** One byte `max`, the highest symbol present, one byte with the
+number of bytes that follow, then a forward bit stream, LSB first. It starts
+with 14 lengths of 3 bits for a small code of up to 7 bits, built the same way
+and written with the most significant bit of each code first. Then come the
+lengths of symbols 0 to `max` in that code: 0 to 11 are a length, 12 means 2
+to 9 absent symbols (3 more bits), and 13 means 10 to 137 of them (7 more
+bits). They must end exactly at `max`.
 
 ## bwt body
 

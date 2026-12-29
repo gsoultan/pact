@@ -6,9 +6,16 @@ speed trade-off, while keeping CPU and memory low. It is also meant to serve
 real-time uses, such as screen sharing in Argus.
 
 **Status: v0.3 work in progress.** The format can still change. The numbers
-below are honest. At level 10 pact makes smaller output than zstd -19,
-brotli -11 and xz -9, at the cost of slow decompression. At levels 1 to 9,
-zstd is still ahead at equal speed.
+below are honest, including the ones pact loses.
+
+On the Silesia corpus, one thread, each of levels 3 to 9 makes smaller output
+than the zstd level it is meant to replace, compresses 1.1 to 2.4 times as fast
+and decompresses 1.3 to 1.6 times as fast. Levels 1 and 2 match the size of lz4
+and zstd -1 and decompress 1.1 and 1.4 times as fast, but compress about 5%
+slower. Level 10 matches xz -9 in size and compresses 10 times as fast, but
+decompresses at a quarter of its speed. On other data the picture is mixed:
+source code and logs come out up to 4% larger than with
+zstd at some levels. See [Benchmark](#benchmark).
 
 ## Use
 
@@ -60,32 +67,73 @@ pact -d file.pact       # writes file
 tar c dir | pact - | ssh host 'pact -d - | tar x'   # streams, like gzip
 ```
 
-Levels 1 (fastest) to 9 use the LZ engine and decompress at 700 to 850 MB/s.
-Level 10 is a different engine for archives: it gives the smallest output
-and decompresses at about 18 to 30 MB/s per core. Blocks are 4 MiB by
-default (16 MiB at level 10) and independent, so the one-off functions use
-every core. Each block carries a
-CRC-32C unless turned off. The frame header stores the content size, so a
-reader can size its buffer exactly, and decompression checks every length
-before it writes. The only `unsafe` code is two copy routines in the LZ
-decoder, behind one bounds check, and, at level 10, one fixed-size SSE2
-comparison and a cache prefetch; the decoders are fuzzed with cargo-fuzz.
+Levels 1 (fastest) to 9 use the LZ engine and decompress at 1.4 to 3.6 GB/s per
+core. Level 10 is a different engine for archives: it makes smaller output and
+decompresses at about 30 MB/s per core. Blocks are independent, so the
+one-off functions use every core. They are 4 MiB at levels 1 to 4, 8 MiB at 5
+and 6, 16 MiB at 7, 8 and 10, and 32 MiB at 9, unless `block_log` says
+otherwise. Each
+block carries a CRC-32C unless turned off. The frame header stores the content
+size, so a reader can size its buffer exactly.
+
+**Memory.** A context keeps its memory between calls, and a warm one allocates
+nothing in either direction; a test with a counting allocator checks that at
+every level. Levels 8 to 10 sort suffixes, which takes working memory that
+depends on the data, so those compressors are warm once they have seen similar
+data; the others are warm after one full block. This is what a context holds:
+
+| Level | Compressing | Compressing, 64 KiB blocks | Decompressing |
+|---|---:|---:|---:|
+| 1 | 1.0 MB | 1.0 MB | 0.8 MB |
+| 2 | 1.3 MB | 1.3 MB | 0.8 MB |
+| 3 | 2.0 MB | 2.0 MB | 0.8 MB |
+| 4 | 2.3 MB | 1.5 MB | 0.8 MB |
+| 5, 6 | 5.5 MB | 1.5 MB | 0.8 MB |
+| 7 | 9.6 MB | 1.5 MB | 0.8 MB |
+| 8 | 298 MB | 22 MB | 0.8 MB |
+| 9 | 548 MB | 22 MB | 0.8 MB |
+| 10 | 273 MB | 4.9 MB | 87 MB |
+
+That is on top of the input and output, which the caller owns; the streaming
+types also hold one block of each.
+
+**Safety.** The hot loops of the LZ engine use `unsafe` for unaligned loads and
+stores without bounds checks, and for code compiled for AVX2 and BMI2, which
+is picked at run time and has a portable twin that gives the same result. Each
+block of it states why it is in bounds. The decoder checks the sums of each
+batch of 256 sequences before it copies, and falls back to checking every
+sequence near the ends. The decoders and the round trip are fuzzed with
+cargo-fuzz under AddressSanitizer in CI.
 
 ## Screen sharing
 
 [`screen/`](screen/) is a second crate, `pact-screen`: lossless compression
 made for shared screens (changed tiles, scroll copies, a tile cache and a
 pixel model that learns the screen's glyphs). On recorded full HD sessions it
-sends 27 times fewer bytes than zstd on the same frames. See its README.
+sends 34 times fewer bytes than zstd -3 on the same frames. See its README.
 
 ## Design
 
 - **Container**: magic, version, then independent blocks with lengths and a
   checksum. See [docs/format.md](docs/format.md).
-- **LZ engine** (`src/lz.rs`): LZ77 with three repeat offsets and backward
-  extension. Level 1 uses one hash table; levels 2 to 4 use a double-fast
-  finder (8-byte and 5-byte hash tables, greedy, immediate repeat checks);
-  levels 5 to 9 use hash chains with lazy matching.
+- **LZ engine** (`src/lz.rs`, `src/lzenc.rs`, `src/lzdec.rs`): LZ77 with three
+  repeat offsets. A block is coded in chunks of about 256 KiB, and a chunk
+  keeps literals, commands, lengths and offsets in streams of their own. A
+  command is one byte that covers most sequences whole. The decoder first
+  unpacks 256 commands into lengths and offsets without a branch on any of
+  them, four at a time with AVX2 and BMI2, then checks their sums once, then
+  copies.
+- **Finding matches** (`src/parse.rs`, `src/rows.rs`, `src/suffix.rs`,
+  `src/optimal.rs`):
+
+  | Level | Method | Table |
+  |---|---|---:|
+  | 1 | one candidate per position, offsets under 64 KiB, nothing entropy coded | 32 KB |
+  | 2 | one candidate per position | 256 KB |
+  | 3 | a long and a short candidate per position | 768 KB |
+  | 4 to 7 | rows of 4, 8, 16 and 32 recent positions with the same hash, compared at once by a tag kept beside each | 1, 4, 4 and 8 MB |
+  | 8, 9 | a suffix array gives the nearest match of every length, and a price-based search picks the cheapest path, once or twice, and now and then from a second starting point | about 16 to 18 times the block |
+
 - **Level 10** (`src/bwt.rs`, `src/cm.rs`): each block is sorted with the
   Burrows-Wheeler transform. The sort puts a third of the suffixes in order
   by comparing eight bytes at a time, then places the rest from those in two
@@ -100,85 +148,144 @@ sends 27 times fewer bytes than zstd on the same frames. See its README.
   stays in a server core's second-level cache; that alone made the coder a
   third faster. The decoder undoes the transform in eight interleaved
   walks, two bytes per memory lookup. Level 10 uses about 3 MB for the
-  model plus about 14 times the block size while compressing and 5 times
+  model plus about 16 times the block size while compressing and 5 times
   while decompressing, per thread. Both keep
   that memory between blocks. Smaller blocks (`block_log`) cut memory in
   proportion: 4 MiB blocks give 23.55% on Silesia in place of 22.98%.
-- **Entropy**: literals use canonical Huffman in four independent streams
-  (`src/huff.rs`), so the decoder runs them in parallel. Sequences use
-  tANS (`src/fse.rs`) with all three tables and their extra bits in one
-  stream, decoded and executed in a single pass.
+- **Entropy** (`src/huff.rs`): canonical Huffman with codes of at most 11 bits
+  for all four streams, each cut into eight interleaved parts, so the decoder
+  always has eight symbols in flight and takes two per lookup when codes are
+  short. Asymmetric numeral systems in place of Huffman would save under 1% of
+  the output on Silesia, and would cost speed.
 
 Planned next:
 
-1. Faster decoding: fewer refills in the sequence loop, a two-symbol
-   Huffman table, and CPU-specific builds (BMI2) picked at run time.
-2. Faster compression at level 1, and better ratio at levels 2 to 4 with a
-   sliding window across blocks.
-3. Format-aware transforms (delta, field split, executable filters) and a
-   lossless image path for screen content.
+1. Level 9 against xz and brotli -11: their context modelling of literals is
+   worth 3 to 6%, and only level 10 makes up for that today.
+2. A sliding window across blocks for levels 1 to 5.
+3. Filters for executables and tables.
 
 ## Benchmark
 
-Silesia corpus as one tar (211,957,760 bytes), one thread, on an Intel Xeon
-at 2.30 GHz with 4 cores. The rivals are C builds measured with lzbench on
-the same machine; pact is measured with `pactbench`, which prints the same
-columns. Speeds are MB/s of input. Raw results are in [bench/](bench/).
-The Rust port writes byte-identical frames to the earlier Go version, so
-the ratios match it exactly.
+One thread on an Intel Xeon at 2.30 GHz with 4 cores, one program at a time.
+The rivals are C or C++ builds measured with lzbench, except s2, which is Go
+with assembly and ran in a small program of its own. pact is measured with
+`pactbench`, in the same way: buffers and contexts are made before the clock
+starts, and checksums are off, as they are for the rivals. Speeds are MB/s of
+input. All results are in [bench/results.csv](bench/results.csv), with the
+number of rounds behind each. A round takes the best of two runs, programs took
+turns, and the figures are medians. The rivals slower than 4 MB/s, xz, brotli
+-11 and bzip3 had one or two rounds. This machine's speed drifts by 5% or so,
+and by more for whatever leans on the third-level cache.
+
+### Silesia
+
+The [Silesia corpus](https://sun.aei.polsl.pl/~sdeor/index.php?page=silesia) as
+one tar, 211,957,760 bytes.
 
 | Codec | Ratio (% of input) | Compress MB/s | Decompress MB/s |
 |---|---:|---:|---:|
-| lz4 1.11.0 | 47.32 | 678 | 3389 |
-| zstd 1.6.0 -1 | 34.53 | 526 | 1465 |
-| **pact -1** | 35.75 | 266 | 858 |
-| **pact -2** | 32.84 | 235 | 810 |
-| **pact -3** | 32.18 | 206 | 794 |
-| zstd 1.6.0 -3 | 31.20 | 285 | 1315 |
-| **pact -4** | 31.79 | 142 | 749 |
-| **pact -5** | 31.12 | 83 | 716 |
-| zstd 1.6.0 -5 | 29.60 | 132 | 1193 |
-| **pact -9** | 30.07 | 14 | 778 |
-| zstd 1.6.0 -9 | 27.87 | 58 | 614 |
-| brotli 1.2.0 -5 | 28.10 | 45 | 348 |
-| zstd 1.6.0 -19 | 24.93 | 1.9 | 735 |
-| brotli 1.2.0 -11 | 23.82 | 0.6 | 374 |
-| xz 5.8.4 -6 | 23.35 | 1.9 | 114 |
-| xz 5.8.4 -9 | 23.01 | 1.6 | 114 |
-| bsc 3.4.1 -m0 -e0 | 23.72 | 15.0 | 31.6 |
-| bsc 3.4.1 -m0 -e1 | 23.26 | 14.5 | 25.9 |
-| bsc 3.4.1 -m0 -e2 | 23.00 | 10.0 | 15.3 |
-| bzip3 1.5.4 -5 | 22.29 | 10.0 | 8.6 |
-| **pact -10** | 22.98 | 12.2 | 17.7 |
-| **pact -10**, 4 threads | 22.98 | 40.1 | 64.5 |
+| lz4 1.11.0 --fast -3 | 50.08 | 743 | 3347 |
+| snappy 1.3.1 | 47.86 | 639 | 1296 |
+| lz4 1.11.0 | 47.32 | 669 | 3167 |
+| **pact -1** | 47.00 | 636 | 3563 |
+| misa77 0.9.0 -1 | 46.74 | 408 | 4691 |
+| zxc 1.1.0 -3 | 46.40 | 289 | 3984 |
+| s2 1.21.0 fast | 45.89 | 663 | 1691 |
+| s2 1.21.0 better | 40.65 | 337 | 1386 |
+| misa77 0.9.0 -4 | 40.33 | 65 | 5031 |
+| lzav 7.2 -1 | 39.23 | 514 | 2174 |
+| s2 1.21.0 best | 36.88 | 21 | 1388 |
+| lz4hc 1.11.0 -9 | 36.75 | 38 | 3382 |
+| zstd 1.6.0 -1 | 34.53 | 520 | 1444 |
+| **pact -2** | 34.48 | 491 | 2024 |
+| libdeflate 1.26 -6 | 31.85 | 107 | 983 |
+| zstd 1.6.0 -3 | 31.20 | 287 | 1279 |
+| **pact -3** | 30.77 | 327 | 1745 |
+| zstd 1.6.0 -5 | 29.60 | 147 | 1228 |
+| **pact -4** | 28.98 | 162 | 1765 |
+| zstd 1.6.0 -7 | 28.43 | 93 | 1213 |
+| brotli 1.2.0 -5 | 28.10 | 51 | 461 |
+| **pact -5** | 28.00 | 106 | 1614 |
+| zstd 1.6.0 -9 | 27.87 | 64 | 1052 |
+| **pact -6** | 27.72 | 97 | 1527 |
+| misa77ec 0.9.0 -11 | 27.40 | 46 | 2025 |
+| zstd 1.6.0 -12 | 27.32 | 34 | 1085 |
+| **pact -7** | 27.04 | 40 | 1649 |
+| zstd 1.6.0 -15 | 26.83 | 3.6 | 846 |
+| zstd 1.6.0 -17 | 25.58 | 2.8 | 1113 |
+| zstd 1.6.0 -19 | 24.93 | 2.2 | 950 |
+| zstd 1.6.0 -22 | 24.67 | 1.5 | 966 |
+| **pact -8** | 24.65 | 5.2 | 1498 |
+| **pact -9** | 24.36 | 3.4 | 1368 |
+| brotli 1.2.0 -11 | 23.82 | 0.6 | 360 |
+| xz 5.8.4 -6 | 23.35 | 2.5 | 132 |
+| xz 5.8.4 -9 | 23.01 | 1.8 | 123 |
+| **pact -10** | 22.98 | 18.7 | 32 |
+| bzip3 1.5.4 -5 | 22.29 | 11.8 | 12.2 |
 
-The three bsc rows and the pact -10 rows were measured in turns,
-and each is the median of three runs. This machine's speed drifts, and it
-was slow for these: in earlier runs pact -10 decompressed at 24 to 30 MB/s
-and every bsc row was about a quarter faster. Compare those rows with each
-other, not with the rest of the table.
+### Other data
 
-What this says today: pact -10 makes smaller output than zstd -19,
-brotli -11 and xz -9: 7.8% smaller than zstd -19 and 0.1% smaller than
-xz -9. It decompresses at 18 to 30 MB/s on one
-core and 65 to 90 MB/s on four, so it suits archives and not anything
-interactive; zstd does 735 MB/s. It matches the size of bsc's strongest
-setting and is about 1.2 times faster than it in both directions. bsc -e1
-compresses 1.2 times and decompresses 1.5 times faster than pact -10, for
-1.2% more bytes. bzip3 is 3%
-smaller and decompresses at less than half the speed. The first level 10 coder
-reached 22.27% but decompressed at 1.9 MB/s; this one trades 0.71 points
-for about ten times the speed. Compressors that go clearly smaller on this data (zpaq, paq8, cmix)
-reach roughly 15% to 19% and are far slower; no general-purpose lossless
-codec gets near a 20 times smaller file than zstd, because the data does
-not hold that much redundancy.
+Each cell compares pact with the rival on that data: size, compression speed,
+decompression speed. Below 0% and above 1x are in pact's favour. The data are
+the first 50 MB each of a Chromium binary, the Go source tree and a tar of npm
+registry documents (JSON), and 4.5 MB of system and server logs from Loghub.
 
-For speed, zstd is still ahead. At the same speed zstd's
-output is 1 to 1.5 points smaller, it compresses up to 2 times faster at
-the fast end, and it decompresses about 1.6 times faster. Format v2 and the
-double-fast levels moved pact from 90/574 MB/s at level 3 to 206/794 MB/s.
-pact decompresses faster than brotli at every level, and faster than zstd
--9 and -19.
+| | Silesia | Chromium binary | source code | JSON | logs |
+|---|---|---|---|---|---|
+| pact -1 against lz4 | -0.7%, 0.95x, 1.12x | -13.3%, 0.90x, 1.03x | -2.9%, 1.04x, 1.05x | -7.1%, 1.15x, 0.94x | -6.0%, 0.99x, 0.96x |
+| pact -2 against zstd -1 | -0.2%, 0.94x, 1.40x | +2.2%, 0.97x, 1.39x | +0.6%, 1.02x, 1.36x | -1.0%, 1.00x, 1.08x | +3.8%, 0.99x, 1.48x |
+| pact -3 against zstd -3 | -1.4%, 1.14x, 1.36x | -5.0%, 1.24x, 1.32x | +1.8%, 1.18x, 1.34x | -0.1%, 1.16x, 1.10x | +0.2%, 1.08x, 1.46x |
+| pact -4 against zstd -5 | -2.1%, 1.10x, 1.44x | -9.6%, 0.92x, 1.26x | -0.9%, 1.06x, 1.44x | -2.2%, 1.22x, 1.13x | -5.9%, 0.99x, 1.48x |
+| pact -5 against zstd -7 | -1.5%, 1.14x, 1.33x | -6.8%, 1.06x, 1.26x | +1.2%, 1.20x, 1.29x | -0.4%, 1.10x, 1.09x | -0.3%, 1.19x, 1.31x |
+| pact -6 against zstd -9 | -0.5%, 1.51x, 1.45x | -6.8%, 1.11x, 1.30x | +2.4%, 1.24x, 1.40x | +0.0%, 1.12x, 1.15x | +3.0%, 1.19x, 1.29x |
+| pact -7 against zstd -12 | -1.0%, 1.17x, 1.52x | -7.4%, 1.17x, 1.36x | +1.0%, 1.22x, 1.47x | -1.4%, 1.24x, 1.08x | -1.2%, 1.44x, 1.22x |
+| pact -8 against zstd -19 | -1.1%, 2.41x, 1.58x | -3.7%, 3.05x, 1.39x | +2.8%, 1.95x, 1.62x | -0.6%, 1.75x, 1.16x | +0.9%, 1.83x, 1.53x |
+| pact -9 against zstd -19 | -2.3%, 1.56x, 1.44x | -3.2%, 2.05x, 1.38x | +1.0%, 1.34x, 1.64x | -0.3%, 1.32x, 1.09x | +0.9%, 1.32x, 1.52x |
+| pact -10 against xz -6 | -1.6%, 7.45x, 0.24x | +44.0%, 8.39x, 0.21x | +2.5%, 5.29x, 0.15x | -3.8%, 2.04x, 0.16x | +13.6%, 4.24x, 0.21x |
+
+Of the 45 comparisons for levels 1 to 9, pact's output is smaller in 31 and
+larger in 13, it compresses at least as fast in 37, and it decompresses faster
+in 43.
+
+Random bytes and already compressed files grow by 0.01% at most. pact passes
+random bytes on at 1.7 to 3.2 GB/s at levels 1 to 7, about the same as zstd;
+lz4 and s2 do about 6 GB/s.
+
+### Where pact loses
+
+- **Compression at levels 1 and 2** is 5 to 6% slower than lz4 and zstd -1 on
+  Silesia.
+- **Decompression at any price**: misa77 decompresses 1.3 times as fast as
+  pact -1 at the same size, and zxc 1.1 times. misa77ec -11 decompresses 1.2
+  times as fast as pact -7 for 1.3% more bytes.
+- **Source code and logs**: zstd's output is up to 4% smaller there. On source
+  code it is partly that zstd's window slides over the whole input while each
+  of pact's blocks starts empty: 64 MiB blocks put pact -9 ahead of zstd -19.
+  On logs the cause is not known yet.
+- **Size at the top**: brotli -11 and xz make smaller files than pact -9, by 2%
+  and 4 to 6% on Silesia. They decompress at a quarter and a tenth of its
+  speed. pact -10 is smaller than xz -6 on Silesia and JSON, but 2.5% larger
+  on source code, 14% on logs and 44% on the Chromium binary.
+- **Decompression at level 10**: 32 MB/s, a quarter of xz's speed. bzip3 is 3%
+  smaller than pact -10 at under half its speed.
+
+### Why not 20 times better
+
+No general-purpose lossless compressor can be 20 times better than these on
+such data, on any of the three measures:
+
+- **Decompression.** Copying memory, with no decompression at all, runs at 7
+  GB/s on this machine. That is 2.2 times lz4's speed and 5 times zstd's.
+- **Compression.** 20 times zstd -1 would be 10 GB/s, faster than reading the
+  input and writing it somewhere else.
+- **Size.** 20 times smaller than zstd -19 would be 1.2% of the input. The
+  strongest compressors there are (zpaq, paq8, cmix) reach roughly 15% to 19%
+  on Silesia, and are far slower. No known method gets near 1.2%.
+
+Such factors exist only where a general compressor misses what the data is:
+[`pact-screen`](screen/) sends 34 times fewer bytes than zstd -3 for shared
+screens.
 
 ## Development
 

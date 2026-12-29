@@ -2,8 +2,8 @@
 //! network transfer, pipes, logs, or anything too large to hold in memory.
 //!
 //! [`Encoder`] wraps a [`Write`] and [`Decoder`] wraps a [`Read`]. Both keep
-//! at most one block in memory (4 MiB by default), and neither allocates
-//! after its first block.
+//! one block in memory (4 to 32 MiB by default, depending on the level), and
+//! neither allocates once warmed up.
 //!
 //! ```
 //! use std::io::{Read, Write};
@@ -63,7 +63,8 @@ pub struct Encoder<W: Write> {
 
 impl<W: Write> Encoder<W> {
     /// An encoder for a level from 1 to [`crate::MAX_LEVEL`] (0 for the
-    /// default), with checksums on and 4 MiB blocks (16 MiB at level 10).
+    /// default), with checksums on and the level's own block size (see
+    /// [`crate::Options::block_log`]).
     pub fn new(w: W, level: u32) -> Self {
         let level = level_or_default(level);
         Encoder {
@@ -162,13 +163,13 @@ impl<W: Write> Encoder<W> {
     pub fn end_frame(&mut self) -> io::Result<()> {
         self.start()?;
         self.emit_buffered()?;
-        if let Some(n) = self.pledged.take() {
-            if n != self.consumed {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "pact: fewer bytes written than pledged",
-                ));
-            }
+        if let Some(n) = self.pledged.take()
+            && n != self.consumed
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pact: fewer bytes written than pledged",
+            ));
         }
         self.w.write_all(&[END_MARK])?;
         self.started = false;
@@ -180,13 +181,13 @@ impl<W: Write> Encoder<W> {
 impl<W: Write> Write for Encoder<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.start()?;
-        if let Some(n) = self.pledged {
-            if self.consumed + data.len() as u64 > n {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "pact: more bytes written than pledged",
-                ));
-            }
+        if let Some(n) = self.pledged
+            && self.consumed + data.len() as u64 > n
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pact: more bytes written than pledged",
+            ));
         }
         let block = block_size(self.level, self.block_log);
         if self.buf.is_empty() && data.len() >= block {
