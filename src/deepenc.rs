@@ -162,10 +162,13 @@ const LIMITS: [usize; 5] = [1, 8, 16, 32, 64];
 /// What a literal that is not plain counts extra for the time it takes the
 /// decoder, in 1/256 of a bit.
 const DEAR: u64 = 144;
-/// How many literals the model learns from without that, as long as at least
-/// this much of the block is still to come. What it has not seen it predicts
-/// badly, so without this it would rarely get to learn what it can use later.
-const LEARN: u64 = 1 << 20;
+/// How many literals the model may see before that counts. What it has not seen
+/// it predicts badly, so otherwise it might never get to learn what it could
+/// use in the rest of the block. More than this makes files a little smaller
+/// still, but decoding clearly slower.
+const LEARN: u64 = 1 << 15;
+/// How much of the block must still be to come for that.
+const LATER: usize = 1 << 20;
 
 /// The last of the [`LIMITS`] that a run of `n` literals reaches.
 #[inline(always)]
@@ -490,7 +493,7 @@ impl Writer {
                 self.rows.reset_literals(&start_for(LIMITS.len()));
             }
             let costs = self.model(c, usize::MAX);
-            let learns = self.learnt < LEARN && (c.src.len() - c.end) as u64 >= LEARN;
+            let learns = self.learnt < LEARN && c.src.len() - c.end >= LATER;
             let dear = if learns { 0 } else { DEAR };
             let mut others = 0;
             for k in 1..=LIMITS.len() {
