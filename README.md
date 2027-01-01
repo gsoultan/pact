@@ -85,7 +85,7 @@ data; the others are warm after one full block. This is what a context holds:
 | Level | Compressing | Compressing, 64 KiB blocks | Decompressing |
 |---|---:|---:|---:|
 | 1 | 1.0 MB | 1.0 MB | 0.8 MB |
-| 2 | 1.3 MB | 1.3 MB | 0.8 MB |
+| 2 | 1.1 MB | 1.1 MB | 0.8 MB |
 | 3 | 2.0 MB | 2.0 MB | 0.8 MB |
 | 4 | 2.3 MB | 1.5 MB | 0.8 MB |
 | 5, 6 | 5.5 MB | 1.5 MB | 0.8 MB |
@@ -123,13 +123,13 @@ sends 34 times fewer bytes than zstd -3 on the same frames. See its README.
   unpacks 256 commands into lengths and offsets without a branch on any of
   them, four at a time with AVX2 and BMI2, then checks their sums once, then
   copies.
-- **Finding matches** (`src/parse.rs`, `src/rows.rs`, `src/suffix.rs`,
-  `src/optimal.rs`):
+- **Finding matches** (`src/near.rs`, `src/fast.rs`, `src/parse.rs`, `src/rows.rs`,
+  `src/suffix.rs`, `src/optimal.rs`):
 
   | Level | Method | Table |
   |---|---|---:|
-  | 1 | one candidate per position, offsets under 64 KiB, nothing entropy coded | 32 KB |
-  | 2 | one candidate per position | 256 KB |
+  | 1 | an encoder of its own: one candidate per position, offsets under 64 KiB, the last offset tried at 29 positions at once, nothing entropy coded | 32 KB |
+  | 2 | one candidate per position, and the next position's too before a match is taken | 64 KB |
   | 3 | a long and a short candidate per position | 768 KB |
   | 4 to 7 | rows of 4, 8, 16 and 32 recent positions with the same hash, compared at once by a tag kept beside each | 1, 4, 4 and 8 MB |
   | 8, 9 | a suffix array gives the nearest match of every length, and a price-based search picks the cheapest path, once or twice, and now and then from a second starting point | about 16 to 18 times the block |
@@ -155,8 +155,10 @@ sends 34 times fewer bytes than zstd -3 on the same frames. See its README.
 - **Entropy** (`src/huff.rs`): canonical Huffman with codes of at most 11 bits
   for all four streams, each cut into eight interleaved parts, so the decoder
   always has eight symbols in flight and takes two per lookup when codes are
-  short. Asymmetric numeral systems in place of Huffman would save under 1% of
-  the output on Silesia, and would cost speed.
+  short. With AVX2 the encoder writes all eight at once. Level 2 fits the codes
+  of long streams to a sample, which makes its output 0.13% larger on Silesia.
+  Asymmetric numeral systems in place of Huffman would save under 1% of the
+  output there, and would cost speed.
 
 Planned next:
 

@@ -1,5 +1,5 @@
-//! The format shared by the encoder (`lzenc`) and decoder (`lzdec`) of
-//! pact's LZ engine, levels 1 to 9.
+//! The format shared by the encoders (`near` for level 1, `lzenc` for the
+//! others) and the decoder (`lzdec`) of pact's LZ engine, levels 1 to 8.
 //!
 //! A block is a list of chunks of about 256 KiB. Matches may reach back to the
 //! start of the block. A chunk is a list of sequences: copy `ll` literals,
@@ -119,9 +119,9 @@ pub(crate) static OFFSETS: [u64; 256] = {
 };
 
 /// What the decoder needs to know about a command, packed for few loads:
-/// byte 0 literal count, byte 1 match length, bytes 2 and 3 masks for their
-/// length bytes, then one bit each, 8 apart, for "takes a length byte" (twice)
-/// and "takes a new offset".
+/// byte 0 literal count, byte 1 match length less the shortest, bytes 2 and 3
+/// masks for their length bytes, then one bit each, 8 apart, for "takes a
+/// length byte" (twice) and "takes a new offset".
 pub(crate) static COMMANDS: [u64; 256] = {
     let mut t = [0; 256];
     let mut c = 0;
@@ -130,7 +130,7 @@ pub(crate) static COMMANDS: [u64; 256] = {
         let ml = c as u64 >> 2 & 15;
         let (lx, mx) = (ll == LL_MORE as u64, ml == ML_MORE as u64);
         t[c] = ll
-            | (ml + MIN_MATCH as u64) << 8
+            | ml << 8
             | (lx as u64 * 255) << 16
             | (mx as u64 * 255) << 24
             | (lx as u64) << 32
@@ -146,20 +146,34 @@ pub(crate) fn command(ll: u32, ml: u32, kind: u32) -> u8 {
     (ll.min(LL_MORE) | (ml - MIN_MATCH as u32).min(ML_MORE) << 2 | kind << 6) as u8
 }
 
+/// Copies 32 bytes.
+///
+/// # Safety
+/// Both ranges must be valid.
+#[inline(always)]
+pub(crate) unsafe fn copy32(from: *const u8, to: *mut u8) {
+    // SAFETY: the caller vouches for both.
+    unsafe {
+        let v = from.cast::<[u8; 32]>().read_unaligned();
+        to.cast::<[u8; 32]>().write_unaligned(v);
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::Coder;
+    use crate::huff;
     use crate::lzdec::Decoder;
-    use crate::lzenc::Encoder;
     use crate::parse::MAX_LEVEL;
     use crate::testrng::Rng;
 
-    fn noise(r: &mut Rng, n: usize) -> Vec<u8> {
+    pub(crate) fn noise(r: &mut Rng, n: usize) -> Vec<u8> {
         (0..n).map(|_| r.next() as u8).collect()
     }
 
     /// Inputs that between them reach every part of the format.
-    fn corpus() -> Vec<Vec<u8>> {
+    pub(crate) fn corpus() -> Vec<Vec<u8>> {
         let mut r = Rng::new(5);
         let words: [&[u8]; 10] = [
             b"alpha", b"beta", b"gamma", b"delta", b"pact", b"zstd", b" ", b"\n", b"{", b"}",
@@ -217,13 +231,18 @@ mod tests {
     fn round_trips_every_level() {
         let mut decoders = [Decoder::default(), Decoder::default().plain()];
         for level in 1..=MAX_LEVEL {
-            let mut e = Encoder::new(level);
-            let mut plain = Encoder::new(level).plain();
+            let mut e = Coder::new(level);
+            let mut plain = Coder::new(level).plain();
             for (i, src) in corpus().iter().enumerate() {
-                let (mut enc, mut same) = (b"x".to_vec(), Vec::new());
-                let shrank = e.encode(&mut enc, src);
-                assert_eq!(plain.encode(&mut same, src), shrank);
+                // No more room than raw bytes take: nobody may ask for it.
+                let mut enc = Vec::with_capacity(src.len() + 1);
+                enc.push(b'x');
+                let (at, mut same) = (enc.as_ptr(), Vec::new());
+                let shrank = e.encode(&mut enc, src, src.len()).is_some();
+                let typ = plain.encode(&mut same, src, src.len());
+                assert_eq!(typ.is_some(), shrank);
                 assert_eq!(enc[1..], same, "level {level} case {i}");
+                assert_eq!(enc.as_ptr(), at, "level {level} case {i}");
                 assert_eq!(enc.len() > 1, shrank);
                 if !shrank {
                     continue;
@@ -247,7 +266,7 @@ mod tests {
     fn random_round_trips() {
         let mut r = Rng::new(13);
         let mut d = Decoder::default();
-        let mut encoders: Vec<_> = (1..=MAX_LEVEL).map(Encoder::new).collect();
+        let mut encoders: Vec<_> = (1..=MAX_LEVEL).map(Coder::new).collect();
         for case in 0..3000 {
             let n = r.below(5000) as usize;
             let alpha = 1 + r.below(8);
@@ -258,12 +277,41 @@ mod tests {
             }
             let mut enc = Vec::new();
             let e = &mut encoders[case % MAX_LEVEL as usize];
-            if !e.encode(&mut enc, &src) {
+            if e.encode(&mut enc, &src, n).is_none() {
                 continue;
             }
             let mut out = vec![0; n];
             d.decode(&mut out, &enc).expect("decode");
             assert_eq!(out, src);
+        }
+    }
+
+    /// A last chunk of a few bytes: short copies of its literals must not go
+    /// past the end of the input.
+    #[test]
+    fn tiny_last_chunks() {
+        let mut r = Rng::new(17);
+        let mut decoders = [Decoder::default(), Decoder::default().plain()];
+        for level in 1..=7 {
+            let mut e = Coder::new(level);
+            for case in 0..40 {
+                // Repeats until just after a chunk ends, then two short runs.
+                let part = noise(&mut r, 1000);
+                let n = CHUNK + r.below(64) as usize;
+                let mut src: Vec<u8> = part.iter().cycle().take(n).copied().collect();
+                for b in [7, 9] {
+                    src.resize(src.len() + 60 + r.below(60) as usize, b);
+                }
+                let mut enc = Vec::new();
+                assert!(e.encode(&mut enc, &src, src.len()).is_some());
+                let enc = enc.into_boxed_slice();
+                for d in &mut decoders {
+                    let mut out = vec![0; src.len()];
+                    d.decode(&mut out, &enc)
+                        .unwrap_or_else(|_| panic!("level {level} case {case}"));
+                    assert!(out == src, "level {level} case {case}");
+                }
+            }
         }
     }
 
@@ -274,11 +322,11 @@ mod tests {
         let (mut d, mut plain) = (Decoder::default(), Decoder::default().plain());
         let mut seeds = Vec::new();
         for level in [1, 2, 3, 5, 8] {
-            let mut e = Encoder::new(level);
+            let mut e = Coder::new(level);
             for src in &corpus()[3..] {
                 let src = &src[..src.len().min(20_000)];
                 let mut enc = Vec::new();
-                if e.encode(&mut enc, src) {
+                if e.encode(&mut enc, src, src.len()).is_some() {
                     seeds.push((enc, src.len()));
                 }
             }
@@ -299,6 +347,39 @@ mod tests {
             let result = d.decode(&mut a, &src);
             assert_eq!(result, plain.decode(&mut b, &src));
             assert!(result.is_err() || a == b);
+        }
+    }
+
+    /// A chunk at the end of a block with few literals and few bytes after
+    /// them. Copies must not read past the end, not even copies of nothing.
+    /// Debug builds and sanitizers check that.
+    #[test]
+    fn few_literals_at_the_end() {
+        let mut decoders = [Decoder::default(), Decoder::default().plain()];
+        for n in 0..40 {
+            for ll in 0..3.min(n + 1) {
+                let mut src = vec![FLAG_NEAR, 100, 0];
+                huff::raw(&mut src, &[200; 100]);
+                // Two matches at the offset that blocks start with, 1.
+                src.extend([FLAG_NEAR, n, 2]);
+                let lits: Vec<u8> = (0..n).collect();
+                huff::raw(&mut src, &lits);
+                // No new offsets, one length byte and no long lengths.
+                src.extend([0, 1, 0]);
+                huff::raw(&mut src, &[command(ll as u32, 17, 0), command(0, 218, 0)]);
+                huff::raw(&mut src, &[218 - 18]);
+                let src = src.into_boxed_slice();
+
+                let (used, rest) = lits.split_at(ll as usize);
+                let mut want = [&[200; 100], used].concat();
+                want.resize(want.len() + 17 + 218, *want.last().unwrap());
+                want.extend_from_slice(rest);
+                for d in &mut decoders {
+                    let mut out = vec![0; want.len()];
+                    d.decode(&mut out, &src).expect("valid");
+                    assert!(out == want, "{n} {ll}");
+                }
+            }
         }
     }
 

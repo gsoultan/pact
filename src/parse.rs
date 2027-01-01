@@ -1,5 +1,6 @@
-//! Match finders and parsers for the LZ engine, one style per level.
+//! Match finders and parsers for the LZ engine, one style per level from 2 to 8.
 
+use crate::fast::Fast;
 use crate::lz::CHUNK;
 use crate::lzenc::{Sink, Style};
 use crate::optimal::Optimal;
@@ -8,40 +9,42 @@ use crate::rows::Rows;
 /// How a level looks for matches.
 #[derive(Clone, Copy)]
 enum Plan {
-    /// Greedy, a table of `1 << log` positions, offsets below 64 KiB. One
-    /// more byte is skipped at a time for every `skip` without a match.
-    Near { log: u32, skip: usize },
-    /// The same at any offset.
-    Fast { log: u32, skip: usize },
+    /// Greedy at any offset; see `fast`.
+    Fast,
     /// Greedy with two tables: 8-byte hashes for long matches and 5-byte ones
     /// for short.
     Double { long: u32, short: u32 },
     /// Lazy, a table of `1 << log` rows of 4, 8, 16 or 32 positions.
     Lazy { ways: u32, log: u32, lazy: usize },
-    /// Optimal, with every match there is.
-    Optimal { passes: u32, thorough: bool },
+    /// Optimal, with every match there is; see `optimal`.
+    Optimal,
 }
 
-/// The strongest level of this engine.
-pub(crate) const MAX_LEVEL: u32 = 9;
+/// The weakest and strongest level planned here. Level 1 has an encoder of
+/// its own, `near`.
+const MIN_LEVEL: u32 = 2;
+pub(crate) const MAX_LEVEL: u32 = 8;
 
 /// Each level's plan and default block size, as a power of two.
 #[rustfmt::skip]
-const PLANS: [(Plan, u32); MAX_LEVEL as usize] = [
-    (Plan::Near { log: 14, skip: 32 }, 22),
-    (Plan::Fast { log: 16, skip: 64 }, 22),
-    (Plan::Double { long: 17, short: 16 }, 22),
+const PLANS: [(Plan, u32); (MAX_LEVEL - MIN_LEVEL + 1) as usize] = [
+    (Plan::Fast, 22),
+    (Plan::Double { long: 17, short: 15 }, 22),
     (Plan::Lazy { ways: 4, log: 16, lazy: 1 }, 22),
     (Plan::Lazy { ways: 8, log: 17, lazy: 1 }, 23),
     (Plan::Lazy { ways: 16, log: 16, lazy: 1 }, 23),
     (Plan::Lazy { ways: 32, log: 16, lazy: 2 }, 24),
-    (Plan::Optimal { passes: 1, thorough: false }, 24),
-    (Plan::Optimal { passes: 2, thorough: true }, 25),
+    (Plan::Optimal, 24),
 ];
 
-/// The block size a level uses unless told otherwise, as a power of two.
+fn plan(level: u32) -> (Plan, u32) {
+    PLANS[(level.clamp(MIN_LEVEL, MAX_LEVEL) - MIN_LEVEL) as usize]
+}
+
+/// The block size a level uses unless told otherwise, as a power of two. The
+/// levels below these have the same as the first.
 pub(crate) fn block_log(level: u32) -> u32 {
-    PLANS[level.clamp(1, MAX_LEVEL) as usize - 1].1
+    plan(level).1
 }
 
 /// How a level writes its chunks.
@@ -50,13 +53,13 @@ pub(crate) fn style(level: u32) -> Style {
         chunk: CHUNK,
         min_gain: 6,
         delta: level >= 3,
-        raw: level == 1,
+        quick: level == 2,
     }
 }
 
 pub(crate) struct Parser {
     plan: Plan,
-    near: Vec<u16>,
+    fast: Fast,
     long: Vec<u32>,
     short: Vec<u32>,
     rows: Rows,
@@ -176,14 +179,13 @@ struct Hash {
 const POS_BITS: u32 = 26;
 const TAG_BITS: u32 = 32 - POS_BITS;
 
-/// Hashes the low `BYTES` bytes of `v` for a table of `1 << log` slots. Small
-/// tables do without the tag: their candidates are close and in cache.
+/// Hashes the low `BYTES` bytes of `v` for a table of `1 << log` slots.
 #[inline(always)]
-fn hash<const BYTES: u32, const TAG: bool>(v: u64, log: u32) -> Hash {
+fn hash<const BYTES: u32>(v: u64, log: u32) -> Hash {
     let h = (v << (64 - 8 * BYTES)).wrapping_mul(0x9E37_79B1_85EB_CA87) >> (64 - log - TAG_BITS);
     Hash {
         slot: (h >> TAG_BITS) as usize,
-        tag: if TAG { (h as u32) << POS_BITS } else { 0 },
+        tag: (h as u32) << POS_BITS,
     }
 }
 
@@ -240,13 +242,20 @@ fn fresh(t: &mut Vec<u32>, log: u32, len: usize) -> (u32, Table<'_>) {
 impl Parser {
     pub(crate) fn new(level: u32) -> Self {
         Parser {
-            plan: PLANS[level.clamp(1, MAX_LEVEL) as usize - 1].0,
-            near: Vec::new(),
+            plan: plan(level).0,
+            fast: Fast::new(),
             long: Vec::new(),
             short: Vec::new(),
             rows: Rows::default(),
             optimal: Optimal::default(),
         }
+    }
+
+    /// The same without the code for newer CPUs.
+    #[cfg(test)]
+    pub(crate) fn plain(mut self) -> Self {
+        self.fast = self.fast.plain();
+        self
     }
 
     #[inline(always)]
@@ -255,8 +264,7 @@ impl Parser {
             return;
         }
         match self.plan {
-            Plan::Near { log, skip } => self.near(out, log, skip),
-            Plan::Fast { log, skip } => self.fast(out, log, skip),
+            Plan::Fast => self.fast.run(out),
             Plan::Double { long, short } => self.double(out, long, short),
             Plan::Lazy { ways, log, lazy } => match ways {
                 4 => self.rows.run::<4>(out, log, lazy),
@@ -264,41 +272,13 @@ impl Parser {
                 16 => self.rows.run::<16>(out, log, lazy),
                 _ => self.rows.run::<32>(out, log, lazy),
             },
-            Plan::Optimal { passes, thorough } => self.optimal.run(out, passes, thorough),
+            Plan::Optimal => self.optimal.run(out),
         }
     }
 
-    /// Greedy, one candidate per position. The next position's table entry is
-    /// fetched while this one is compared.
-    #[inline(always)]
-    fn fast(&mut self, out: &mut Sink, log: u32, skip: usize) {
-        let (log, mut t) = fresh(&mut self.long, log, out.src.len());
-        // SAFETY: every hash has `log` bits.
-        greedy(out, skip, |i, v| unsafe {
-            let h = hash::<8, true>(v, log);
-            let e = t.swap(h, i);
-            std::hint::select_unpredictable(e.found(), i.wrapping_sub(e.pos()), 0)
-        });
-    }
-
-    /// The same with offsets below 65536 only, which lets the table be small
-    /// enough for the first-level cache.
-    #[inline(always)]
-    fn near(&mut self, out: &mut Sink, log: u32, skip: usize) {
-        self.near.clear();
-        self.near.resize(1 << log, 0);
-        let t = &mut self.near[..];
-        greedy(out, skip, |i, v| {
-            let h = hash::<7, false>(v, log).slot;
-            debug_assert!(h < t.len());
-            // SAFETY: every hash has `log` bits.
-            let e = unsafe { t.get_unchecked_mut(h) };
-            (i as u16).wrapping_sub(std::mem::replace(e, i as u16)) as usize
-        });
-    }
-
-    /// Greedy with two tables: a long match wins, else a short one unless a
-    /// long one starts a byte later.
+    /// Greedy with two tables: a long match wins, then a short one that is not
+    /// too far away for its length. Either gives way to a long match that
+    /// starts a byte later and goes on for longer.
     #[inline(always)]
     fn double(&mut self, out: &mut Sink, long: u32, short: u32) {
         let s = Bytes(out.src);
@@ -306,7 +286,9 @@ impl Parser {
         let (sl, mut ts) = fresh(&mut self.short, short, s.0.len());
         let limit = s.0.len() - END;
         let mut i = 1usize;
-        // SAFETY: as for `fast`.
+        // SAFETY: every read below is at a position under `limit` plus at most
+        // 8, or at most the position before one, and every hash is for the
+        // table it is used with.
         unsafe {
             'outer: loop {
                 let rep = out.reps()[0] as usize;
@@ -316,14 +298,14 @@ impl Parser {
                     break;
                 }
                 let mut v = s.u64(i);
-                let mut hl = hash::<8, true>(v, ll);
+                let mut hl = hash::<8>(v, ll);
                 let mut cl = tl.get(hl);
                 let (at, ml, off) = loop {
                     let j = i + step;
                     if j + 8 >= limit {
                         break 'outer;
                     }
-                    let hs = hash::<5, true>(v, sl);
+                    let hs = hash::<5>(v, sl);
                     let cs = ts.swap(hs, i);
                     tl.swap(hl, i);
                     if i + 1 >= rep && s.u32(i + 1 - rep) == (v >> 8) as u32 {
@@ -331,16 +313,15 @@ impl Parser {
                         break (at, 4 + s.common(at + 4 - rep, at + 4), rep);
                     }
                     let w = s.u64(j);
-                    let hj = hash::<8, true>(w, ll);
+                    let hj = hash::<8>(w, ll);
                     if cl.found() && s.u64(cl.pos()) == v {
                         let cl = cl.pos();
-                        break (i, 8 + s.common(cl + 8, i + 8), i - cl);
-                    }
-                    let cj = tl.get(hj);
-                    if cs.found() && s.u32(cs.pos()) == v as u32 {
-                        let cs = cs.pos();
-                        let ml = 4 + s.common(cs + 4, i + 4);
-                        // `cj` may be `i` itself: it was read after the swap.
+                        let ml = 8 + s.common(cl + 8, i + 8);
+                        // The match a byte later may go further.
+                        let j = i + 1;
+                        let w = s.u64(j);
+                        let hj = hash::<8>(w, ll);
+                        let cj = tl.get(hj);
                         if cj.found() && s.u64(cj.pos()) == w {
                             let cj = cj.pos();
                             let lj = 8 + s.common(cj + 8, j + 8);
@@ -349,7 +330,27 @@ impl Parser {
                                 break (j, lj, j - cj);
                             }
                         }
-                        break (i, ml, i - cs);
+                        break (i, ml, i - cl);
+                    }
+                    let cj = tl.get(hj);
+                    if cs.found() && s.u32(cs.pos()) == v as u32 {
+                        let cs = cs.pos();
+                        let ml = 4 + s.common(cs + 4, i + 4);
+                        // A short match from far away takes more than its
+                        // literals would.
+                        if 4 * ml as u32 > 4 + (i - cs).ilog2() {
+                            // `cj` may be `i` itself: it was read after the
+                            // swap.
+                            if cj.found() && s.u64(cj.pos()) == w {
+                                let cj = cj.pos();
+                                let lj = 8 + s.common(cj + 8, j + 8);
+                                if lj > ml {
+                                    tl.swap(hj, j);
+                                    break (j, lj, j - cj);
+                                }
+                            }
+                            break (i, ml, i - cs);
+                        }
                     }
                     if j >= next_step {
                         step += 1;
@@ -371,11 +372,11 @@ impl Parser {
                 }
                 for k in [start + 2, i - 2] {
                     let v = s.u64(k);
-                    tl.swap(hash::<8, true>(v, ll), k);
-                    ts.swap(hash::<5, true>(v, sl), k);
+                    tl.swap(hash::<8>(v, ll), k);
+                    ts.swap(hash::<5>(v, sl), k);
                 }
                 let v = s.u64(i - 1);
-                ts.swap(hash::<5, true>(v, sl), i - 1);
+                ts.swap(hash::<5>(v, sl), i - 1);
                 loop {
                     let r = out.reps()[1] as usize;
                     if i < r || s.u32(i) != s.u32(i - r) {
@@ -383,79 +384,13 @@ impl Parser {
                     }
                     let ml = 4 + s.common(i + 4 - r, i + 4);
                     let v = s.u64(i);
-                    tl.swap(hash::<8, true>(v, ll), i);
-                    ts.swap(hash::<5, true>(v, sl), i);
+                    tl.swap(hash::<8>(v, ll), i);
+                    ts.swap(hash::<5>(v, sl), i);
                     out.seq_second(i, ml);
                     i += ml;
                     if i + 8 >= limit {
                         break 'outer;
                     }
-                }
-            }
-        }
-    }
-}
-
-/// Greedy parsing with one candidate per position. `look(i, v)` returns how
-/// far back the candidate for position `i`, where `v` is the text, starts: at
-/// most `i`, or 0 if there is none. It also puts `i` in its table.
-#[inline(always)]
-fn greedy(out: &mut Sink, skip: usize, mut look: impl FnMut(usize, u64) -> usize) {
-    let s = Bytes(out.src);
-    let limit = s.0.len() - END;
-    // From here on the first recent offsets are valid.
-    let mut i = 8usize;
-    // SAFETY: every read below is at a position under `limit` plus at most 8,
-    // or at most `i` before one.
-    unsafe {
-        'outer: loop {
-            let rep = out.reps()[0] as usize;
-            let mut step = 1;
-            let mut next_step = i + skip;
-            let (at, off) = loop {
-                if i + step + 8 >= limit {
-                    break 'outer;
-                }
-                let v = s.u64(i);
-                let off = look(i, v);
-                // The last offset one byte on is cheap and often right. One
-                // branch for both: which of them hits is hard to predict,
-                // whether any does is easier.
-                let again = s.u32(i + 1 - rep) == (v >> 8) as u32;
-                if again | (off != 0) {
-                    let off = std::hint::select_unpredictable(again, rep, off);
-                    let at = i + again as usize;
-                    if s.u32(at - off) == s.u32(at) {
-                        break (at, off);
-                    }
-                }
-                if i >= next_step {
-                    step += 1;
-                    next_step += skip;
-                }
-                i += step;
-            };
-            let back = s.common_before(at, off, out.at());
-            let ml = 4 + s.common(at + 4 - off, at + 4) + back;
-            i = at - back;
-            out.seq(i, ml, off as u32);
-            i += ml;
-            if i + 8 >= limit {
-                break;
-            }
-            look(i - 2, s.u64(i - 2));
-            // Matches often resume at the second offset right away.
-            loop {
-                let r = out.reps()[1] as usize;
-                if s.u32(i) != s.u32(i - r) {
-                    break;
-                }
-                let ml = 4 + s.common(i + 4 - r, i + 4);
-                look(i, s.u64(i));
-                out.seq_second(i, ml);
-                i += ml;
-                if i + 8 >= limit {
-                    break 'outer;
                 }
             }
         }

@@ -27,20 +27,27 @@
 //! A frame is the magic `PACT`, a version byte, a flags byte, the log2 of the
 //! largest block and the u64 content size (or a flag saying it is unknown),
 //! then blocks, then an end byte `0xFF`. Each block is a type byte (0 raw, 3 bwt,
-//! 4 lz), its u32 raw length, its u32 coded length, the coded bytes and, when
-//! flag bit 0 is set, the CRC-32C of the raw bytes. Blocks are independent, so both directions can run them
-//! on many threads. See `docs/format.md` for the full layout.
+//! 4 lz, 5 deep, and 8 more if it holds a program that was filtered first), its
+//! u32 raw length, its u32 coded length, the coded bytes and, when flag bit 0 is
+//! set, the CRC-32C of the raw bytes. Blocks are independent, so both directions
+//! can run them on many threads. See `docs/format.md` for the full layout.
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
-mod bitio;
 mod bwt;
 mod cm;
 mod cpu;
+mod deep;
+mod deepdec;
+mod deepenc;
+mod deepparse;
+mod fast;
+mod filter;
 mod huff;
 mod lz;
 mod lzdec;
 mod lzenc;
+mod near;
 mod optimal;
 mod parse;
 mod rows;
@@ -58,9 +65,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const MIN_LEVEL: u32 = 1;
 /// The level used when a level of 0 is asked for.
 pub const DEFAULT_LEVEL: u32 = 3;
-/// The strongest level. Levels up to 9 use the fast LZ engine; level 10
-/// sorts each block (Burrows-Wheeler) and codes it with context mixing,
-/// which is much smaller and much slower, in both directions.
+/// The strongest level. Levels up to 8 use the fast LZ engine. Level 9 finds
+/// matches too, but predicts what it writes from what came before, which is
+/// smaller and decompresses at about a third of the speed. Level 10 sorts each
+/// block (Burrows-Wheeler) and codes it with context mixing, which decompresses
+/// more than ten times slower still.
 pub const MAX_LEVEL: u32 = 10;
 
 const MAGIC: &[u8; 4] = b"PACT";
@@ -70,12 +79,21 @@ const FLAG_UNKNOWN_SIZE: u8 = 2;
 const BLOCK_RAW: u8 = 0;
 /// Types 1 and 2 were the first LZ and level 10 coders; they are retired and
 /// refused.
-const BLOCK_LZ: u8 = 4;
 const BLOCK_BWT: u8 = 3;
+const BLOCK_LZ: u8 = 4;
+const BLOCK_DEEP: u8 = 5;
+/// Added to the type of a coded block that went through [`filter`] first.
+const FILTERED: u8 = 8;
+/// The level with a coder of its own between the LZ engine's and the last.
+const DEEP_LEVEL: u32 = 9;
+/// It does not try that coder on shorter blocks, where it hardly ever wins.
+const DEEP_FROM: usize = 1 << 13;
+/// The first level that looks for programs to filter. At the levels below,
+/// undoing the filter would take about as long as the rest of decompression.
+const FILTER_FROM: u32 = 3;
 const END_MARK: u8 = 0xFF;
 const HEADER_LEN: usize = 15;
 const BLOCK_HEADER_LEN: usize = 9;
-const MAX_LEVEL_BLOCK_LOG: u32 = 24; // 16 MiB, the default and cap at level 10
 const MIN_BLOCK_LOG: u32 = 16;
 const MAX_BLOCK_LOG: u32 = 26;
 
@@ -112,7 +130,7 @@ pub struct Options {
     /// Add a CRC-32C to every block.
     pub checksum: bool,
     /// log2 of the block size, 16 to 26; 0 means the level's own: 4 MiB
-    /// for levels 1 to 4, 8 MiB for 5 and 6, 32 MiB for 9, and 16 MiB for 7, 8
+    /// for levels 1 to 4, 8 MiB for 5 and 6, 64 MiB for 9, and 16 MiB for 7, 8
     /// and 10.
     pub block_log: u32,
     /// The most bytes [`decompress`] will produce; 0 means 1 GiB.
@@ -217,13 +235,13 @@ fn write_header(dst: &mut Vec<u8>, checksum: bool, block_log: u32, size: Option<
 /// type, raw length and body length. The type must not be the end mark.
 fn parse_block_header(h: &[u8], max_raw: usize) -> Result<(u8, usize, usize), Error> {
     let typ = h[0];
-    if typ != BLOCK_RAW && typ != BLOCK_LZ && typ != BLOCK_BWT {
+    if typ != BLOCK_RAW && !matches!(typ & !FILTERED, BLOCK_BWT | BLOCK_LZ | BLOCK_DEEP) {
         return Err(Error::Corrupt);
     }
     let raw = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
     let cl = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
-    // A coded (lz or bwt) body is always smaller than its block (the encoders
-    // store the block raw otherwise), so no body is larger than `max_raw`. Checking it
+    // A coded body is always smaller than its block (the encoders store the
+    // block raw otherwise), so no body is larger than `max_raw`. Checking it
     // here keeps a forged length from making a streaming reader allocate it.
     let fits = match typ {
         BLOCK_RAW => cl == raw,
@@ -235,39 +253,108 @@ fn parse_block_header(h: &[u8], max_raw: usize) -> Result<(u8, usize, usize), Er
     Ok((typ, raw, cl))
 }
 
-/// The block engine behind a level. A compressor holds one, so the unequal
+/// The block coder behind a level. A compressor holds one, so the unequal
 /// sizes cost nothing.
 #[allow(clippy::large_enum_variant)]
-enum Engine {
+enum Coder {
+    Near(near::Encoder),
     Lz(lzenc::Encoder),
+    /// The second is for short blocks, where it may be better.
+    Deep(deepenc::Encoder, lzenc::Encoder),
     Bwt(cm::Encoder),
+}
+
+impl Coder {
+    fn new(level: u32) -> Self {
+        match level {
+            ..=1 => Coder::Near(near::Encoder::new()),
+            2..DEEP_LEVEL => Coder::Lz(lzenc::Encoder::new(level)),
+            DEEP_LEVEL => Coder::Deep(deepenc::Encoder::new(), lzenc::Encoder::new(DEEP_LEVEL - 1)),
+            _ => Coder::Bwt(cm::Encoder::new()),
+        }
+    }
+
+    /// The same without the code for newer CPUs, for levels that have any.
+    #[cfg(test)]
+    fn plain(self) -> Self {
+        match self {
+            Coder::Near(e) => Coder::Near(e.plain()),
+            Coder::Lz(e) => Coder::Lz(e.plain()),
+            Coder::Deep(e, short) => Coder::Deep(e.plain(), short.plain()),
+            bwt => bwt,
+        }
+    }
+
+    /// Appends the coded form of `raw` and returns its block type, or None,
+    /// leaving `dst` as it was, if that would take `max` bytes or more. `dst`
+    /// never needs more spare capacity than `max`. Level 1 is never filtered,
+    /// so there `max` is always the length of `raw`.
+    fn encode(&mut self, dst: &mut Vec<u8>, raw: &[u8], mut max: usize) -> Option<u8> {
+        match self {
+            Coder::Near(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
+            Coder::Lz(e) => e.encode(dst, raw, max).then_some(BLOCK_LZ),
+            Coder::Deep(e, short) => {
+                // A short block teaches the model little, and the LZ engine's
+                // fixed codes may do better. They also decompress several
+                // times as fast, so the model has to save 1/64.
+                let at = dst.len();
+                let lz = raw.len() <= deepenc::SHORT && short.encode(dst, raw, max);
+                if lz {
+                    max = dst.len() - at;
+                    max -= max / 64;
+                }
+                if raw.len() >= DEEP_FROM && e.encode(dst, at, raw, max) {
+                    return Some(BLOCK_DEEP);
+                }
+                lz.then_some(BLOCK_LZ)
+            }
+            Coder::Bwt(e) => e.encode(dst, raw, max).then_some(BLOCK_BWT),
+        }
+    }
+}
+
+/// Everything a level does to a block.
+struct Engine {
+    filter: Option<filter::Encoder>,
+    coder: Coder,
 }
 
 impl Engine {
     fn new(level: u32) -> Self {
-        if level >= MAX_LEVEL {
-            Engine::Bwt(cm::Encoder::new())
-        } else {
-            Engine::Lz(lzenc::Encoder::new(level))
+        Engine {
+            filter: (level >= FILTER_FROM).then(filter::Encoder::new),
+            coder: Coder::new(level),
         }
     }
 
-    /// Appends the coded form of `raw` and returns its block type, or None
-    /// if it would not shrink.
+    /// Appends the coded form of `raw`, filtered first if it is a program, and
+    /// returns its block type, or None if it would not shrink.
     fn encode(&mut self, dst: &mut Vec<u8>, raw: &[u8]) -> Option<u8> {
-        match self {
-            Engine::Lz(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
-            Engine::Bwt(e) => e.encode(dst, raw).then_some(BLOCK_BWT),
+        let at = dst.len();
+        if let Some(f) = &mut self.filter
+            && let Some(filtered) = f.forward(raw, dst)
+        {
+            // What undoes the filter is in front of the coded block.
+            let max = raw.len().saturating_sub(dst.len() - at);
+            // The filtered block can be a bit larger than `raw`, and then too
+            // large for the coders.
+            if filtered.len() <= 1 << MAX_BLOCK_LOG
+                && let Some(typ) = self.coder.encode(dst, filtered, max)
+            {
+                return Some(typ | FILTERED);
+            }
+            dst.truncate(at);
         }
+        self.coder.encode(dst, raw, raw.len())
     }
 }
 
 /// The block size a level uses: `block_log` of 0 means its default.
 fn block_log_for(level: u32, block_log: u32) -> u32 {
-    let (default, max) = if level < MAX_LEVEL {
-        (parse::block_log(level), MAX_BLOCK_LOG)
-    } else {
-        (MAX_LEVEL_BLOCK_LOG, MAX_LEVEL_BLOCK_LOG)
+    let (default, max) = match level {
+        ..DEEP_LEVEL => (parse::block_log(level), MAX_BLOCK_LOG),
+        DEEP_LEVEL => (MAX_BLOCK_LOG, MAX_BLOCK_LOG),
+        _ => (24, 24),
     };
     if block_log == 0 {
         default
@@ -276,13 +363,14 @@ fn block_log_for(level: u32, block_log: u32) -> u32 {
     }
 }
 
-/// How many raw bytes go in each block. Level 10 stops just short of
-/// 16 MiB, the most its transform can index.
+/// How many raw bytes go in each block. Level 10 stops just short of 16 MiB,
+/// the most its transform can index, at a multiple of 4 KiB: the filter only
+/// finds tables that are aligned in their block.
 fn block_size(level: u32, block_log: u32) -> usize {
     if level < MAX_LEVEL {
         1 << block_log
     } else {
-        (1usize << block_log).min(bwt::MAX_BLOCK)
+        (1usize << block_log).min(bwt::MAX_BLOCK & !0xFFF)
     }
 }
 
@@ -362,11 +450,19 @@ pub struct Decompressor {
     dec: Dec,
 }
 
-/// Per-thread decoding state. The level-10 decoder is large, so it is made
-/// on first use.
+/// Per-thread decoding state.
 #[derive(Default)]
 struct Dec {
+    coders: Coders,
+    filter: filter::Decoder,
+}
+
+/// A decoder for each type of block. Those of levels 9 and 10 have large
+/// tables, so they are made on first use.
+#[derive(Default)]
+struct Coders {
     lz: lzdec::Decoder,
+    deep: Option<deepdec::Decoder>,
     bwt: Option<Box<cm::Decoder>>,
 }
 
@@ -443,16 +539,32 @@ impl<'a> Blocks<'a> {
     }
 }
 
-fn decode_block(d: &mut Dec, b: &BlockRef, out: &mut [u8]) -> Result<(), Error> {
-    match b.typ {
-        BLOCK_RAW => out.copy_from_slice(b.body),
-        BLOCK_LZ => d.lz.decode(out, b.body)?,
-        _ => {
-            let dec = d.bwt.get_or_insert_with(|| Box::new(cm::Decoder::new()));
-            if !dec.decode(out, b.body) {
-                return Err(Error::Corrupt);
+impl Coders {
+    /// Decodes the coded block `body` of type `typ`, filtered or not.
+    fn decode(&mut self, typ: u8, body: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        match typ & !FILTERED {
+            BLOCK_LZ => self.lz.decode(out, body),
+            BLOCK_DEEP => {
+                let deep = self.deep.get_or_insert_with(deepdec::Decoder::new);
+                deep.decode(out, body)
+            }
+            _ => {
+                let bwt = (self.bwt).get_or_insert_with(|| Box::new(cm::Decoder::new()));
+                bwt.decode(out, body).then_some(()).ok_or(Error::Corrupt)
             }
         }
+    }
+}
+
+fn decode_block(d: &mut Dec, b: &BlockRef, out: &mut [u8]) -> Result<(), Error> {
+    if b.typ == BLOCK_RAW {
+        out.copy_from_slice(b.body);
+    } else if b.typ & FILTERED == 0 {
+        d.coders.decode(b.typ, b.body, out)?;
+    } else {
+        let at = d.filter.begin(b.body, b.raw)?;
+        d.coders.decode(b.typ, &b.body[at..], d.filter.filtered())?;
+        d.filter.inverse(out)?;
     }
     match b.crc {
         Some(c) if crc32c::crc32c(out) != c => Err(Error::Checksum),
@@ -720,6 +832,37 @@ mod tests {
         );
     }
 
+    /// Sixteen matches of 2^28 bytes add up to nothing in 32 bits, which must
+    /// not pass for room.
+    #[test]
+    fn endless_matches_are_refused() {
+        // Eight literals, then the matches, with offsets of 1.
+        let mut lz = vec![0, 8, 0, 1, 7, 0, 0, 16, 0, 0, 16, 64];
+        lz.extend([&[0][..], &[0x3C; 16], &[0], &[0xFF; 16], &[0, 0]].concat());
+        // The same in a block of level 9.
+        let deep = "0001000808000000000000800000000000000080000000000000008000000000\
+             00000080000000000107000110000000400437809d951c569b142782ac0effd3\
+             01000a01db0c0f0d00004606091a050100004000322f07140a592001490a907e\
+             209e";
+        let digit = |c: u8| (c as char).to_digit(16).unwrap() as u8;
+        let deep: Vec<u8> = deep.bytes().map(digit).collect();
+        let deep: Vec<u8> = deep.chunks(2).map(|c| c[0] << 4 | c[1]).collect();
+        for (typ, mut body, shortest) in [(BLOCK_LZ, lz, 18), (BLOCK_DEEP, deep, 17)] {
+            let long = (1u32 << 28) - shortest;
+            body.extend([long; 16].iter().flat_map(|n| n.to_le_bytes()));
+            let mut frame = Vec::new();
+            write_header(&mut frame, false, 16, Some(1 << 16));
+            frame.push(typ);
+            frame.extend((1u32 << 16).to_le_bytes());
+            frame.extend((body.len() as u32).to_le_bytes());
+            frame.extend(body);
+            frame.push(END_MARK);
+            let mut out = vec![0; 1 << 16];
+            let got = Decompressor::new().decompress_to_slice(&frame, &mut out);
+            assert_eq!(got, Err(Error::Corrupt));
+        }
+    }
+
     #[test]
     fn catches_corruption() {
         let mut enc = compress(&b"hello world ".repeat(1000), &Options::default());
@@ -771,6 +914,90 @@ mod tests {
             }
             let _ = decompress(&src, &o);
         }
+    }
+
+    /// No block is as long as it must not be, and one byte more is enough.
+    #[test]
+    fn limits_are_kept() {
+        for level in 2..=MAX_LEVEL {
+            let mut e = Coder::new(level);
+            for (i, src) in lz::tests::corpus().iter().enumerate() {
+                let src = &src[..src.len().min(40_000)];
+                let mut want = b"x".to_vec();
+                let typ = e.encode(&mut want, src, src.len());
+                let n = want.len() - 1;
+                assert_eq!(typ.is_some(), n > 0);
+                if typ.is_none() {
+                    continue;
+                }
+                let mut enc = Vec::with_capacity(n + 2);
+                enc.push(b'x');
+                assert_eq!(e.encode(&mut enc, src, n + 1), typ);
+                assert!(
+                    enc == want && enc.capacity() == n + 2,
+                    "level {level} case {i}"
+                );
+                // Level 9 may have another way to do it.
+                enc.truncate(1);
+                let typ = e.encode(&mut enc, src, n);
+                assert!(typ.is_none() || level == DEEP_LEVEL);
+                assert!(enc.len() <= n && enc[0] == b'x', "level {level} case {i}");
+                assert_eq!(enc.len() == 1, typ.is_none());
+            }
+        }
+    }
+
+    /// The filter needs every block to start as aligned as the first, and no
+    /// coder takes more than its limit.
+    #[test]
+    fn blocks_start_aligned() {
+        for level in MIN_LEVEL..=MAX_LEVEL {
+            for log in MIN_BLOCK_LOG..=MAX_BLOCK_LOG {
+                let log = block_log_for(level, log);
+                let n = block_size(level, log);
+                assert!(n.is_multiple_of(4096) && n <= 1 << log);
+                assert!(level < MAX_LEVEL || n <= bwt::MAX_BLOCK);
+            }
+        }
+    }
+
+    /// Programs go through the filter before any of the coders.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn programs_are_filtered() {
+        let mut r = Rng::new(29);
+        let all = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let src = &all[..all.len().min(1 << 20)];
+        let pack = |src: &[u8], level| {
+            let opt = Options {
+                checksum: false,
+                ..Options::level(level)
+            };
+            let frame = compress(src, &opt);
+            (frame[HEADER_LEN], frame)
+        };
+        let filtered = |src: &&[u8]| pack(src, FILTER_FROM).0 & FILTERED != 0;
+        let small = all.chunks(1 << 15).find(filtered).unwrap();
+        for (level, coder) in [(3, BLOCK_LZ), (9, BLOCK_DEEP), (10, BLOCK_BWT)] {
+            let (typ, frame) = pack(src, level);
+            assert_eq!(typ, coder | FILTERED);
+            assert!(decompress(&frame, &Options::default()).unwrap() == src);
+            // Damage must not panic.
+            let (typ, seed) = pack(small, level);
+            assert!(typ & FILTERED != 0);
+            for _ in 0..if level < MAX_LEVEL { 300 } else { 30 } {
+                let mut bad = seed.clone();
+                for _ in 0..1 + r.below(3) {
+                    // The numbers at the front matter most.
+                    let far = if r.below(2) == 0 { 40 } else { bad.len() };
+                    let at = HEADER_LEN + r.below((far - HEADER_LEN) as u32) as usize;
+                    bad[at] = r.next() as u8;
+                }
+                let _ = decompress(&bad, &Options::default());
+            }
+        }
+        // It would take the lower levels too long.
+        assert_eq!(pack(src, FILTER_FROM - 1).0, BLOCK_LZ);
     }
 
     #[test]

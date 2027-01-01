@@ -1,4 +1,4 @@
-//! Optimal parsing, for the high levels.
+//! Optimal parsing, for level 8.
 //!
 //! The block is parsed a chunk at a time. Knowing all matches at every
 //! position and what each symbol costs, the cheapest way to write the text up
@@ -62,8 +62,6 @@ struct Part<'a> {
     from: usize,
     to: usize,
     reps: [u32; 3],
-    /// Whether to look for matches also where one already passes.
-    thorough: bool,
 }
 
 /// The cheapest way found to each position of the chunk.
@@ -136,7 +134,7 @@ impl Default for Prices {
 }
 
 /// 256 * log2(x), rounded down, for x > 0.
-fn log2(x: u32) -> u32 {
+pub(crate) fn log2(x: u32) -> u32 {
     const BITS: u32 = 11;
     static TABLE: [u8; 1 << BITS] = {
         let mut t = [0; 1 << BITS];
@@ -387,17 +385,20 @@ impl Lengths for Nearest<'_> {
 
 impl Optimal {
     #[inline(always)]
-    pub(crate) fn run(&mut self, out: &mut Sink, passes: u32, thorough: bool) {
+    pub(crate) fn run(&mut self, out: &mut Sink) {
         let s = out.src;
         self.finder.start(s, MIN_MATCH as u32);
-        let most = CHUNK * 8 + MOST;
-        self.matches.resize(most, Match::default());
-        let nodes = CHUNK + LENS + 2 * STEP;
-        self.ends.resize(CHUNK, 0);
-        self.path.cost.resize(nodes, 0);
-        self.path.last.resize(nodes, Match::default());
-        self.path.long.resize(nodes, 0);
-        self.path.state.resize(nodes, State::default());
+        let longest = s.len().min(CHUNK);
+        let most = longest * 8 + MOST;
+        if self.ends.len() < longest {
+            self.matches.resize(most, Match::default());
+            self.ends.resize(longest, 0);
+            let nodes = longest + LENS + 2 * STEP;
+            self.path.cost.resize(nodes, 0);
+            self.path.last.resize(nodes, Match::default());
+            self.path.long.resize(nodes, 0);
+            self.path.state.resize(nodes, State::default());
+        }
         let mut from = 0;
         let mut chunk = 0;
         let mut wary = false;
@@ -428,9 +429,8 @@ impl Optimal {
                 from,
                 to,
                 reps: out.reps(),
-                thorough,
             };
-            let passes = passes + (from == 0) as u32;
+            let passes = 1 + (from == 0) as u32;
             if chunk % TRIAL == 0 {
                 self.start.clone_from(&self.prices);
                 let bold = self.passes(&part, SHY, passes);
@@ -498,13 +498,7 @@ impl Optimal {
     /// Finds the cheapest parse of `from..to` at the current prices.
     #[inline(always)]
     fn parse(&mut self, part: &Part) {
-        let &Part {
-            s,
-            from,
-            to,
-            reps,
-            thorough,
-        } = part;
+        let &Part { s, from, to, reps } = part;
         let n = to - from;
         let text = Bytes(s);
         let (path, p) = (&mut self.path, &self.prices);
@@ -546,8 +540,7 @@ impl Optimal {
                 path.last[i + 1] = Match::new(1, 0);
             }
             // Where a match already passes for no more, nothing good starts.
-            let passed = path.cost[i + 1] <= cost;
-            if n - i < 4 || (passed && !thorough) {
+            if n - i < 4 || path.cost[i + 1] <= cost {
                 i += 1;
                 continue;
             }

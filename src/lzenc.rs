@@ -14,7 +14,7 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
-    /// An encoder for a level from 1 to [`parse::MAX_LEVEL`]; others are
+    /// An encoder for a level from 2 to [`parse::MAX_LEVEL`]; others are
     /// clamped.
     pub(crate) fn new(level: u32) -> Self {
         Encoder {
@@ -29,17 +29,19 @@ impl Encoder {
     pub(crate) fn plain(mut self) -> Self {
         self.fast_x86 = false;
         self.chunks.fast_x86 = false;
+        self.parser = self.parser.plain();
         self
     }
 
     /// Appends the coded block for `src` to `dst`. Returns false, leaving
-    /// `dst` as it was, if the block does not shrink.
-    pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+    /// `dst` as it was, if the block would take `max` bytes or more. Asks for
+    /// room for no more than that.
+    pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {
         match self.fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
-            true => unsafe { self.encode_x86(dst, src) },
-            _ => self.encode_any(dst, src),
+            true => unsafe { self.encode_x86(dst, src, max) },
+            _ => self.encode_any(dst, src, max),
         }
     }
 
@@ -49,14 +51,14 @@ impl Encoder {
     /// The CPU must have AVX2, BMI1, BMI2 and LZCNT.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-    unsafe fn encode_x86(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
-        self.encode_any(dst, src)
+    unsafe fn encode_x86(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {
+        self.encode_any(dst, src, max)
     }
 
     #[inline(always)]
-    fn encode_any(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+    fn encode_any(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {
         let start = dst.len();
-        self.chunks.begin();
+        self.chunks.begin(start + max);
         let mut out = Sink {
             c: &mut self.chunks,
             src,
@@ -64,7 +66,7 @@ impl Encoder {
         };
         self.parser.run(&mut out);
         out.finish();
-        if dst.len() - start >= src.len() {
+        if self.chunks.full || dst.len() >= start + max {
             dst.truncate(start);
             return false;
         }
@@ -81,8 +83,9 @@ pub(crate) struct Style {
     pub(crate) min_gain: u32,
     /// Try delta literals.
     pub(crate) delta: bool,
-    /// Code nothing: every section is raw, and all offsets fit 16 bits.
-    pub(crate) raw: bool,
+    /// Fit the codes of long sections to a sample, and do without a code that
+    /// saves next to nothing.
+    pub(crate) quick: bool,
 }
 
 /// The chunk being gathered. Its buffers never grow.
@@ -102,6 +105,11 @@ pub(crate) struct Chunks {
     longs: Vec<u8>,
     off_syms: Vec<u8>,
     bits: Vec<u8>,
+    /// For a chunk that is not sure to have room in the output.
+    aside: Vec<u8>,
+    /// What the length of the output must stay below, and whether it cannot.
+    end: usize,
+    full: bool,
     reps: [u32; 3],
     /// Input position after the last sequence, and where the chunk began.
     at: usize,
@@ -110,6 +118,9 @@ pub(crate) struct Chunks {
 }
 
 const SLACK: usize = 32;
+/// The most long length bytes a chunk can have: a length that takes some, up
+/// to four, needs 224 raw bytes, except in the last sequence.
+const LONGS: usize = 4 * (CHUNK / LONG as usize + 2);
 
 impl Chunks {
     fn new(style: Style) -> Self {
@@ -125,11 +136,12 @@ impl Chunks {
             n_lens: 0,
             offs: vec![0; MAX_SEQS].into(),
             n_offs: 0,
-            // A long length needs 224 raw bytes, except in the last sequence
-            // of a chunk, so few can be in one.
-            longs: Vec::with_capacity(8 * (CHUNK / LONG as usize + 2)),
+            longs: Vec::with_capacity(LONGS),
             off_syms: Vec::with_capacity(MAX_SEQS),
             bits: Vec::with_capacity(3 * MAX_SEQS + 16),
+            aside: Vec::with_capacity(room([MAX_LITS, MAX_SEQS, 2 * MAX_SEQS, MAX_SEQS], LONGS)),
+            end: 0,
+            full: false,
             reps: FIRST_REPS,
             at: 0,
             from: 0,
@@ -137,11 +149,13 @@ impl Chunks {
         }
     }
 
-    fn begin(&mut self) {
+    /// Starts a block. The output must stay shorter than `end`.
+    fn begin(&mut self, end: usize) {
         for c in &mut self.codes {
             c.reset();
         }
         self.clear();
+        (self.end, self.full) = (end, false);
         self.reps = FIRST_REPS;
         self.at = 0;
         self.from = 0;
@@ -165,24 +179,46 @@ impl Chunks {
         self.lens[self.n_lens] = x as u8;
         self.n_lens += (v >= min) as usize;
         if v >= min + LONG {
-            self.long_len(x);
+            self.lens[self.n_lens - 1] = self.long_len(x);
         }
     }
 
+    /// Adds the bytes after a long length's first, and returns that one.
     #[cold]
-    fn long_len(&mut self, x: u32) {
+    fn long_len(&mut self, x: u32) -> u8 {
         let (b, more, n) = split_long(x);
-        self.lens[self.n_lens - 1] = b;
         self.longs.extend_from_slice(&more[..n]);
+        b
     }
 
+    /// Ends the chunk and appends it to `dst`, unless that is `full`.
     #[inline(never)]
     fn write(&mut self, dst: &mut Vec<u8>) {
+        if self.full {
+            return self.clear();
+        }
+        let counts = [self.n_lits, self.n_seqs, self.n_lens, self.n_offs];
+        if dst.capacity() - dst.len() >= room(counts, self.longs.len()) {
+            return self.write_to(dst);
+        }
+        // Writing takes more room than what is written.
+        let mut aside = std::mem::take(&mut self.aside);
+        aside.clear();
+        self.write_to(&mut aside);
+        self.full = dst.len() + aside.len() >= self.end;
+        if !self.full {
+            dst.extend_from_slice(&aside);
+        }
+        self.aside = aside;
+    }
+
+    fn write_to(&mut self, dst: &mut Vec<u8>) {
         match self.fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
             true => unsafe { self.write_x86(dst) },
-            _ => self.write_any(dst),
+            // SAFETY: this asks nothing of the CPU.
+            _ => unsafe { self.write_any::<false>(dst) },
         }
     }
 
@@ -193,22 +229,25 @@ impl Chunks {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
     unsafe fn write_x86(&mut self, dst: &mut Vec<u8>) {
-        self.write_any(dst)
+        // SAFETY: as the caller promises.
+        unsafe { self.write_any::<true>(dst) }
     }
 
+    /// # Safety
+    /// With `V3`, the CPU must have AVX2.
     #[inline(always)]
-    fn write_any(&mut self, dst: &mut Vec<u8>) {
+    unsafe fn write_any<const V3: bool>(&mut self, dst: &mut Vec<u8>) {
         if self.n_lits + self.n_seqs == 0 {
             return;
         }
-        if self.style.raw {
-            return self.write_raw(dst);
-        }
         let lits = &self.lits[..self.n_lits];
         let gain = self.style.min_gain;
+        let quick = self.style.quick;
         let mut flags = 0;
         let mut coded = lits;
-        let mut random = huff::looks_random(lits);
+        // Data that is compressed already has few matches.
+        let few = self.n_lits <= (self.at - self.from) / 4 * 3;
+        let mut random = !(quick && few) && huff::looks_random(lits);
         if self.style.delta {
             let deltas = &self.deltas[..self.n_lits];
             random = random && huff::looks_random(deltas);
@@ -226,7 +265,8 @@ impl Chunks {
         if random {
             huff::raw(dst, coded);
         } else {
-            lit_code.encode(dst, coded, gain);
+            // SAFETY: as the caller promises.
+            unsafe { lit_code.encode::<V3>(dst, coded, gain, quick) };
         }
         if self.n_seqs == 0 {
             self.clear();
@@ -235,72 +275,175 @@ impl Chunks {
         varint::put(dst, self.n_offs as u64);
         varint::put(dst, self.n_lens as u64);
         varint::put(dst, self.longs.len() as u64);
-        cmd_code.encode(dst, &self.cmds[..self.n_seqs], gain);
-        len_code.encode(dst, &self.lens[..self.n_lens], gain);
-        split_offsets(
-            &self.offs[..self.n_offs],
-            &mut self.off_syms,
-            &mut self.bits,
-        );
-        off_code.encode(dst, &self.off_syms, gain);
+        // SAFETY: as the caller promises.
+        unsafe {
+            cmd_code.encode::<V3>(dst, &self.cmds[..self.n_seqs], gain, quick);
+            len_code.encode::<V3>(dst, &self.lens[..self.n_lens], gain, quick);
+        }
+        let offs = &self.offs[..self.n_offs];
+        // SAFETY: as the caller promises.
+        unsafe {
+            split_offsets::<V3>(offs, &mut self.off_syms, &mut self.bits);
+            off_code.encode::<V3>(dst, &self.off_syms, gain, quick);
+        }
         varint::put(dst, self.bits.len() as u64);
         dst.extend_from_slice(&self.bits);
         dst.extend_from_slice(&self.longs);
         self.clear();
     }
+}
 
-    /// Writes the chunk with nothing coded.
-    #[inline(always)]
-    fn write_raw(&mut self, dst: &mut Vec<u8>) {
-        dst.push(FLAG_NEAR);
-        varint::put(dst, self.n_lits as u64);
-        varint::put(dst, self.n_seqs as u64);
-        huff::raw(dst, &self.lits[..self.n_lits]);
-        if self.n_seqs > 0 {
-            varint::put(dst, self.n_offs as u64);
-            varint::put(dst, self.n_lens as u64);
-            varint::put(dst, self.longs.len() as u64);
-            huff::raw(dst, &self.cmds[..self.n_seqs]);
-            huff::raw(dst, &self.lens[..self.n_lens]);
-            let offs = &self.offs[..self.n_offs];
-            let at = dst.len();
-            dst.resize(at + 2 * offs.len(), 0);
-            for (d, &o) in dst[at..].as_chunks_mut::<2>().0.iter_mut().zip(offs) {
-                *d = (o as u16).to_le_bytes();
+/// More than the room it can take to write a chunk with so many literals,
+/// commands, length bytes and new offsets, and that many long length bytes.
+fn room(counts: [usize; 4], longs: usize) -> usize {
+    let sections = counts.map(huff::section_room).iter().sum::<usize>();
+    // An offset has up to 23 extra bits.
+    sections + 3 * counts[3] + longs + 64
+}
+
+/// Splits offsets into symbols and extra bits; see `lz`. With `V3`, for CPUs
+/// with AVX2.
+///
+/// # Safety
+/// The CPU must have what `V3` says.
+#[inline(always)]
+pub(crate) unsafe fn split_offsets<const V3: bool>(
+    offs: &[u32],
+    syms: &mut Vec<u8>,
+    bits: &mut Vec<u8>,
+) {
+    let n = offs.len();
+    syms.clear();
+    syms.reserve(n);
+    bits.clear();
+    bits.reserve(n * 3 + 16);
+    // SAFETY: room for all symbols was just reserved. An offset has at most
+    // 23 extra bits, so the bits take under 3 bytes each and every 8-byte
+    // store fits. Both lengths cover only written bytes. Two offsets have at
+    // most 46 bits, which is few enough for `push`.
+    unsafe {
+        let mut to = syms.as_mut_ptr();
+        let mut w = LowBits {
+            p: bits.as_mut_ptr(),
+            acc: 0,
+            n: 0,
+        };
+        #[cfg(target_arch = "x86_64")]
+        let offs = if V3 {
+            let (eights, rest) = offs.as_chunks::<8>();
+            for eight in eights {
+                let (x, k) = split_eight(eight, to);
+                to = to.add(8);
+                for (x, k) in x.into_iter().zip(k) {
+                    w.push(x, k as u32);
+                }
             }
-            dst.extend_from_slice(&self.longs);
+            rest
+        } else {
+            offs
+        };
+        let (twos, last) = offs.as_chunks::<2>();
+        for &[a, b] in twos {
+            let ((a, xa, ka), (b, xb, kb)) = (split_offset(a), split_offset(b));
+            to.cast::<[u8; 2]>().write([a, b]);
+            to = to.add(2);
+            w.push(xa as u64 | (xb as u64) << ka, ka + kb);
         }
-        self.clear();
+        if let &[a] = last {
+            let (a, x, k) = split_offset(a);
+            to.write(a);
+            w.push(x as u64, k);
+        }
+        syms.set_len(n);
+        let len = w.p.offset_from(bits.as_ptr()) as usize + (w.n > 0) as usize;
+        bits.set_len(len);
     }
 }
 
-/// Splits offsets into symbols and extra bits; see `lz`.
-#[inline(always)]
-fn split_offsets(offs: &[u32], syms: &mut Vec<u8>, bits: &mut Vec<u8>) {
-    syms.clear();
-    syms.reserve(offs.len());
-    bits.clear();
-    bits.reserve(offs.len() * 3 + 16);
-    // SAFETY: room for all symbols was just reserved. An offset has at most
-    // 23 extra bits, so the bits take under 3 bytes each and every 8-byte
-    // store fits. Both lengths cover only written bytes.
+/// Splits eight offsets. The symbols go to `to`. Returns the extra bits of
+/// each two together, and how many those are.
+///
+/// # Safety
+/// The CPU must have AVX2, and `to` must have room for 8 bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn split_eight(offs: &[u32; 8], to: *mut u8) -> ([u64; 4], [u64; 4]) {
+    use std::arch::x86_64::*;
+    let all = |x| _mm256_set1_epi32(x);
+    // SAFETY: `offs` is as long as a vector.
+    let v = _mm256_add_epi32(unsafe { _mm256_loadu_si256(offs.as_ptr().cast()) }, all(7));
+    // A float's exponent tells where the top bit is. Without the bit after
+    // it, rounding cannot make it another.
+    let top = _mm256_andnot_si256(_mm256_srli_epi32::<1>(v), v);
+    let top = _mm256_srli_epi32::<23>(_mm256_castps_si256(_mm256_cvtepi32_ps(top)));
+    let n = _mm256_sub_epi32(top, all(127 + 3));
+    let sym = _mm256_or_si256(_mm256_slli_epi32::<3>(n), _mm256_and_si256(v, all(7)));
+    // The low bytes of all, side by side.
+    let sym = _mm256_shuffle_epi8(sym, all(0x0c08_0400));
+    let (low, high) = (
+        _mm256_castsi256_si128(sym),
+        _mm256_extracti128_si256::<1>(sym),
+    );
+    // SAFETY: the caller has room for these 8 bytes.
+    unsafe { _mm_storel_epi64(to.cast(), _mm_unpacklo_epi32(low, high)) };
+    let x = _mm256_xor_si256(_mm256_srli_epi32::<3>(v), _mm256_sllv_epi32(all(1), n));
+    // The second of each two goes above the first.
+    let none = _mm256_setzero_si256();
+    let (n0, n1) = (
+        _mm256_blend_epi32::<0xaa>(n, none),
+        _mm256_srli_epi64::<32>(n),
+    );
+    let (x0, x1) = (
+        _mm256_blend_epi32::<0xaa>(x, none),
+        _mm256_srli_epi64::<32>(x),
+    );
+    let x = _mm256_or_si256(x0, _mm256_sllv_epi64(x1, n0));
+    let n = _mm256_add_epi64(n0, n1);
+    // SAFETY: any bytes are fine for both types, which have the same size.
     unsafe {
-        let mut p = bits.as_mut_ptr();
-        let (mut acc, mut n) = (0u64, 0u32);
-        for (i, &o) in offs.iter().enumerate() {
-            let (s, x, k) = split_offset(o);
-            syms.as_mut_ptr().add(i).write(s);
-            acc |= (x as u64) << n;
-            n += k;
-            p.cast::<u64>().write_unaligned(acc.to_le());
-            p = p.add((n >> 3) as usize);
-            acc >>= n & 56;
-            n &= 7;
-        }
-        syms.set_len(offs.len());
-        let len = p.offset_from(bits.as_ptr()) as usize + (n > 0) as usize;
-        bits.set_len(len);
+        (
+            std::mem::transmute::<__m256i, [u64; 4]>(x),
+            std::mem::transmute::<__m256i, [u64; 4]>(n),
+        )
     }
+}
+
+/// A bit stream being written, first bits lowest.
+struct LowBits {
+    p: *mut u8,
+    /// The `n` bits that are not written yet, fewer than 8.
+    acc: u64,
+    n: u32,
+}
+
+impl LowBits {
+    /// Adds the `k` bits of `x`, at most 56.
+    ///
+    /// # Safety
+    /// Eight bytes must be writable at `p`.
+    #[inline(always)]
+    unsafe fn push(&mut self, x: u64, k: u32) {
+        debug_assert!(k <= 56 && x >> k == 0);
+        let (acc, n) = (self.acc | x << self.n, self.n + k);
+        // SAFETY: the caller vouches for the bytes.
+        unsafe {
+            self.p.cast::<u64>().write_unaligned(acc.to_le());
+            self.p = self.p.add((n >> 3) as usize);
+        }
+        self.acc = acc >> (n & 56);
+        self.n = n & 7;
+    }
+}
+
+/// Where the next parts of a chunk go, for a parser that keeps them in
+/// registers.
+#[derive(Clone, Copy)]
+pub(crate) struct Cursor {
+    lits: *mut u8,
+    cmds: *mut u8,
+    lens: *mut u8,
+    offs: *mut u32,
 }
 
 /// Where a parser sends its sequences.
@@ -347,6 +490,103 @@ impl Sink<'_> {
             };
         }
         self.push(pos, ml, off, kind, reps);
+    }
+
+    /// The start of an empty chunk, for `seq_at`.
+    pub(crate) fn cursor(&mut self) -> Cursor {
+        debug_assert!(self.c.n_seqs + self.c.n_lits == 0);
+        Cursor {
+            lits: self.c.lits.as_mut_ptr(),
+            cmds: self.c.cmds.as_mut_ptr(),
+            lens: self.c.lens.as_mut_ptr(),
+            offs: self.c.offs.as_mut_ptr(),
+        }
+    }
+
+    /// Adds a sequence as `seq` does, but checks nothing and leaves the state
+    /// of the chunk to the caller: `ll` literals from `from` on, a match of
+    /// `ml` bytes from `off` back, and which offset that is.
+    ///
+    /// # Safety
+    /// `w` must stand for all that was added to this chunk. With this sequence
+    /// it may have no more than [`MAX_SEQS`] and [`MAX_LITS`]. The input must
+    /// have [`SLACK`] bytes after the literals.
+    #[inline(always)]
+    pub(crate) unsafe fn seq_at(
+        &mut self,
+        mut w: Cursor,
+        from: usize,
+        ll: usize,
+        ml: usize,
+        off: u32,
+        kind: u32,
+    ) -> Cursor {
+        debug_assert!(from + ll + SLACK <= self.src.len() && ml >= MIN_MATCH);
+        // SAFETY: a vector starts at or before the last literal, so SLACK
+        // bytes are enough after both the input's and the chunk's literals.
+        // There is room for this command and offset, and for the length bytes
+        // of every sequence and one more.
+        unsafe {
+            let s = self.src.as_ptr().add(from);
+            let mut k = 0;
+            loop {
+                let v = s.add(k).cast::<[u8; SLACK]>().read_unaligned();
+                w.lits.add(k).cast::<[u8; SLACK]>().write_unaligned(v);
+                k += SLACK;
+                if k >= ll {
+                    break;
+                }
+            }
+            w.lits = w.lits.add(ll);
+            // What a sequence may lack is written always and kept only if it
+            // is there, since that is hard to predict.
+            *w.offs = off;
+            w.offs = w.offs.add((kind == 3) as usize);
+            let (ll, ml) = (ll as u32, ml as u32);
+            *w.cmds = command(ll, ml, kind);
+            w.cmds = w.cmds.add(1);
+            for (v, min) in [(ll, LL_MORE), (ml, ML_MORE + MIN_MATCH as u32)] {
+                *w.lens = v.wrapping_sub(min) as u8;
+                if v >= min + LONG {
+                    *w.lens = self.c.long_len(v - min);
+                }
+                w.lens = w.lens.add((v >= min) as usize);
+            }
+        }
+        w
+    }
+
+    /// Ends the chunk after literals `from..to`, and starts the next.
+    ///
+    /// # Safety
+    /// As for `seq_at`.
+    #[cold]
+    pub(crate) unsafe fn end_at(&mut self, w: Cursor, from: usize, to: usize) -> Cursor {
+        // SAFETY: as the caller promises.
+        unsafe { self.leave(w, from, [0; 2]) };
+        self.literals(to - from);
+        self.c.write(self.dst);
+        self.cursor()
+    }
+
+    /// Goes back to `seq`, after a match that ended at `at`. `reps` are the
+    /// last two offsets.
+    ///
+    /// # Safety
+    /// As for `seq_at`.
+    pub(crate) unsafe fn leave(&mut self, w: Cursor, at: usize, reps: [u32; 2]) {
+        let c = &mut *self.c;
+        // SAFETY: all of these point into the buffers they came from.
+        unsafe {
+            c.n_lits = w.lits.offset_from(c.lits.as_ptr()) as usize;
+            c.n_seqs = w.cmds.offset_from(c.cmds.as_ptr()) as usize;
+            c.n_lens = w.lens.offset_from(c.lens.as_ptr()) as usize;
+            c.n_offs = w.offs.offset_from(c.offs.as_ptr()) as usize;
+        }
+        debug_assert!(c.n_lits <= MAX_LITS && c.n_seqs <= MAX_SEQS);
+        c.at = at;
+        // The third was not kept track of. No offset is 0, so it is not used.
+        c.reps = [reps[0], reps[1], 0];
     }
 
     /// Adds a sequence that uses the second most recent offset.
@@ -467,5 +707,52 @@ impl Sink<'_> {
     /// Adds the rest of the input as literals and ends the last chunk.
     fn finish(mut self) {
         self.end_chunk(self.src.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testrng::Rng;
+
+    /// Offsets of every size and in every number, against the plain meaning
+    /// of the format.
+    #[test]
+    fn offsets_split() {
+        let mut r = Rng::new(8);
+        let (mut syms, mut bits) = (Vec::new(), Vec::new());
+        let edges = (0..=26).flat_map(|k| (1u32 << k).saturating_sub(9).max(1)..=1 << k);
+        let edges: Vec<u32> = edges.collect();
+        for case in 0..3000 {
+            let offs: Vec<u32> = (0..case % 70)
+                .map(|_| match case % 3 {
+                    0 => edges[r.below(edges.len() as u32) as usize],
+                    1 => 1 << 26,
+                    _ => 1 + (r.below(1 << 26) >> r.below(26)),
+                })
+                .collect();
+            let (mut want, mut all) = (Vec::new(), Vec::new());
+            for &off in &offs {
+                let (sym, x, k) = split_offset(off);
+                want.push(sym);
+                all.extend((0..k).map(|b| x >> b & 1));
+            }
+            let packed: Vec<u8> = all
+                .chunks(8)
+                .map(|c| c.iter().rev().fold(0, |b, &x| b << 1 | x as u8))
+                .collect();
+            let mut check = |v3: bool| {
+                // SAFETY: `v3` is true only if the CPU has AVX2.
+                unsafe {
+                    match v3 {
+                        true => split_offsets::<true>(&offs, &mut syms, &mut bits),
+                        false => split_offsets::<false>(&offs, &mut syms, &mut bits),
+                    }
+                }
+                assert_eq!((&syms, &bits), (&want, &packed), "{offs:?}, {v3}");
+            };
+            check(false);
+            check(crate::cpu::fast_x86());
+        }
     }
 }

@@ -19,10 +19,10 @@ change before v1.0.
 
 | Field    | Size | Meaning                                            |
 |----------|------|----------------------------------------------------|
-| type     | 1    | `0` raw, `3` bwt, `4` lz (`1` and `2` are retired and refused) |
+| type     | 1    | `0` raw, `3` bwt, `4` lz, `5` deep (`1` and `2` are retired and refused); 8 more for a bwt, lz or deep block that is filtered |
 | raw len  | 4    | bytes this block expands to, at most 1<<blocklog   |
-| body len | 4    | bytes of body; equals raw len for a raw block, and is less than raw len for an lz or bwt block |
-| body     | ...  | raw bytes, an lz body or a bwt body                |
+| body len | 4    | bytes of body; equals raw len for a raw block, and is less than raw len for any other |
+| body     | ...  | raw bytes, or a body of the block's type; in a filtered block, the filter's side information comes first |
 | crc      | 4    | CRC-32C (Castagnoli) of the raw bytes, if flagged  |
 
 Blocks are independent: no match reaches into an earlier block. Encoders and
@@ -34,6 +34,9 @@ and writes 0 as the content size; the content size is then the sum of the
 raw lengths. Any block may be shorter than `1 << blocklog`, so a streaming
 encoder can end a block early to flush what it has. A decoder may stop
 reading at the end byte, so frames can be sent back to back on one stream.
+
+The body of a filtered block expands to other bytes than the block's own, and
+to a few more or fewer. See [Filtered blocks](#filtered-blocks).
 
 ## lz body
 
@@ -119,8 +122,9 @@ A section holds a known number of bytes `n`, called symbols here.
 | 3    | streams, coded with the code of the last mode 2 section of the same kind in this block |
 
 The mode is one byte. The kinds are literals, commands, length bytes and offset
-symbols. Modes 2 and 3 need at least 32 symbols, and mode 3 needs an earlier
-mode 2 section.
+symbols, and in a deep body the shares count as literals. Modes 2 and 3 need at
+least 32 symbols, and mode 3 needs an earlier mode 2 section. A section of 0
+symbols still has its mode byte, and in mode 1 the byte after it.
 
 **Streams.** There are `s = 8` streams when `n` is 1024 or more, and otherwise
 2. First come the lengths of all but the last stream, a u16 each, then the
@@ -142,9 +146,160 @@ free value, counted in units of its own length.
 number of bytes that follow, then a forward bit stream, LSB first. It starts
 with 14 lengths of 3 bits for a small code of up to 7 bits, built the same way
 and written with the most significant bit of each code first. Then come the
-lengths of symbols 0 to `max` in that code: 0 to 11 are a length, 12 means 2
-to 9 absent symbols (3 more bits), and 13 means 10 to 137 of them (7 more
-bits). They must end exactly at `max`.
+lengths of symbols 0 to `max` in that code: 0 to 11 are a length, 12 means 2 to
+9 absent symbols (3 more bits), and 13 means 10 to 137 of them (7 more bits).
+They must end exactly at `max`.
+
+## deep body
+
+A deep body is a list of chunks of sequences like an lz body, with the same
+list of recent offsets, the same offset symbols and the same long lengths. Two
+things differ: a match may be as short as two bytes, and most of the body is
+coded with the help of a model that learns from what the block has had so far.
+
+```
+u8        flags: bit 0 plain literals are deltas, bit 1 weights follow, bit 2
+          starts for literals follow; other bits must be 0
+u8        s: runs of this many literals or more are plain; 0: none are
+varint    sequences, at most 2^16
+varint    literals after the last sequence, at most 2^18; not 0 when there are
+          no sequences either
+varint    plain literals, at most 2^18
+varint    bytes of extra bits, at most four a sequence
+varint    long length bytes, at most eight a sequence
+varint    words, at most 786,432
+if flag bit 1:
+    20 bytes  32 weights of 5 bits each, LSB first
+if flag bit 2:
+    section   272 shares, see Starts
+u64 x 4   states, each in 2^31 to 2^63-1
+u32 x n   words
+if plain literals > 0:
+    section   plain literals
+bytes     extra bits of offsets
+bytes     long length bytes
+```
+
+The states and words hold four lists, one after the other: a command for each
+sequence, the length bytes, the symbols of new offsets, and the literals that
+are not plain. How many length bytes and new offsets there are follows from the
+commands. All literals of a run are plain or none is, and the literals after
+the last sequence are a run, too. Plain literals may be deltas, as in an lz
+body; the others never are.
+
+| Bits | Field        | Meaning                                              |
+|------|--------------|------------------------------------------------------|
+| 0-3  | match length | 0 to 14: the length less 2; 15: 17 plus a length byte |
+| 4-5  | literals     | 0 to 2: the count; 3: 3 plus a length byte           |
+| 6-7  | offset       | as in an lz body                                     |
+
+### States and words
+
+Each byte of the four lists is coded as two halves, the high one first, through
+one of the four states. A half is a symbol `h` from 0 to 15. The model says for
+each symbol where its span starts, `f[h]`, with `f[0] = 0` and `f[16] = 2^15`.
+To read a half from a state `x`, take `v`, the low 15 bits of `x`, find the `h`
+with `f[h] <= v < f[h+1]`, and set `x` to
+`(f[h+1] - f[h]) * (x >> 15) + v - f[h]`. After the second half of a byte, if
+`x` is below 2^31, shift it up 32 bits and add the next word.
+
+The first three lists are cut into four lanes of `q = floor(n / 4)` bytes,
+where `n` is how many bytes the list has. They are coded side by side: byte 0
+of each lane, then byte 1 of each, and so on, lane `i` through state `i`. The
+up to three bytes left over come last, through states 0, 1 and 2, and continue
+lane 3. The literals are in one piece. They come in the order of the output and
+take turns with the states, from state 0 on in each chunk.
+
+At the end of a chunk every state is exactly 2^31, and there are no words left.
+
+### Rows
+
+A row is 16 numbers `q[0]` to `q[15]`. Two rows predict each half, and the
+spans are their average: `f[i] = (a[i] + b[i] + 1) >> 1`. Once the half `h` is
+known, both rows learn it, before anything else is read: with
+`t[i] = i + 32752` for `i > h` and `t[i] = i` for the others, each number of
+the first row changes by `(t[i] - q[i]) >> 5`, and each of the second by
+`(t[i] - q[i]) >> 6`. The shifts round down.
+
+The low halves of literals have rows without the `i`: they learn from
+`t[i] = 32752` for `i > h` and 0 for the others. How much the two count depends
+on a weight `k` from 0 to 31: with `w = floor(k * 65535 / 31)`, `f[i]` is
+`(a[i] * w >> 16) + (b[i] * (65535 - w) >> 16) + i`. There are 32 weights:
+number `high` is for literals that are not the first of their run, and number
+`16 + high` for those that are. All are 16 at the start of a block, and stay as
+they are until a chunk brings new ones.
+
+### Starts
+
+What a row is at the start of a block follows from a list of 16 shares, one for
+each symbol. A share is a number from 0 to 15 that stands for an amount:
+
+| Share  | 0 | 1  | 2  | 3  | 4  | 5  | 6  | 7   | 8   | 9   | 10  | 11  | 12  | 13   | 14   | 15   |
+|--------|---|----|----|----|----|----|----|-----|-----|-----|-----|-----|-----|------|------|------|
+| Amount | 0 | 16 | 23 | 32 | 45 | 64 | 91 | 128 | 181 | 256 | 362 | 512 | 724 | 1024 | 1448 | 2048 |
+
+With `s[i]` the sum of the amounts of all symbols below `i`, and `s[16]` that
+of all 16, `q[i]` is `floor(s[i] * 32752 / s[16]) + i`, and the same without
+the `+ i` for the low halves of literals. If all shares are 0, they count as
+equal.
+
+Each kind of byte has 17 lists: one for all rows of its high half, and one for
+each `high` for the rows of its low half. Here are those of commands, of length
+bytes and of offset symbols. Each digit is a share in hexadecimal, and the
+first is that of symbol 0.
+
+| Half        | Command            | Length byte, run   | Length byte, match | Offset symbol      |
+|-------------|--------------------|--------------------|--------------------|--------------------|
+| high        | `1dab75374427fdae` | `f643111111111111` | `fb98542232111191` | `ceeeffd111111111` |
+| low, 0      | `acaaadadaaaaaaaf` | `fedcb9a889656553` | `eeeffdeccdccccbb` | `ce8d8bbddddededf` |
+| low, 1      | `dfaaab765845586f` | `feecdccbbababca9` | `effeeffedefedded` | `cdcfcdcfcdcfcfcf` |
+| low, 2      | `faaac8656546966f` | `fefefeedfddcdcdc` | `deeedfeeeedecdfe` | `cdbebdcecdcfcdcf` |
+| low, 3      | `ffcb98666669797f` | `dcdbdbcbcfdacaca` | `efeeeeeeddddcddd` | `bdcebdbfcdcecdcf` |
+| low, 4      | `eddaaaa8898778af` | `fdecebececebdbda` | `eedeeffebccccdee` | `cdcecdcfcdcfcdcf` |
+| low, 5      | `dfb99b667754688e` | `dbffdaddd9dacad9` | `feddcefeddddeefe` | `cdcfcdcfcdcecdcf` |
+| low, 6      | `fdbaea968566b68e` | `f9fbecf9eaebfaea` | `dddcddfececccede` | `cdcfcdcf9a9b9a9c` |
+| low, 7      | `febba8655465559f` | `faebfaebeafbfafa` | `ddddddefeececdee` | `cdcfcdcfcdcfcdcf` |
+| low, 8      | `feebbab8989877af` | `eafbebfafaecead9` | `efdccddddeceffee` | `cdcfcdcfcdcfcdcf` |
+| low, 9      | `dfba9c656743575c` | `fdfbfcccebebdbdc` | `eeffeedededeeefd` | `cdcfcdcfcdcfcdcf` |
+| low, 10     | `fdbae9768655a67d` | `fdfbdcfaecebecdb` | `dceccefecacbbbdd` | `cdcfcdcfcdcfcdcf` |
+| low, 11     | `febaa865545444ad` | `ebdbdacadcd9dbf9` | `fffeebddceeefefe` | `cdcfcdcfcdcfcdcf` |
+| low, 12     | `18ddcdbc9b9888af` | `fdebedffeefdfcfd` | `dfcebbdedbeecdee` | `ffffffffffffffff` |
+| low, 13     | `1ccedeccab98898f` | `dcecfceadcdcecfd` | `bbacccab9decdebf` | `ffffffffffffffff` |
+| low, 14     | `1acdedcba999978f` | `fba8666544433211` | `fa87543221122111` | `ffffffffffffffff` |
+| low, 15     | `1bdfdebcaa98777f` | `f555555555555555` | `f222222222222222` | `ffffffffffffffff` |
+
+Literals have no fixed lists. The first chunk of a block in which `s` is not 1
+may bring them with flag bit 2: first the 16 shares for high halves, then 16
+for low halves with each `high` from 0 on. If it does not, all those shares are
+0. No other chunk may have that flag, and no share may be above 15.
+
+### Contexts
+
+What is known about a half picks its two rows. Each line below stands for a
+table of its own with a row for every combination. `high` is the high half of
+the same byte. `c` is the last byte in the same lane and `d` the one before it,
+or 0 at the start of a lane. `hi(x)` and `lo(x)` are the halves of `x`.
+
+| Half | First row | Second row |
+|---|---|---|
+| command, high | `c` | `hi(c)`, `hi(d)` |
+| command, low | `high`, `c` | `high`, `lo(d)` |
+| length byte, high | `m`, `hi(c)` | `m`, `k` |
+| length byte, low | `m`, `high`, whether `high = hi(c)`, `lo(c)` | `m`, `high`, `k` |
+| offset symbol, high | `e`, `l` | `c >> 3`, the smaller of `e` and 3 |
+| offset symbol, low | `high`, `e` | `high`, `c & 7` |
+| literal, high | `first`, `hi(p1)`, `hi(p2)`, `hi(r)` | `first`, `r` |
+| literal, low | `p1`, `high` | `first`, `r`, `high` |
+
+- `m` is whether the length byte is for a match, and `k` is the high half of
+  its command.
+- `l` is bits 4 and 5 of the command that the offset belongs to, and `e` is a
+  class for its bits 0 to 3: 0 to 5 are classes of their own, 6 to 13 are class
+  6, and 14 and 15 are class 7.
+- `p1` and `p2` are the last byte of the output and the one before it, and `r`
+  is the one at the most recent offset, as for delta literals. They are 0 where
+  that is before the block.
+- `first` is whether the literal is the first of its run.
 
 ## bwt body
 
@@ -190,3 +345,186 @@ tables, contexts, update rules and constants are part of the format;
 `src/cm.rs` is their definition until the format is frozen. A decoder rejects
 a body shorter than raw len / 32768, a run that passes the end of the block,
 and a chunk that breaks the rules above.
+
+## Filtered blocks
+
+A block that holds a program can go through a filter before it is coded, which
+makes it smaller. Its type is 8 more than that of the coder. Its body starts
+with side information for the filter, and the rest is a body of the coder's
+type that expands to the filtered block: these streams, one after the other.
+
+| Stream | Unit    | What it holds                                       |
+|--------|---------|-----------------------------------------------------|
+| wides  | 8 bytes | 64-bit immediates                                   |
+| imms   | 4 bytes | 32-bit immediates                                   |
+| disps  | 4 bytes | 32-bit displacements from a register                |
+| addrs  | 4 bytes | addresses of data                                   |
+| calls  | 4 bytes | targets of calls                                    |
+| fars   | 4 bytes | targets of jumps that are far from the one before   |
+| jumps  | 2 bytes | jumps                                               |
+| main   | 1 byte  | all other bytes of the block, in order              |
+
+Units are big-endian: the high bytes repeat most, and like this they are next
+to the opcode of the last match rather than inside the unit. The side
+information says how long the streams are and where in the block there are code
+and tables, which come in runs:
+
+```
+varint x 7   units in each stream from wides to jumps
+varint       runs
+for each run:
+    varint   units of 4 KiB between the end of the last run, or the start of
+             the block, and this one
+    varint   its length in units of 4 KiB << 3 | kind
+    varint   code: bytes from the base to the start of the run
+             table: bytes from the start of the run to the first record
+```
+
+| Kind | What the run holds                 | Bytes in a record |
+|------|------------------------------------|-------------------|
+| 0    | 32-bit x86 code                    |                   |
+| 1    | 64-bit x86 code                    |                   |
+| 2    | the same, but not linked yet       |                   |
+| 3    | relocations                        | 24                |
+| 4    | pairs of numbers                   | 8                 |
+| 5    | unwind entries                     | varies            |
+| 6    | ARM64 code                         |                   |
+| 7    | not valid                          |                   |
+
+A run ends at a multiple of 4 KiB or at the end of the block. The base of code
+is in the block, and the first record of a table starts less than one record
+into the run, or less than 4 KiB for unwind entries. With `raw` for the block's
+raw length, the main stream has
+`raw - 8 * wides - 4 * (imms + disps + addrs + calls + jumps)` bytes. A
+filtered block has at most `raw + floor(raw / 8)` bytes, and no count of units
+is above `raw / 5`.
+
+What is between the runs goes to the main stream as it is. The runs must use up
+all streams exactly.
+
+### x86 code
+
+A run of x86 code is taken apart from its first byte on, one instruction after
+the other, until fewer than 32 bytes are left. Those go to the main stream as
+they are. So do all bytes of an instruction but its 32-bit and 64-bit operands:
+
+- A displacement of 32 bits goes to `disps`, or to `addrs` if there is neither
+  a base nor an index (mod 0, r/m 5, without a SIB byte).
+- An immediate of 32 bits goes to `imms`, one of 64 bits to `wides`.
+- The operand of E8 goes to `calls`, those of E9 and 0F 80 to 0F 8F to `fars`
+  and `jumps`.
+
+Calls, jumps and, in kind 1, addresses of data are stored in the code as
+distances from the end of the instruction. The streams have them plus that end,
+counted from the base of the run, modulo 2^32. The encoder puts the base at the
+start of the program that the code belongs to, so that copies of a program in
+an archive look the same. In code that is not linked, only the jumps are
+changed, as calls and addresses are still 0.
+
+Each jump has a unit in `jumps`, which counts from the last target, 0 at the
+start of the block: `target - last + 0x7F80` modulo 2^32, if that is below
+0xFF00. Otherwise the target is in `fars`, and the unit is 0xFFFF if the
+distance in the code fits in 16 bits, signed, and else 0xFFFE. After 0xFFFE,
+`last` stays what it was: it follows the jumps within a function, not those out
+of it. A decoder takes any unit from 0xFF00 on for one of these two, by its
+lowest bit.
+
+### Lengths of x86 instructions
+
+These rules are simpler than those of a processor, which costs a little
+compression where they are wrong, and nothing else.
+
+A prefix (26 2E 36 3E 64 65 66 67 F0 F2 F3) is an instruction of its own. In
+64-bit code, 40 to 4F and the opcode after it are one instruction. That opcode
+may be any byte, but only stands for itself if it is one of 40 to 4F or a
+prefix. After the opcode come, by the opcode:
+
+```
+ModRM           00-3F if the low three bits are 0 to 3; 63 84-8F D0-D3 D8-DF
+                FE FF
+ModRM, imm8     6B 80 83 C0 C1 C6; 82 in 32-bit code
+ModRM, imm32    69 81 C7
+ModRM, ...      F6, with an imm8 if bits 4 and 5 of ModRM are 0
+                F7, with an imm32 in that case
+imm8            00-3F if the low three bits are 4; 6A 70-7F A8 B0-B7 CD E0-E7
+                EB; D4 D5 in 32-bit code
+imm32           00-3F if the low three bits are 5; 68 A9 B8-BF
+imm64           B8-BF after 48 to 4F
+2 bytes         C2 CA
+3 bytes         C8
+rel32           E8 E9
+address         A0-A3: 8 bytes in 64-bit code, which stay, 4 in 32-bit code,
+                which go to addrs
+6 bytes         9A EA in 32-bit code
+nothing         all others
+
+After 0F:
+ModRM           all that are not below
+ModRM, imm8     0F 70-73 A4 AC BA C2 C4-C6
+rel32           80-8F
+opcode, ModRM   38, and with an imm8 3A
+nothing         04-0C 0E 24-27 30-37 39 3B-3F 77 A0-A2 A8-AA C8-CF
+```
+
+C5, C4 and 62 are VEX and EVEX prefixes of 2, 3 and 4 bytes with the opcode
+after that. In 32-bit code they are so only if the next byte is C0 or more;
+else they have a ModRM byte. The map is 1 for C5, the low five bits of the next
+byte for C4 and the low three for 62. In map 1, a ModRM byte follows the
+opcode, unless that is 77, and an imm8 where there is one after 0F. A ModRM
+byte follows in maps 2, 5 and 6, and an imm8, too, in map 3. In other maps, the
+instruction ends before the opcode.
+
+66 right before an opcode that has an imm32 belongs to that instruction and
+makes the immediate one of 16 bits, which stays. Before any other opcode, which
+includes F7 without an immediate, it is an instruction of one byte.
+
+ModRM is followed by a SIB byte if mod is not 3 and r/m is 4, then by a
+displacement: 8 bits if mod is 1, which stay, or 32 bits if mod is 2, if mod is
+0 and r/m is 5, or if mod is 0 and the low bits of the SIB byte are 5.
+
+### ARM64 code
+
+A run of ARM64 code stays in one piece in the main stream. From its start on,
+each 4 bytes are a little-endian number, `p` bytes after the base. Two kinds
+change from distances to addresses:
+
+- BL, a call, has 100101 in the high six bits and a distance in the other 26.
+  It gets `floor(p / 4)` more, modulo 2^26.
+- ADRP, the page of an address, has 1 in the high bit and 10000 in bits 28 to
+  24. Its distance has 21 bits, the low two in bits 30 and 29 and the others in
+  bits 23 to 5. It gets `floor(p / 4096)` more, modulo 2^21.
+
+### Tables
+
+A table goes to the main stream, too, and takes as many bytes there. Those
+before the first record and after the last whole one stay as they are. All
+numbers are little-endian, as in the file, and wrap. What is counted from the
+record before is counted from 0 in the first one.
+
+**Relocations** are what 64-bit ELF files have for each address that is only
+known when the program is loaded: where it is, what to do there, and with what.
+They become three columns of 8-byte numbers: the first of every record less the
+one before it, then the second ones, then the third ones.
+
+**Pairs** of 32-bit numbers, both of which grow, are in the index of the unwind
+tables. Each number becomes what it is more than that in the pair before.
+
+**Unwind entries** (`.eh_frame` in ELF files) say how to leave each function.
+An entry is a size of 4 bytes and that many bytes, and the next one follows at
+once. The first one that does not fit in the run ends the table. Those with a
+size of 16 or more change, unless the first four bytes after the size are 0.
+All places count from the start of the first entry.
+
+| Bytes after the size | What they hold | What they become |
+|-------|---------------------------------------|---------------------------|
+| 0-3   | `b`, the way back from here to an entry that several share | `t - b`, but `t` if they are `t` |
+| 4-7   | the way from here to the function     | the way to it from the end of the last function |
+| 8-11  | the size of the function              | stay                      |
+| 12    | 4 if an address follows, in entries with a size above 16 | stays |
+| 13-16 | in that case, the way from here to the function's exception table | the way to it from the last such table |
+
+`t` is 1 more than the way to here from the entry that the last changed entry
+pointed to with its `b`, or from the start of the first entry if none came
+before. That entry may be in front of the run, so its place may be below 0. An
+entry that did not change has no part in this. Most entries have the same
+number there as the one before, and 0 still means the same.
