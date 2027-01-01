@@ -1047,6 +1047,9 @@ impl Parser {
         let &Part { s, from, to, state } = part;
         let n = to - from;
         let text = Bytes(s);
+        // For matches that may be long: looking past the end of the part, where
+        // they are cut, would take time in proportion to the block for each.
+        let in_part = Bytes(&s[..to]);
         assert!(0 < n && n <= PART);
         let slots = self.path.slots.as_mut_ptr();
         let far = self.path.far.as_mut_ptr();
@@ -1154,8 +1157,8 @@ impl Parser {
                     let fresh = run == 0 && i > 0;
                     let literal = pick(fresh & (same > 0), NONE, base + price * 4);
                     let mut len = pick(fresh | brief, 0, same);
-                    if len == 32 {
-                        len += text.common(at + 32 - rep as usize, at + 32);
+                    if len == 32 && at + 32 < to {
+                        len += in_part.common(at + 32 - rep as usize, at + 32);
                     }
                     let len = len.min(n - i);
                     let row = state.row(0);
@@ -1197,7 +1200,7 @@ impl Parser {
                         if again {
                             continue;
                         }
-                        let len = text.common(at - off as usize, at).min(n - i);
+                        let len = in_part.common(at - off as usize, at);
                         let row = state.row(kind);
                         let prices = self.prices.seqs(row);
                         K::offer::<W>(here, prices, base, off, 1, len);
@@ -1334,12 +1337,12 @@ impl Parser {
         reps: [u32; 3],
         off: u32,
     ) -> (usize, u32) {
-        let text = Bytes(part.s);
+        let text = Bytes(&part.s[..part.to]);
         let (at, room) = (part.from + i, part.to - part.from - i);
         let mut best = (LONGEST.min(room), off);
         let mut off = off as usize;
         for _ in 0..OLDER {
-            let len = text.common(at - off, at).min(room);
+            let len = text.common(at - off, at);
             if len > best.0 && !reps.contains(&(off as u32)) {
                 best = (len, off as u32);
                 let key = key + self.prices.off(off as u32);
