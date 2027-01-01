@@ -106,6 +106,15 @@ impl Batch {
             farthest,
         }
     }
+
+    /// At least what the long lengths add up to, or so much that no buffer has
+    /// room for it. Adding that to sizes of buffers does not overflow, even
+    /// where `usize` has 32 bits.
+    #[inline(always)]
+    pub(crate) fn long(&self, sums: &Sums) -> usize {
+        let most = self.big[..sums.big].iter().max().map_or(0, |&v| v as u64);
+        (most * sums.big as u64).min(1 << 28) as usize
+    }
 }
 
 /// Where unpacking a chunk has got to.
@@ -776,10 +785,8 @@ fn run<K: Kernel, const DELTA: bool>(st: &mut State, c: &Chunk) -> Result<usize,
         let n = cmds.len();
         let sums = b.sums(n);
         let room = st.out.len().saturating_sub(SLACK + 16);
-        // Long lengths are in the list, not in the totals. No batch has room
-        // for more than its longest one, so this cannot overflow.
-        let long = b.big[..sums.big].iter().map(|&v| v as usize).max();
-        let long = long.unwrap_or(0) * sums.big;
+        // Long lengths are in the list, not in the totals.
+        let long = b.long(&sums);
         let sure = st.op + sums.total + long <= room
             && lp + sums.lits + long <= c.n_lits
             && sums.nearest > 0

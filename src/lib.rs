@@ -832,6 +832,37 @@ mod tests {
         );
     }
 
+    /// Sixteen matches of 2^28 bytes add up to nothing in 32 bits, which must
+    /// not pass for room.
+    #[test]
+    fn endless_matches_are_refused() {
+        // Eight literals, then the matches, with offsets of 1.
+        let mut lz = vec![0, 8, 0, 1, 7, 0, 0, 16, 0, 0, 16, 64];
+        lz.extend([&[0][..], &[0x3C; 16], &[0], &[0xFF; 16], &[0, 0]].concat());
+        // The same in a block of level 9.
+        let deep = "0001000808000000000000800000000000000080000000000000008000000000\
+             00000080000000000107000110000000400437809d951c569b142782ac0effd3\
+             01000a01db0c0f0d00004606091a050100004000322f07140a592001490a907e\
+             209e";
+        let digit = |c: u8| (c as char).to_digit(16).unwrap() as u8;
+        let deep: Vec<u8> = deep.bytes().map(digit).collect();
+        let deep: Vec<u8> = deep.chunks(2).map(|c| c[0] << 4 | c[1]).collect();
+        for (typ, mut body, shortest) in [(BLOCK_LZ, lz, 18), (BLOCK_DEEP, deep, 17)] {
+            let long = (1u32 << 28) - shortest;
+            body.extend([long; 16].iter().flat_map(|n| n.to_le_bytes()));
+            let mut frame = Vec::new();
+            write_header(&mut frame, false, 16, Some(1 << 16));
+            frame.push(typ);
+            frame.extend((1u32 << 16).to_le_bytes());
+            frame.extend((body.len() as u32).to_le_bytes());
+            frame.extend(body);
+            frame.push(END_MARK);
+            let mut out = vec![0; 1 << 16];
+            let got = Decompressor::new().decompress_to_slice(&frame, &mut out);
+            assert_eq!(got, Err(Error::Corrupt));
+        }
+    }
+
     #[test]
     fn catches_corruption() {
         let mut enc = compress(&b"hello world ".repeat(1000), &Options::default());

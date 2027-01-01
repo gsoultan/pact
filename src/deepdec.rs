@@ -263,15 +263,16 @@ impl Decoder {
 
 /// Decodes the stream `s` into `buf`.
 fn stream(rows: &mut Rows, s: &impl Stream, source: &mut Source, buf: &mut [u8], fast_x86: bool) {
-    let mut from = 0;
-    #[cfg(target_arch = "x86_64")]
-    if fast_x86 && buf.len() / LANES > 2 {
-        // The fast code looks two bytes back.
-        code(rows, s, source, buf, 0, 2);
-        // SAFETY: `fast_x86` is set only on CPUs with these features.
-        from = unsafe { x86::lanes(rows, s, source, buf) };
-    }
-    let _ = fast_x86;
+    let from = match fast_x86 && buf.len() / LANES > 2 {
+        #[cfg(target_arch = "x86_64")]
+        true => {
+            // The fast code looks two bytes back.
+            code(rows, s, source, buf, 0, 2);
+            // SAFETY: `fast_x86` is set only on CPUs with these features.
+            unsafe { x86::lanes(rows, s, source, buf) }
+        }
+        _ => 0,
+    };
     code(rows, s, source, buf, from, usize::MAX);
 }
 
@@ -441,8 +442,7 @@ fn run<K: Kernel>(
         // Long lengths are in the list, not in the totals, which have them as
         // `BIG`. If those are plain, others may still not be, so the bound for
         // both kinds of literals includes them all.
-        let long = b.big[..sums.big].iter().map(|&v| v as usize).max();
-        let long = long.unwrap_or(0) * sums.big;
+        let long = b.long(&sums);
         let plain = |&[l, _]: &[u8; 2]| match l as usize >= how.shortest {
             true => l as u32,
             false => 0,
