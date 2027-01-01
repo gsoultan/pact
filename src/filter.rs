@@ -14,7 +14,8 @@
 //!
 //! # What is stored
 //!
-//! A filtered block is these streams, one after the other:
+//! A filtered block is a few streams, one after the other. The last one has the
+//! bytes that stay and the others the operands:
 //!
 //! | stream | unit    | what it holds                                       |
 //! |--------|---------|-----------------------------------------------------|
@@ -27,169 +28,10 @@
 //! | jumps  | 2 bytes | jumps                                               |
 //! | main   | 1 byte  | all other bytes of the block, in order              |
 //!
-//! Units are big-endian: the high bytes repeat most, and like this they are
-//! next to the opcode of the last match rather than inside the unit. The side
-//! information says how long the streams are and where in the block the code
-//! and the tables are:
-//!
-//! ```text
-//! varint x 7   units in each stream from wides to jumps
-//! varint       runs
-//! for each run:
-//!     varint   units of 4 KiB between the end of the last run, or the start
-//!              of the block, and this one
-//!     varint   its length in units of 4 KiB << 3 | kind
-//!     varint   code: bytes from the base to the start of the run
-//!              table: bytes from the start of the run to the first record
-//! ```
-//!
-//! | kind | what the run holds                 | bytes in a record |
-//! |------|------------------------------------|-------------------|
-//! | 0    | 32-bit code                        |                   |
-//! | 1    | 64-bit code                        |                   |
-//! | 2    | 64-bit code that is not linked yet |                   |
-//! | 3    | relocations                        | 24                |
-//! | 4    | pairs of numbers                   | 8                 |
-//! | 5    | unwind entries                     | varies            |
-//! | 6    | ARM64 code                         |                   |
-//!
-//! A run may end at the end of the block instead of a multiple of 4 KiB. The
-//! base of code is in the block, and the first record of a table starts less
-//! than one record into the run, or less than 4 KiB for unwind entries. The
-//! main stream has whatever the block has and the others do not:
-//! `raw - 8 * wides - 4 * (imms + disps + addrs + calls + jumps)` bytes. A
-//! filtered block has at most `raw + raw / 8` bytes, and no count of units is
-//! above `raw / 5`.
-//!
-//! Everything between runs goes to the main stream as it is.
-//!
-//! # x86 code
-//!
-//! A run of x86 code is taken apart from its first byte on, one instruction after
-//! the other, until fewer than 32 bytes are left. Those go to the main stream
-//! as they are. So do all bytes of an instruction but its 32-bit and 64-bit
-//! operands:
-//!
-//! - A displacement of 32 bits goes to `disps`, or to `addrs` if there is
-//!   neither a base nor an index (mod 0, r/m 5, without a SIB byte).
-//! - An immediate of 32 bits goes to `imms`, one of 64 bits to `wides`.
-//! - The operand of E8 goes to `calls`, those of E9 and 0F 80 to 0F 8F to
-//!   `fars` and `jumps`.
-//!
-//! Calls, jumps and, in 64-bit code, addresses of data are stored in the code
-//! as distances from the end of the instruction. The streams have them plus
-//! that end, counted from the base of the run, modulo 2^32. The encoder puts
-//! the base at the start of the program that the code belongs to, so that
-//! copies of a program in an archive look the same. In code that is not
-//! linked, only the jumps are changed, as calls and addresses are still 0.
-//!
-//! Each jump has a unit in `jumps`, which counts from the last target, 0 at
-//! the start of the block: `target - last + 0x7F80` modulo 2^32, if that is
-//! below 0xFF00. Otherwise the target is in `fars`, and the unit is 0xFFFF if
-//! the distance in the code fits in 16 bits, signed, and else 0xFFFE. After
-//! 0xFFFE, `last` stays what it was: it follows the jumps within a function,
-//! not those out of it.
-//!
-//! # ARM64 code
-//!
-//! Every instruction has 4 bytes here, and one without its distance would have
-//! hardly fewer. So a run stays in one piece in the main stream, and distances
-//! become addresses where they are. From the start of the run on, each 4 bytes
-//! are a little-endian number, `p` bytes after the base. Two kinds change:
-//!
-//! - BL, a call, has 100101 in the high six bits and a distance in the other
-//!   26. It gets `p / 4` more, modulo 2^26.
-//! - ADRP, the page of an address, has 1 in the high bit and 10000 in bits 28
-//!   to 24. Its distance has 21 bits, the low two in bits 30 and 29 and the
-//!   others in bits 23 to 5. It gets `p / 4096` more, modulo 2^21.
-//!
-//! # Tables
-//!
-//! A table goes to the main stream, too, and takes as many bytes there. Those
-//! before the first record and after the last whole one stay as they are. All
-//! numbers are little-endian, as in the file, and wrap. What is counted from
-//! the record before is counted from 0 in the first one.
-//!
-//! Relocations are what 64-bit ELF files have for each address that is only
-//! known when the program is loaded: where it is, what to do there, and with
-//! what. They become three columns of 8-byte numbers: the first of every
-//! record less the one before it, then the second ones, then the third ones.
-//!
-//! Pairs of 32-bit numbers, both of which grow, are in the index of the unwind
-//! tables. Each number becomes what it is more than that in the pair before.
-//!
-//! Unwind entries (`.eh_frame` in ELF files) say how to leave each function.
-//! An entry is a size of 4 bytes and that many bytes, and the next one follows
-//! at once. The first one that does not fit in the run ends the table. Those
-//! of 16 bytes and more change, unless the first four are 0:
-//!
-//! | bytes | what they hold                        | what they become          |
-//! |-------|---------------------------------------|---------------------------|
-//! | 0-3   | `b`, the way back from here to an     | `t - b`, but `t` if they  |
-//! |       | entry that several share              | are `t`                   |
-//! | 4-7   | the way from here to the function     | the way to it from the    |
-//! |       |                                       | end of the last function  |
-//! | 8-11  | the size of the function              | stay                      |
-//! | 12    | 4 if an address follows               | stays                     |
-//! | 13-16 | in that case, the way from here to    | the way to it from the    |
-//! |       | the function's exception table        | last such table           |
-//!
-//! `t` is 1 more than the way from the last shared entry to here. So most
-//! entries have the same number there, and 0 still means the same.
-//!
-//! # Instructions
-//!
-//! These are the rules for the length of an instruction. They are simpler
-//! than those of a processor, which costs a little compression where they are
-//! wrong, and nothing else.
-//!
-//! A prefix (26 2E 36 3E 64 65 66 67 F0 F2 F3) is an instruction of its own.
-//! In 64-bit code, 40 to 4F and the opcode after it are one instruction. That
-//! opcode may be any byte, but only stands for itself if it is one of 40 to
-//! 4F or a prefix. After the opcode come, by the opcode:
-//!
-//! ```text
-//! ModRM           00-3F if the low three bits are 0 to 3; 63 84-8F D0-D3
-//!                 D8-DF FE FF
-//! ModRM, imm8     6B 80 83 C0 C1 C6; 82 in 32-bit code
-//! ModRM, imm32    69 81 C7
-//! ModRM, ...      F6, with an imm8 if bits 4 and 5 of ModRM are 0
-//!                 F7, with an imm32 in that case
-//! imm8            00-3F if the low three bits are 4; 6A 70-7F A8 B0-B7 CD
-//!                 E0-E7 EB; D4 D5 in 32-bit code
-//! imm32           00-3F if the low three bits are 5; 68 A9 B8-BF
-//! imm64           B8-BF after 48 to 4F
-//! 2 bytes         C2 CA
-//! 3 bytes         C8
-//! rel32           E8 E9
-//! address         A0-A3: 8 bytes in 64-bit code, which stay, 4 in 32-bit
-//!                 code, which go to `addrs`
-//! 6 bytes         9A EA in 32-bit code
-//! nothing         all others
-//!
-//! After 0F:
-//! ModRM           all that are not below
-//! ModRM, imm8     0F 70-73 A4 AC BA C2 C4-C6
-//! rel32           80-8F
-//! opcode, ModRM   38, and with an imm8 3A
-//! nothing         04-0C 0E 24-27 30-37 39 3B-3F 77 A0-A2 A8-AA C8-CF
-//! ```
-//!
-//! C5, C4 and 62 are VEX and EVEX prefixes of 2, 3 and 4 bytes with the opcode
-//! after that. In 32-bit code they are so only if the next byte is C0 or more;
-//! else they have a ModRM byte. The map is 1 for C5, the low five bits of the
-//! next byte for C4 and the low three for 62. In map 1, a ModRM byte follows
-//! the opcode, unless that is 77, and an imm8 where there is one after 0F. A
-//! ModRM byte follows in maps 2, 5 and 6, and an imm8, too, in map 3. In other
-//! maps, the instruction ends before the opcode.
-//!
-//! 66 right before an opcode that has an imm32 belongs to that instruction
-//! and makes the immediate one of 16 bits, which stays.
-//!
-//! ModRM is followed by a SIB byte if mod is not 3 and r/m is 4, then by a
-//! displacement: 8 bits if mod is 1, which stay, or 32 bits if mod is 2, if
-//! mod is 0 and r/m is 5, or if mod is 0 and the low bits of the SIB byte are
-//! 5.
+//! Side information in front of the coded block says how long the streams are
+//! and where the code and the tables are. `docs/format.md` has the layout of
+//! that, and all rules: for the lengths of instructions, for addresses, and for
+//! each kind of table.
 
 use crate::{Error, varint};
 
