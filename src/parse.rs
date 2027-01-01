@@ -241,7 +241,7 @@ impl Table<'_> {
 /// Clears `t` to `1 << log` zeros without giving up its memory, and shrinks
 /// `log` for short inputs so that clearing stays cheap.
 fn fresh(t: &mut Vec<u32>, log: u32, len: usize) -> (u32, Table<'_>) {
-    let log = log.min((usize::BITS - len.leading_zeros()).max(10));
+    let log = log.min((usize::BITS - (len - 1).leading_zeros()).max(10));
     t.clear();
     t.resize(1 << log, 0);
     (log, Table(t))

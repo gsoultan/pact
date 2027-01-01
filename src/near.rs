@@ -40,8 +40,15 @@ use std::mem::MaybeUninit;
 const LOG: u32 = 14;
 /// Inputs of up to `SHORT` bytes use only `1 << SHORT_LOG` of them. Clearing
 /// all would take longer than the rest.
-const SHORT_LOG: u32 = 11;
+const SHORT_LOG: u32 = 12;
 const SHORT: usize = 1 << 12;
+/// How many bits of the text go into a hash: seven bytes and a bit of the
+/// next. With fewer there would be more matches, but short ones that save
+/// little and take as long as any.
+const OF: u32 = 57;
+/// The same for inputs of up to [`PIECE`] bytes, which have fewer long matches.
+const OF_PIECE: u32 = 40;
+const PIECE: usize = 1 << 17;
 /// The fast search stops this far before the end of the input, because it
 /// reads past the position it is at.
 const PAST: usize = 96;
@@ -109,11 +116,10 @@ pub(crate) fn fields(cmd: u8) -> (u8, u8, bool) {
     (cmd & 7, (cmd >> 3 & 15) + MIN as u8, cmd >= NEW)
 }
 
-/// Hashes seven bytes and a bit of the next. With fewer there would be more
-/// matches, but short ones that save little and take as long as any.
+/// Hashes the low `OF` bits of `v` for a table of `1 << BITS` entries.
 #[inline(always)]
-fn hash<const BITS: u32>(v: u64) -> usize {
-    (v.wrapping_mul(0x9E37_79B1_85EB_CA87 << 7) >> (64 - BITS)) as usize
+fn hash<const BITS: u32, const OF: u32>(v: u64) -> usize {
+    (v.wrapping_mul(0x9E37_79B1_85EB_CA87 << (64 - OF)) >> (64 - BITS)) as usize
 }
 
 /// The last position with each hash. Aligned because moving the base goes
@@ -184,15 +190,25 @@ impl Encoder {
     /// Appends the coded block for `src` to `dst`. Returns false, leaving
     /// `dst` as it was, if the block does not shrink.
     pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
-        match (self.fast_x86, src.len() <= SHORT) {
+        if src.len() <= SHORT {
+            self.encode_with::<SHORT_LOG, OF_PIECE>(dst, src)
+        } else if src.len() <= PIECE {
+            self.encode_with::<LOG, OF_PIECE>(dst, src)
+        } else {
+            self.encode_with::<LOG, OF>(dst, src)
+        }
+    }
+
+    fn encode_with<const BITS: u32, const OF: u32>(
+        &mut self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+    ) -> bool {
+        match self.fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
-            (true, true) => unsafe { self.encode_x86::<SHORT_LOG>(dst, src) },
-            // SAFETY: as above.
-            #[cfg(target_arch = "x86_64")]
-            (true, false) => unsafe { self.encode_x86::<LOG>(dst, src) },
-            (_, true) => self.encode_any::<Plain, SHORT_LOG>(dst, src),
-            (_, false) => self.encode_any::<Plain, LOG>(dst, src),
+            true => unsafe { self.encode_x86::<BITS, OF>(dst, src) },
+            _ => self.encode_any::<Plain, BITS, OF>(dst, src),
         }
     }
 
@@ -202,13 +218,21 @@ impl Encoder {
     /// The CPU must have AVX2, BMI1, BMI2 and LZCNT.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-    unsafe fn encode_x86<const BITS: u32>(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
-        self.encode_any::<x86::V3, BITS>(dst, src)
+    unsafe fn encode_x86<const BITS: u32, const OF: u32>(
+        &mut self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+    ) -> bool {
+        self.encode_any::<x86::V3, BITS, OF>(dst, src)
     }
 
-    /// The coder, for a table of `1 << BITS` entries.
+    /// The coder, for a table of `1 << BITS` entries and hashes of `OF` bits.
     #[inline(always)]
-    fn encode_any<K: Kernel, const BITS: u32>(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+    fn encode_any<K: Kernel, const BITS: u32, const OF: u32>(
+        &mut self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+    ) -> bool {
         if src.len() < 64 {
             return false;
         }
@@ -241,10 +265,10 @@ impl Encoder {
             // SAFETY: `dst` has room for as many bytes as the input takes, and
             // the literals start at most two heads later in it than in the
             // input.
-            unsafe { self.search::<K, BITS>(src, &mut at, stop, lits) };
+            unsafe { self.search::<K, BITS, OF>(src, &mut at, stop, lits) };
             if end == src.len() {
                 let lits = dst.spare_capacity_mut().get_mut(ahead..ahead + room);
-                self.search_end::<BITS>(src, &mut at, lits.unwrap_or(&mut []));
+                self.search_end::<BITS, OF>(src, &mut at, lits.unwrap_or(&mut []));
             }
             let from = (at.base as isize + at.from) as usize;
             // The last match may have gone past the end.
@@ -281,7 +305,7 @@ impl Encoder {
     /// From `lits` on there must be as much room as from `at.from` to the end
     /// of the input, less two [`HEAD`]s.
     #[inline(always)]
-    unsafe fn search<K: Kernel, const BITS: u32>(
+    unsafe fn search<K: Kernel, const BITS: u32, const OF: u32>(
         &mut self,
         src: &[u8],
         at: &mut Place,
@@ -347,7 +371,7 @@ impl Encoder {
                     let (cand, mut n, whole) = 'found: {
                         while pos < stop {
                             let v = text.u64(pos);
-                            let e = &mut t[hash::<BITS>(v)];
+                            let e = &mut t[hash::<BITS, OF>(v)];
                             let cand = *e as isize;
                             *e = pos as u16;
                             debug_assert!(cand < pos && pos < 1 << 16);
@@ -404,8 +428,8 @@ impl Encoder {
                     let found = pos;
                     pos += n as isize;
                     from = pos;
-                    t[hash::<BITS>(text.u64(pos - 2))] = (pos - 2) as u16;
-                    t[hash::<BITS>(text.u64(found + 2))] = (found + 2) as u16;
+                    t[hash::<BITS, OF>(text.u64(pos - 2))] = (pos - 2) as u16;
+                    t[hash::<BITS, OF>(text.u64(found + 2))] = (found + 2) as u16;
                     // Text often goes on at the offset before.
                     if text.u32(pos) == text.u32(pos + second) && pos < limit {
                         unlikely();
@@ -419,7 +443,7 @@ impl Encoder {
                         if n >= ML + LONG as usize {
                             *out.lens.sub(1) = long(&mut c.longs, n - ML);
                         }
-                        t[hash::<BITS>(text.u64(pos))] = pos as u16;
+                        t[hash::<BITS, OF>(text.u64(pos))] = pos as u16;
                         pos += n as isize;
                         from = pos;
                         (last, second) = (second, last);
@@ -449,7 +473,7 @@ impl Encoder {
     /// Every step is checked. `lits` is where the chunk's literals go. If it
     /// gets full the chunk is not worth it.
     #[inline(never)]
-    fn search_end<const BITS: u32>(
+    fn search_end<const BITS: u32, const OF: u32>(
         &mut self,
         src: &[u8],
         at: &mut Place,
@@ -459,7 +483,7 @@ impl Encoder {
         let mut pos = at.base + at.pos as usize;
         let mut from = (at.base as isize + at.from) as usize;
         while let Some(v) = src.get(pos..pos + 8) {
-            let h = hash::<BITS>(u64::from_le_bytes(v.try_into().unwrap()));
+            let h = hash::<BITS, OF>(u64::from_le_bytes(v.try_into().unwrap()));
             let e = &mut self.table.0[h];
             let cand = at.base + *e as usize;
             // This still fits: the search went on until PAST bytes before the
