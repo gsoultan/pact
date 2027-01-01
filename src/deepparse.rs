@@ -28,7 +28,7 @@ pub(crate) struct Seq {
 }
 
 /// How much text is parsed at a time. No match goes past the end of its part.
-pub(crate) const PART: usize = 1 << 17;
+pub(crate) const PART: usize = 1 << (17 - lz::SMALLER);
 /// Ways to a position that are kept the second time.
 const WAYS: usize = 4;
 /// Shortest match with a new offset.

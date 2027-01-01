@@ -38,7 +38,10 @@
 
 pub(crate) const MIN_MATCH: usize = 3;
 /// Raw bytes after which the encoder ends a chunk.
-pub(crate) const CHUNK: usize = 1 << 18;
+pub(crate) const CHUNK: usize = 1 << (18 - SMALLER);
+/// Fuzzers try small inputs, which would never fill a chunk. So for them the
+/// encoders cut 64 times as often.
+pub(crate) const SMALLER: u32 = if cfg!(fuzzing) { 6 } else { 0 };
 /// Limits on what a chunk may hold.
 pub(crate) const MAX_LITS: usize = 1 << 18;
 pub(crate) const MAX_SEQS: usize = 1 << 16;

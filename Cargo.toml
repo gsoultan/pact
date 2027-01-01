@@ -26,5 +26,8 @@ debug = 1
 [profile.bench]
 inherits = "release"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [workspace]
 members = ["screen"]
