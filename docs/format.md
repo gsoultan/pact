@@ -122,8 +122,8 @@ A section holds a known number of bytes `n`, called symbols here.
 | 3    | streams, coded with the code of the last mode 2 section of the same kind in this block |
 
 The mode is one byte. The kinds are literals, commands, length bytes and offset
-symbols. Modes 2 and 3 need at least 32 symbols, and mode 3 needs an earlier
-mode 2 section.
+symbols, and in a deep body the shares count as literals. Modes 2 and 3 need at
+least 32 symbols, and mode 3 needs an earlier mode 2 section.
 
 **Streams.** There are `s = 8` streams when `n` is 1024 or more, and otherwise
 2. First come the lengths of all but the last stream, a u16 each, then the
@@ -145,9 +145,9 @@ free value, counted in units of its own length.
 number of bytes that follow, then a forward bit stream, LSB first. It starts
 with 14 lengths of 3 bits for a small code of up to 7 bits, built the same way
 and written with the most significant bit of each code first. Then come the
-lengths of symbols 0 to `max` in that code: 0 to 11 are a length, 12 means 2
-to 9 absent symbols (3 more bits), and 13 means 10 to 137 of them (7 more
-bits). They must end exactly at `max`.
+lengths of symbols 0 to `max` in that code: 0 to 11 are a length, 12 means 2 to
+9 absent symbols (3 more bits), and 13 means 10 to 137 of them (7 more bits).
+They must end exactly at `max`.
 
 ## deep body
 
@@ -157,8 +157,8 @@ things differ: a match may be as short as two bytes, and most of the body is
 coded with the help of a model that learns from what the block has had so far.
 
 ```
-u8        flags: bit 0 plain literals are deltas, bit 1 weights follow;
-          other bits must be 0
+u8        flags: bit 0 plain literals are deltas, bit 1 weights follow, bit 2
+          starts for literals follow; other bits must be 0
 u8        s: runs of this many literals or more are plain; 0: none are
 varint    sequences, at most 2^16
 varint    literals after the last sequence, at most 2^18; not 0 when there are
@@ -169,6 +169,8 @@ varint    long length bytes, at most eight a sequence
 varint    words, at most 786,432
 if flag bit 1:
     20 bytes  32 weights of 5 bits each, LSB first
+if flag bit 2:
+    section   272 shares, see Starts
 u64 x 4   states, each in 2^31 to 2^63-1
 u32 x n   words
 if plain literals > 0:
@@ -211,22 +213,64 @@ At the end of a chunk every state is exactly 2^31, and there are no words left.
 
 ### Rows
 
-A row is 16 numbers `q[0]` to `q[15]`. Two rows predict each half. Both start
-as `q[i] = 2048 * i` at the start of each block, and the spans are their
-average: `f[i] = (a[i] + b[i] + 1) >> 1`. Once the half `h` is known, both rows
-learn it, before anything else is read: with `t[i] = i + 32752` for `i > h` and
-`t[i] = i` for the others, each number of the first row changes by
-`(t[i] - q[i]) >> 5`, and each of the second by `(t[i] - q[i]) >> 6`. The
-shifts round down.
+A row is 16 numbers `q[0]` to `q[15]`. Two rows predict each half, and the
+spans are their average: `f[i] = (a[i] + b[i] + 1) >> 1`. Once the half `h` is
+known, both rows learn it, before anything else is read: with
+`t[i] = i + 32752` for `i > h` and `t[i] = i` for the others, each number of
+the first row changes by `(t[i] - q[i]) >> 5`, and each of the second by
+`(t[i] - q[i]) >> 6`. The shifts round down.
 
-The low halves of literals have rows without the `i`: they start as
-`q[i] = 2047 * i` and learn from `t[i] = 32752` for `i > h` and 0 for the
-others. How much the two count depends on a weight `k` from 0 to 31: with
-`w = floor(k * 65535 / 31)`, `f[i]` is
+The low halves of literals have rows without the `i`: they learn from
+`t[i] = 32752` for `i > h` and 0 for the others. How much the two count depends
+on a weight `k` from 0 to 31: with `w = floor(k * 65535 / 31)`, `f[i]` is
 `(a[i] * w >> 16) + (b[i] * (65535 - w) >> 16) + i`. There are 32 weights, one
 for each high half of a literal, and 16 later ones for the first literal of a
 run. All are 16 at the start of a block, and stay as they are until a chunk
 brings new ones.
+
+### Starts
+
+What a row is at the start of a block follows from a list of 16 shares, one for
+each symbol. A share is a number from 0 to 15 that stands for an amount:
+
+| Share  | 0 | 1  | 2  | 3  | 4  | 5  | 6  | 7   | 8   | 9   | 10  | 11  | 12  | 13   | 14   | 15   |
+|--------|---|----|----|----|----|----|----|-----|-----|-----|-----|-----|-----|------|------|------|
+| Amount | 0 | 16 | 23 | 32 | 45 | 64 | 91 | 128 | 181 | 256 | 362 | 512 | 724 | 1024 | 1448 | 2048 |
+
+With `s[i]` the sum of the amounts of all symbols below `i`, and `s[16]` that
+of all 16, `q[i]` is `floor(s[i] * 32752 / s[16]) + i`, and the same without
+the `+ i` for the low halves of literals. If all shares are 0, they count as
+equal.
+
+Each kind of byte has 17 lists: one for all rows of its high half, and one for
+each `high` for the rows of its low half. Here are those of commands, of length
+bytes and of offset symbols. Each digit is a share in hexadecimal, and the
+first is that of symbol 0.
+
+| Half        | Command            | Length byte, run   | Length byte, match | Offset symbol      |
+|-------------|--------------------|--------------------|--------------------|--------------------|
+| high        | `1dab75374427fdae` | `f643111111111111` | `fb98542232111191` | `ceeeffd111111111` |
+| low, 0      | `acaaadadaaaaaaaf` | `fedcb9a889656553` | `eeeffdeccdccccbb` | `ce8d8bbddddededf` |
+| low, 1      | `dfaaab765845586f` | `feecdccbbababca9` | `effeeffedefedded` | `cdcfcdcfcdcfcfcf` |
+| low, 2      | `faaac8656546966f` | `fefefeedfddcdcdc` | `deeedfeeeedecdfe` | `cdbebdcecdcfcdcf` |
+| low, 3      | `ffcb98666669797f` | `dcdbdbcbcfdacaca` | `efeeeeeeddddcddd` | `bdcebdbfcdcecdcf` |
+| low, 4      | `eddaaaa8898778af` | `fdecebececebdbda` | `eedeeffebccccdee` | `cdcecdcfcdcfcdcf` |
+| low, 5      | `dfb99b667754688e` | `dbffdaddd9dacad9` | `feddcefeddddeefe` | `cdcfcdcfcdcecdcf` |
+| low, 6      | `fdbaea968566b68e` | `f9fbecf9eaebfaea` | `dddcddfececccede` | `cdcfcdcf9a9b9a9c` |
+| low, 7      | `febba8655465559f` | `faebfaebeafbfafa` | `ddddddefeececdee` | `cdcfcdcfcdcfcdcf` |
+| low, 8      | `feebbab8989877af` | `eafbebfafaecead9` | `efdccddddeceffee` | `cdcfcdcfcdcfcdcf` |
+| low, 9      | `dfba9c656743575c` | `fdfbfcccebebdbdc` | `eeffeedededeeefd` | `cdcfcdcfcdcfcdcf` |
+| low, 10     | `fdbae9768655a67d` | `fdfbdcfaecebecdb` | `dceccefecacbbbdd` | `cdcfcdcfcdcfcdcf` |
+| low, 11     | `febaa865545444ad` | `ebdbdacadcd9dbf9` | `fffeebddceeefefe` | `cdcfcdcfcdcfcdcf` |
+| low, 12     | `18ddcdbc9b9888af` | `fdebedffeefdfcfd` | `dfcebbdedbeecdee` | `ffffffffffffffff` |
+| low, 13     | `1ccedeccab98898f` | `dcecfceadcdcecfd` | `bbacccab9decdebf` | `ffffffffffffffff` |
+| low, 14     | `1acdedcba999978f` | `fba8666544433211` | `fa87543221122111` | `ffffffffffffffff` |
+| low, 15     | `1bdfdebcaa98777f` | `f555555555555555` | `f222222222222222` | `ffffffffffffffff` |
+
+Literals have no fixed lists. The first chunk of a block in which `s` is not 1
+may bring them with flag bit 2: first the 16 shares for high halves, then 16
+for low halves with each `high` from 0 on. If it does not, all those shares are
+0. No other chunk may have that flag, and no share may be above 15.
 
 ### Contexts
 

@@ -9,15 +9,17 @@
 //! of bytes, and each byte is predicted from what was coded before it.
 //!
 //! ```text
-//! u8      flags: bit 0 plain literals are deltas, bit 1 new weights follow
+//! u8      flags: bit 0 plain literals are deltas, bit 1 new weights follow,
+//!         bit 2 a start for literals follows
 //! u8      how long a run of literals must be to be plain, or 0 for never
 //! varint  sequences, varint literals after the last one
 //! varint  plain literals
 //! varint  bytes of extra bits, varint long length bytes, varint words
 //! if flag bit 1: 32 weights of 5 bits, the first in the lowest bits
+//! if flag bit 2: a section with a start                 (see `huff`)
 //! 4 u64   the coder's states
 //! the words, u32 each
-//! if plain literals > 0: a section with them            (see `huff`)
+//! if plain literals > 0: a section with them
 //! the extra bits, then the long length bytes
 //! ```
 //!
@@ -37,6 +39,12 @@
 //!
 //! The low halves of literals are different in one way: how much each of
 //! their rows counts depends on the high half and is sent with the chunk.
+//!
+//! # Starts
+//!
+//! A block starts with nothing learned. For literals, the first chunk that may
+//! predict any can say how often each byte comes, and all their rows start from
+//! that. Everything else starts from what is typical.
 //!
 //! # Lanes
 //!
@@ -60,6 +68,7 @@ pub(crate) const MIN_MATCH: usize = 2;
 
 pub(crate) const FLAG_DELTA: u8 = 1;
 pub(crate) const FLAG_WEIGHTS: u8 = 2;
+pub(crate) const FLAG_START: u8 = 4;
 
 /// Counts are out of `1 << F_BITS`.
 pub(crate) const F_BITS: u32 = 15;
@@ -110,10 +119,114 @@ const fn rows(counted: bool) -> [Row; 17] {
     t
 }
 
-/// What counted and bare rows move towards, by symbol, and at 16 what they
-/// start as.
+/// What counted and bare rows move towards, by symbol, and at 16 what those of
+/// literals start as unless a block says something else.
 pub(crate) static COUNTED: [Row; 17] = rows(true);
 pub(crate) static BARE: [Row; 17] = rows(false);
+
+/// Sixteen shares, one for each symbol, from 0 to 15: nothing, then 16, and
+/// from there on each is larger than the last by the square root of two.
+pub(crate) type Shares = [u8; 16];
+/// What the halves of some kind of byte start from: the shares of the high
+/// half, then those of the low half for each high one.
+pub(crate) type Start = [Shares; 17];
+pub(crate) const START_LEN: usize = size_of::<Start>();
+/// What literals start from unless the block says something else.
+pub(crate) const NO_START: Start = [[0; 16]; 17];
+
+pub(crate) static SHARES: [u16; 16] = [
+    0, 16, 23, 32, 45, 64, 91, 128, 181, 256, 362, 512, 724, 1024, 1448, 2048,
+];
+
+/// The row that gives each symbol its share, or the same to all if there are
+/// none.
+const fn divide(shares: &Shares, counted: bool) -> Row {
+    let mut t = row(16, counted);
+    let (mut sum, mut i) = (0, 0);
+    while i < 16 {
+        sum += SHARES[shares[i] as usize & 15] as u32;
+        i += 1;
+    }
+    let (mut below, mut i) = (0, 0);
+    while sum > 0 && i < 16 {
+        t.0[i] = (below * ROW_SUM as u32 / sum) as i16 + if counted { i as i16 } else { 0 };
+        below += SHARES[shares[i] as usize & 15] as u32;
+        i += 1;
+    }
+    t
+}
+
+/// Where commands, the lengths of runs, those of matches, and offset symbols
+/// start from: what is typical of the first 128 KiB of all kinds of files.
+/// Literals have nothing typical.
+#[rustfmt::skip]
+const STARTS: [[u64; 17]; 4] = [
+    // The high halves of commands, and the low ones by those.
+    [
+        0x1dab75374427fdae,
+        0xacaaadadaaaaaaaf, 0xdfaaab765845586f, 0xfaaac8656546966f, 0xffcb98666669797f,
+        0xeddaaaa8898778af, 0xdfb99b667754688e, 0xfdbaea968566b68e, 0xfebba8655465559f,
+        0xfeebbab8989877af, 0xdfba9c656743575c, 0xfdbae9768655a67d, 0xfebaa865545444ad,
+        0x18ddcdbc9b9888af, 0x1ccedeccab98898f, 0x1acdedcba999978f, 0x1bdfdebcaa98777f,
+    ],
+    // The length bytes of runs.
+    [
+        0xf643111111111111,
+        0xfedcb9a889656553, 0xfeecdccbbababca9, 0xfefefeedfddcdcdc, 0xdcdbdbcbcfdacaca,
+        0xfdecebececebdbda, 0xdbffdaddd9dacad9, 0xf9fbecf9eaebfaea, 0xfaebfaebeafbfafa,
+        0xeafbebfafaecead9, 0xfdfbfcccebebdbdc, 0xfdfbdcfaecebecdb, 0xebdbdacadcd9dbf9,
+        0xfdebedffeefdfcfd, 0xdcecfceadcdcecfd, 0xfba8666544433211, 0xf555555555555555,
+    ],
+    // The length bytes of matches.
+    [
+        0xfb98542232111191,
+        0xeeeffdeccdccccbb, 0xeffeeffedefedded, 0xdeeedfeeeedecdfe, 0xefeeeeeeddddcddd,
+        0xeedeeffebccccdee, 0xfeddcefeddddeefe, 0xdddcddfececccede, 0xddddddefeececdee,
+        0xefdccddddeceffee, 0xeeffeedededeeefd, 0xdceccefecacbbbdd, 0xfffeebddceeefefe,
+        0xdfcebbdedbeecdee, 0xbbacccab9decdebf, 0xfa87543221122111, 0xf222222222222222,
+    ],
+    // The symbols of offsets.
+    [
+        0xceeeffd111111111,
+        0xce8d8bbddddededf, 0xcdcfcdcfcdcfcfcf, 0xcdbebdcecdcfcdcf, 0xbdcebdbfcdcecdcf,
+        0xcdcecdcfcdcfcdcf, 0xcdcfcdcfcdcecdcf, 0xcdcfcdcf9a9b9a9c, 0xcdcfcdcfcdcfcdcf,
+        0xcdcfcdcfcdcfcdcf, 0xcdcfcdcfcdcfcdcf, 0xcdcfcdcfcdcfcdcf, 0xcdcfcdcfcdcfcdcf,
+        0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+    ],
+];
+
+/// The shares that the digits of `row` stand for.
+const fn digits(row: u64) -> Shares {
+    let mut t = [0; 16];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = (row >> (60 - 4 * i)) as u8 & 15;
+        i += 1;
+    }
+    t
+}
+
+/// The same as shares.
+pub(crate) static TYPICAL: [Start; 4] = {
+    let mut t = [[[0; 16]; 17]; 4];
+    let mut i = 0;
+    while i < 4 * 17 {
+        t[i / 17][i % 17] = digits(STARTS[i / 17][i % 17]);
+        i += 1;
+    }
+    t
+};
+
+/// The same as rows.
+static FIRST: [[Row; 17]; 4] = {
+    let mut t = [[Row([0; 16]); 17]; 4];
+    let mut i = 0;
+    while i < 4 * 17 {
+        t[i / 17][i % 17] = divide(&digits(STARTS[i / 17][i % 17]), true);
+        i += 1;
+    }
+    t
+};
 
 /// Moves `q` a step of 1/2^`R` of the way to `to`. Entries that were apart
 /// stay apart: none moves by more than the gap to the next one shrinks.
@@ -200,16 +313,47 @@ pub(crate) const SPARE: usize = 12;
 /// Every row there is.
 pub(crate) struct Rows(Vec<Row>);
 
+/// Fills a table for low halves with what those start from. Its rows have the
+/// high half in the four bits of their number from bit `at` on.
+#[inline(always)]
+fn by_high(table: &mut [Row], start: &[Row; 17], at: u32) {
+    for (i, row) in table.iter_mut().enumerate() {
+        *row = start[1 + (i >> at & 15)];
+    }
+}
+
 impl Rows {
     pub(crate) fn new() -> Self {
         Rows(vec![COUNTED[16]; ROWS + SPARE])
     }
 
-    /// Forgets everything learned. Every block starts like this.
+    /// Forgets what the block before left in all rows but those of literals.
+    #[inline(always)]
     pub(crate) fn reset(&mut self) {
-        let (counted, bare) = self.0[..ROWS].split_at_mut(LIT_LO[0]);
-        counted.fill(COUNTED[16]);
-        bare.fill(BARE[16]);
+        let t = &mut self.0;
+        let [cmds, runs, lens, offs] = &FIRST;
+        t[CMD_HI[0]..CMD_LO[0]].fill(cmds[0]);
+        by_high(&mut t[CMD_LO[0]..CMD_LO[1]], cmds, 8);
+        by_high(&mut t[CMD_LO[1]..LEN_HI[0]], cmds, 4);
+        for (m, start) in [runs, lens].into_iter().enumerate() {
+            for hi in LEN_HI {
+                t[hi + (m << 4)..][..16].fill(start[0]);
+            }
+            by_high(&mut t[LEN_LO[0] + (m << 9)..][..512], start, 5);
+            by_high(&mut t[LEN_LO[1] + (m << 8)..][..256], start, 4);
+        }
+        t[OFF_HI[0]..OFF_LO[0]].fill(offs[0]);
+        by_high(&mut t[OFF_LO[0]..LIT_HI[0]], offs, 3);
+    }
+
+    /// Makes `start` what literals start from. No shares at all is for when
+    /// nothing is known.
+    #[inline(always)]
+    pub(crate) fn reset_literals(&mut self, start: &Start) {
+        let t = &mut self.0;
+        t[LIT_HI[0]..LIT_LO[0]].fill(divide(&start[0], true));
+        let low = start.map(|s| divide(&s, false));
+        by_high(&mut t[LIT_LO[0]..ROWS], &low, 0);
     }
 
     /// The rows for literals, which the encoder may have to put back.
@@ -601,7 +745,56 @@ mod tests {
             assert_eq!(enc[1], limit);
             flags |= enc[0];
         }
-        assert_eq!(flags, FLAG_WEIGHTS);
+        assert_eq!(flags, FLAG_WEIGHTS | FLAG_START);
+    }
+
+    /// A start for literals has to earn what it takes.
+    #[test]
+    fn few_literals_have_no_start() {
+        let mut r = Rng::new(29);
+        let (mut e, mut d) = (encoders(), decoders());
+        for (pairs, flag) in [(100, 0), (1000, FLAG_START)] {
+            let src: Vec<u8> = (0..pairs)
+                .flat_map(|_| {
+                    let digit = r.below(10) as u8;
+                    [b'0' + digit, b'a' + 2 * digit + r.below(3) as u8]
+                })
+                .collect();
+            let enc = check(&mut e, &mut d, &src, &format!("{pairs} pairs")).unwrap();
+            assert_eq!(enc[1], 0, "no literals are plain");
+            assert_eq!(enc[0] & FLAG_START, flag, "{pairs} pairs");
+        }
+    }
+
+    /// Only the first chunk that may predict literals can have a start.
+    #[test]
+    fn starts_come_first() {
+        // Three literals, which are plain and so do not care.
+        let chunk = |shortest: u8, share: Option<u8>| {
+            let mut c = vec![0, shortest, 0, 3, 3, 0, 0, 0];
+            if let Some(share) = share {
+                c[0] = FLAG_START;
+                c.extend([1, share]); // the same share for all
+            }
+            c.extend([LOW; LANES].iter().flat_map(|x| x.to_le_bytes()));
+            c.extend(b"\0abc");
+            c
+        };
+        let (d, slow) = decoders();
+        for mut d in [d, slow] {
+            let mut good = |chunks: &[Vec<u8>]| {
+                let mut out = vec![0; 3 * chunks.len()];
+                let good = d.decode(&mut out, &chunks.concat()).is_ok();
+                assert!(!good || out == b"abc".repeat(chunks.len()));
+                good
+            };
+            assert!(good(&[chunk(1, None), chunk(2, None), chunk(2, None)]));
+            assert!(good(&[chunk(1, None), chunk(2, Some(15)), chunk(3, None)]));
+            assert!(!good(&[chunk(2, Some(16))]));
+            assert!(!good(&[chunk(1, Some(15))]));
+            assert!(!good(&[chunk(2, Some(15)), chunk(2, Some(15))]));
+            assert!(!good(&[chunk(2, None), chunk(2, Some(15))]));
+        }
     }
 
     /// Damaged blocks must not panic, and both decoders must agree on them.
@@ -644,9 +837,10 @@ mod tests {
     fn no_symbol_loses_its_last_count() {
         let mut r = Rng::new(3);
         for round in 0..200 {
-            let mut counted = [COUNTED[16]; 2];
-            let mut bare = [BARE[16]; 2];
             let some = 1 + r.below(16);
+            let start = std::array::from_fn(|_| (r.below(16) * r.below(2)) as u8);
+            let mut counted = [divide(&start, true); 2];
+            let mut bare = [divide(&start, false); 2];
             for _ in 0..2000 {
                 let s = match round % 3 {
                     0 => r.below(16),
@@ -662,6 +856,31 @@ mod tests {
                     assert!(f.is_sorted_by(|a, b| a < b), "{f:?}");
                 }
             }
+        }
+    }
+
+    /// Shares turn into rows that give each symbol its part.
+    #[test]
+    fn rows_divide_by_shares() {
+        assert_eq!(divide(&[0; 16], true), COUNTED[16]);
+        assert_eq!(divide(&[0; 16], false), BARE[16]);
+        assert_eq!(divide(&[7; 16], false), BARE[16]);
+        for s in 0..16 {
+            let mut one = [0; 16];
+            one[s] = 1;
+            assert_eq!(divide(&one, true), COUNTED[s]);
+            assert_eq!(divide(&one, false), BARE[s]);
+        }
+        // Two steps are twice as much.
+        let t = divide(&[15, 13, 11, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15], false);
+        let whole = ROW_SUM as i32 * 8 / (8 + 4 + 2 + 1 + 8);
+        assert_eq!(t.0[1] as i32, whole);
+        assert_eq!(t.0[4..], [t.0[4]; 12]);
+        assert!((t.0[2] - t.0[1]).abs_diff(t.0[1] / 2) < 2);
+        // Typical rows give every symbol some.
+        for row in FIRST.as_flattened() {
+            assert!(row.0[0] == 0 && row.0[15] < ROW_SUM);
+            assert!(row.0.is_sorted_by(|a, b| a + 1 < *b), "{row:?}");
         }
     }
 

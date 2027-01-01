@@ -10,6 +10,8 @@ use crate::varint;
 /// Expands blocks. Keep one per thread to reuse its tables.
 pub(crate) struct Decoder {
     rows: Rows,
+    /// Whether the block has yet to come to a chunk that predicts literals.
+    fresh: bool,
     weights: Weights,
     code: huff::Decoder,
     plain: Box<[u8]>,
@@ -69,6 +71,7 @@ impl Decoder {
     pub(crate) fn new() -> Self {
         Decoder {
             rows: Rows::new(),
+            fresh: true,
             weights: EVEN,
             code: huff::Decoder::default(),
             plain: vec![0; lz::MAX_LITS + SLACK].into(),
@@ -93,7 +96,13 @@ impl Decoder {
     /// Decodes the block `src` into `out`, which must be exactly the block's
     /// raw length.
     pub(crate) fn decode(&mut self, out: &mut [u8], src: &[u8]) -> Result<(), Error> {
-        self.rows.reset();
+        match self.fast_x86 {
+            // SAFETY: `fast_x86` is set only on CPUs with these features.
+            #[cfg(target_arch = "x86_64")]
+            true => unsafe { x86::reset(&mut self.rows) },
+            _ => self.rows.reset(),
+        }
+        self.fresh = true;
         self.weights = EVEN;
         self.code.reset();
         let mut st = State {
@@ -131,7 +140,7 @@ impl Decoder {
         };
         let flags = take(&mut p, 1)?[0];
         let shortest = take(&mut p, 1)?[0];
-        if flags & !(FLAG_DELTA | FLAG_WEIGHTS) != 0 {
+        if flags & !(FLAG_DELTA | FLAG_WEIGHTS | FLAG_START) != 0 {
             return Err(Error::Corrupt);
         }
         let n_seqs = number(&mut p, lz::MAX_SEQS)?;
@@ -151,6 +160,24 @@ impl Decoder {
                     *w = (bits >> (5 * i)) as u8 & 31;
                 }
             }
+        }
+        if shortest != 1 && std::mem::take(&mut self.fresh) {
+            let mut start = NO_START;
+            if flags & FLAG_START != 0 {
+                let list = start.as_flattened_mut();
+                self.code.decode(list, START_LEN, src, &mut p)?;
+                if list.iter().any(|&s| s > 15) {
+                    return Err(Error::Corrupt);
+                }
+            }
+            match self.fast_x86 {
+                // SAFETY: `fast_x86` is set only on CPUs with these features.
+                #[cfg(target_arch = "x86_64")]
+                true => unsafe { x86::reset_literals(&mut self.rows, &start) },
+                _ => self.rows.reset_literals(&start),
+            }
+        } else if flags & FLAG_START != 0 {
+            return Err(Error::Corrupt);
         }
         #[cfg(target_arch = "x86_64")]
         x86::prepare(&mut self.rows, &self.weights);
@@ -584,6 +611,24 @@ mod x86 {
     const SUM: usize = ROWS + 10;
     const IOTA: usize = ROWS + 11;
     const _: () = assert!(IOTA < ROWS + SPARE);
+
+    /// [`Rows::reset`] compiled for x86-64-v3.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn reset(rows: &mut Rows) {
+        rows.reset();
+    }
+
+    /// [`Rows::reset_literals`] compiled for x86-64-v3.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn reset_literals(rows: &mut Rows, start: &Start) {
+        rows.reset_literals(start);
+    }
 
     /// Fills in the spare rows.
     pub(super) fn prepare(rows: &mut Rows, weights: &Weights) {

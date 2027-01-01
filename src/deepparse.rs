@@ -504,14 +504,26 @@ impl Stats {
         for (r, c) in b.iter_mut().enumerate() {
             *c = low[r & 15];
         }
-        let short = std::array::from_fn(|l| ONE / 4 + ONE * 2 / (1 + l as u16));
-        self.old[C_LO[0]..L_HI].fill(short);
-        for kind in 0..2 {
-            for v in 0..lz::LONG as usize {
-                let c = (ONE as usize + ONE as usize * 60 / (v + 4)) as u16 / 2;
-                self.old[L_HI + kind][v >> 4] += c / 4;
-                self.old[L_LO + (kind << 4) + (v >> 4)][v & 15] = c;
+        // The rest starts like the coder's rows, and with more: it is less
+        // likely to be wrong.
+        let share = |s: &Shares| -> Tally {
+            let s = s.map(|s| SHARES[s as usize & 15] as u32);
+            let sum: u32 = s.iter().sum();
+            s.map(|s| (s * 32 * ONE as u32 / sum) as u16)
+        };
+        let [cmds, runs, lens, offs] = TYPICAL.each_ref().map(|t| t.map(|s| share(&s)));
+        self.old[C_HI[0]..C_LO[0]].fill(cmds[0]);
+        self.old[L_HI..L_LO].copy_from_slice(&[runs[0], lens[0]]);
+        self.old[O_HI..O_LO[0]].fill(offs[0]);
+        for h in 0..16 {
+            self.old[C_LO[0] + (h << 8)..][..256].fill(cmds[1 + h]);
+            self.old[C_LO[1] + h] = cmds[1 + h];
+            self.old[L_LO + h] = runs[1 + h];
+            self.old[L_LO + 16 + h] = lens[1 + h];
+            for class in 0..8 {
+                self.old[O_LO[0] + (class << 4) + h] = offs[1 + h];
             }
+            self.old[O_LO[1] + h] = offs[1 + h];
         }
     }
 }

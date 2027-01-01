@@ -6,6 +6,7 @@ use crate::deepparse::{self, PART, Parser, Seq};
 use crate::huff;
 use crate::lz;
 use crate::lzenc::split_offsets;
+use crate::optimal::log2;
 use crate::varint;
 
 /// Compresses blocks. Keep one per thread to reuse its tables.
@@ -160,7 +161,7 @@ impl Low {
 const LIMITS: [usize; 5] = [1, 8, 16, 32, 64];
 /// What a literal that is not plain counts extra for the time it takes the
 /// decoder, in 1/256 of a bit.
-const DEAR: u64 = 160;
+const DEAR: u64 = 144;
 
 /// The last of the [`LIMITS`] that a run of `n` literals reaches.
 #[inline(always)]
@@ -211,6 +212,10 @@ struct Writer {
     rows: Rows,
     /// The literals' rows before the chunk.
     saved: Vec<Row>,
+    /// Whether those are as they were at the start of the block.
+    fresh: bool,
+    /// What the literals start from in this chunk, coded.
+    start_list: Vec<u8>,
     weights: Weights,
     cmds: Vec<u8>,
     lens: Vec<u8>,
@@ -254,6 +259,8 @@ impl Writer {
             reps: lz::FIRST_REPS,
             rows,
             saved,
+            fresh: true,
+            start_list: Vec::with_capacity(huff::section_room(START_LEN)),
             weights: EVEN,
             cmds: Vec::with_capacity(lz::MAX_SEQS),
             lens: Vec::with_capacity(2 * lz::MAX_SEQS),
@@ -284,6 +291,8 @@ impl Writer {
         (self.from, self.to) = (0, 0);
         self.reps = lz::FIRST_REPS;
         self.rows.reset();
+        self.rows.reset_literals(&NO_START);
+        self.fresh = true;
         self.weights = EVEN;
         self.code.reset();
     }
@@ -368,6 +377,9 @@ impl Writer {
                 out.extend_from_slice(&bits.to_le_bytes()[..5]);
             }
         }
+        if flags & FLAG_START != 0 {
+            out.extend_from_slice(&self.start_list);
+        }
         for x in states {
             out.extend_from_slice(&x.to_le_bytes());
         }
@@ -451,11 +463,24 @@ impl Writer {
             let [raw, delta] = sum.each_ref().map(huff::cost);
             plain[k] = (raw.min(delta + n / 8), delta + n / 8 < raw);
         }
+        // What literals in runs of the first `k` classes would like to start from.
+        let start_for = |k: usize| {
+            let mut c = [0u32; 256];
+            for class in &counts[..k] {
+                for (c, n) in c.iter_mut().zip(&class[0]) {
+                    *c += n;
+                }
+            }
+            shares(&c)
+        };
         let start = self.bytes.len();
         let mut best = (plain[0].0, 0);
         let hopeless = all >= 1 << 14 && sum.iter().all(looks_random);
         if !hopeless {
             self.saved.copy_from_slice(self.rows.literals());
+            if self.fresh {
+                self.rows.reset_literals(&start_for(LIMITS.len()));
+            }
             let costs = self.model(c, usize::MAX);
             let mut others = 0;
             for k in 1..=LIMITS.len() {
@@ -468,14 +493,18 @@ impl Writer {
         }
         let k = best.1;
         let limit = LIMITS.get(k).map_or(usize::MAX, |&l| l);
-        if k < LIMITS.len() {
-            if !hopeless {
-                self.rows.literals().copy_from_slice(&self.saved);
-                self.bytes.truncate(start);
-                if k > 0 {
-                    self.model(c, limit);
+        if !hopeless && (self.fresh || k < LIMITS.len()) {
+            self.rows.literals().copy_from_slice(&self.saved);
+            self.bytes.truncate(start);
+            if k > 0 {
+                let cost = self.model(c, limit).iter().sum();
+                if self.fresh && self.start(c, limit, start, &start_for(k), cost) {
+                    *flags |= FLAG_START;
                 }
             }
+        }
+        self.fresh &= k == 0;
+        if k < LIMITS.len() {
             let list = &mut self.plain;
             let delta = plain[k].1;
             c.runs(|at, n, last| {
@@ -496,6 +525,29 @@ impl Writer {
         } else {
             limit as u8
         }
+    }
+
+    /// Models the literals in runs shorter than `limit` once more, now with
+    /// `shares` for what they start from. That is undone unless it saves more
+    /// than the list of shares takes. Before, they took `cost` bits, and come
+    /// from `start` on in the list.
+    fn start(&mut self, c: &Chunk, limit: usize, start: usize, shares: &Start, cost: u64) -> bool {
+        self.start_list.clear();
+        // SAFETY: this asks nothing of the CPU.
+        unsafe {
+            (self.code).encode::<false>(&mut self.start_list, shares.as_flattened(), 8, false)
+        };
+        self.bytes.truncate(start);
+        self.rows.reset_literals(shares);
+        let less = self.model(c, limit).iter().sum::<u64>() + 8 * self.start_list.len() as u64;
+        if less < cost {
+            return true;
+        }
+        self.code.reset();
+        self.bytes.truncate(start);
+        self.rows.literals().copy_from_slice(&self.saved);
+        self.model(c, limit);
+        false
     }
 
     /// Models the literals in runs shorter than `limit`: high halves are
@@ -597,6 +649,23 @@ fn stream(rows: &mut Rows, s: &impl Stream, buf: &mut [u8], bytes: &mut Vec<Halv
     };
     code(rows, s, &mut all, buf, 0, usize::MAX);
     bytes.len()
+}
+
+/// What bytes that come this often should start from.
+fn shares(counts: &[u32; 256]) -> Start {
+    let of = |counts: [u32; 16]| -> Shares {
+        let most = log2(counts.into_iter().max().unwrap_or(0).max(1));
+        // Half a bit less likely is one step down.
+        counts.map(|c| match c {
+            0 => 0,
+            c => 15u32.saturating_sub((most - log2(c) + 64) / 128).max(1) as u8,
+        })
+    };
+    let (sixteens, _) = counts.as_chunks::<16>();
+    std::array::from_fn(|i| match i {
+        0 => of(std::array::from_fn(|h| sixteens[h].iter().sum())),
+        _ => of(sixteens[i - 1]),
+    })
 }
 
 /// Whether bytes with these counts are so close to uniform that no context is
