@@ -34,7 +34,7 @@ const PLANS: [(Plan, u32); (MAX_LEVEL - MIN_LEVEL + 1) as usize] = [
     (Plan::Lazy { ways: 8, log: 17, lazy: 2 }, 23),
     (Plan::Lazy { ways: 16, log: 16, lazy: 2 }, 24),
     (Plan::Lazy { ways: 32, log: 17, lazy: 2 }, 24),
-    (Plan::Optimal, 24),
+    (Plan::Optimal, 26),
 ];
 
 fn plan(level: u32) -> (Plan, u32) {

@@ -8,6 +8,12 @@
 //! interval on the way up is marked with the position, so each visit finds
 //! the nearest match of each length. The method is that of the "lcpit" match
 //! finder of wimlib by Eric Biggers.
+//!
+//! For level 8 the tree covers only a window of the block, which takes less
+//! memory. When all its positions are visited it moves on by half its size: the
+//! half that stays is sorted again with the next, and marked as it was. What is
+//! further back is found through a table of hashes, which knows one place for
+//! each.
 
 use crate::bwt::{DEPTH, Sorter, ask, prefetch};
 
@@ -39,12 +45,14 @@ impl Match {
     }
 }
 
-/// The tree, kept between blocks for its memory.
+/// The tree of a part of the block: the window. It moves on in steps, and each
+/// time the part before the new positions is sorted again, so they find
+/// matches there too. Kept between blocks for its memory.
 #[derive(Default)]
 pub(crate) struct Finder {
     sorter: Sorter,
     /// An interval's parent and the parent's length, or once visited, the
-    /// last position that came by.
+    /// last position that came by. All positions here are in the window.
     intervals: Vec<u32>,
     /// A position's smallest interval, or once visited, the interval that
     /// this position was last seen in.
@@ -54,12 +62,26 @@ pub(crate) struct Finder {
     /// bits of its number, where a later one may take its place. Empty slots
     /// have 0 for both.
     alike: Vec<[u32; 2]>,
+    /// The last positions before the window by hashes of their first
+    /// [`FAR_MIN`] bytes, plus 1.
+    far: Vec<u32>,
+    far_log: u32,
+    /// How many positions the window has at most. It moves on by half of that.
+    window: usize,
+    /// Where the window starts in the block.
+    base: usize,
     next: usize,
-    /// How many positions there are.
+    /// How many positions there are to visit.
     end: usize,
     /// How far ahead visits have been followed, by position.
     hints: [u32; RING],
 }
+
+/// Bytes after the last position of a window that are sorted with it, so that
+/// matches there have their full length.
+const AFTER: usize = MAX_LEN as usize + 1;
+/// Positions before the window are found by this many bytes.
+const FAR_MIN: usize = 8;
 
 /// How far ahead memory is asked for.
 const AHEAD: usize = 12;
@@ -77,21 +99,145 @@ impl Finder {
     /// Prepares for the positions of `s`, from 0. Matches shorter than `min`
     /// are left out.
     pub(crate) fn start(&mut self, s: &[u8], min: u32) {
-        let n = s.len();
-        assert!(n <= 1 << POS_BITS);
-        self.next = 0;
-        self.end = n;
-        self.hints = [0; RING];
+        self.prepare(s, min, 1 << POS_BITS);
+        self.forget(s.len() / 8);
+    }
+
+    /// The same with a window of so many positions, for [`matches`](Self::matches).
+    pub(crate) fn start_window(&mut self, s: &[u8], min: u32, window: usize) {
+        self.prepare(s, min, window);
+        self.forget(window.min(s.len()) / 16);
+    }
+
+    /// Empties `alike` and gives it about `slots` slots.
+    fn forget(&mut self, slots: usize) {
+        self.alike.clear();
+        self.alike
+            .resize(slots.next_power_of_two().min(ALIKE), [0; 2]);
+    }
+
+    fn prepare(&mut self, s: &[u8], min: u32, window: usize) {
+        assert!(s.len() <= 1 << POS_BITS);
+        self.window = window;
+        let window = window.min(s.len());
+        let n = (window + AFTER).min(s.len());
         if self.intervals.len() < n {
             self.intervals.resize(n, 0);
             self.leaves.resize(n, 0);
         }
-        self.alike.clear();
-        self.alike
-            .resize((n / 8).next_power_of_two().min(ALIKE), [0; 2]);
+        self.far.clear();
+        if s.len() > window {
+            self.far_log = (window.ilog2() - 2).max(4);
+            self.far.resize(1 << self.far_log, 0);
+        }
+        self.load(s, 0, 0, min);
+    }
+
+    /// Moves the window on once all its positions were visited.
+    #[cold]
+    fn advance(&mut self, s: &[u8], min: u32) {
+        let step = self.window / 2;
+        let keep = self.end - step;
+        for p in self.base..self.base + step {
+            let h = self.far_slot(s, p);
+            self.far[h] = p as u32 + 1;
+        }
+        self.load(s, self.base + step, keep, min);
+    }
+
+    fn far_slot(&self, s: &[u8], p: usize) -> usize {
+        let v = u64::from_le_bytes(s[p..p + FAR_MIN].try_into().unwrap());
+        (v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - self.far_log)) as usize
+    }
+
+    /// Sorts the window from `base` on. Its first `seen` positions were
+    /// visited before.
+    fn load(&mut self, s: &[u8], base: usize, seen: usize, min: u32) {
+        let window = self.window;
+        let s = &s[base..];
+        self.base = base;
+        self.next = seen;
+        self.end = window.min(s.len());
+        self.hints = [0; RING];
+        let n = (window + AFTER).min(s.len());
         let sa = &mut self.intervals[..n];
-        self.sorter.run(s, sa, &mut self.leaves);
-        tree(s, sa, &mut self.leaves[..n], min);
+        self.sorter.run(&s[..n], sa, &mut self.leaves);
+        tree(&s[..n], sa, &mut self.leaves[..n], min);
+        self.revisit(seen);
+    }
+
+    /// Brings the tree to the state it has after visits to the first `n`
+    /// positions. From the last one down, each interval is marked just once.
+    fn revisit(&mut self, n: usize) {
+        let (iv, lv) = (&mut self.intervals[..], &mut self.leaves[..]);
+        for p in (0..n).rev() {
+            if let Some(q) = p.checked_sub(AHEAD) {
+                prefetch(iv, (lv[q] & POS) as usize);
+            }
+            let mut here = lv[p];
+            if p == 0 {
+                // It stays out of the tree; see `visit`.
+                lv[0] = 0;
+                break;
+            }
+            let mut up;
+            loop {
+                up = iv[(here & POS) as usize];
+                if up & !POS == 0 {
+                    break;
+                }
+                iv[(here & POS) as usize] = p as u32;
+                here = up;
+            }
+            if up == 0 {
+                if here != 0 {
+                    iv[(here & POS) as usize] = p as u32;
+                }
+                here = 0;
+            }
+            lv[p] = here;
+        }
+    }
+
+    /// Visits the next position as `visit` does, moving the window on first if
+    /// needed. Adds a match that starts before the window if that is longer.
+    ///
+    /// # Safety
+    /// There must be a next position in the block `s`, the one given at the
+    /// start, and `out` must have room for a match of each length up to
+    /// [`MAX_LEN`].
+    #[inline(always)]
+    pub(crate) unsafe fn matches(&mut self, s: &[u8], out: &mut [Match], min: u32) -> usize {
+        if self.next == self.end {
+            self.advance(s, min);
+        }
+        let at = self.base + self.next;
+        // SAFETY: as the caller promises, and there is a next position.
+        let mut n = unsafe { self.visit(out) };
+        if self.base > 0 && at + 64 <= s.len() {
+            if at + 64 + 16 <= s.len() {
+                let h = self.far_slot(s, at + 16);
+                prefetch(&self.far, h);
+            }
+            let longest = if n > 0 { out[0].len() } else { 0 };
+            let p = self.far[self.far_slot(s, at)] as usize;
+            if p > 0 && longest < MAX_LEN {
+                let p = p - 1;
+                let same = s[p..].iter().zip(&s[at..]).take(MAX_LEN as usize);
+                let len = same.take_while(|(a, b)| a == b).count() as u32;
+                if len > longest && len >= FAR_MIN as u32 {
+                    // SAFETY: there is room for a match of each length, and
+                    // none found yet is as long as this one.
+                    unsafe {
+                        let o = out.as_mut_ptr();
+                        std::ptr::copy(o, o.add(1), n);
+                        *o = Match::new(len, (at - p) as u32);
+                    }
+                    n += 1;
+                }
+            }
+        }
+        n
     }
 
     /// Notes the matches `found` at the position last visited, for
@@ -101,13 +247,13 @@ impl Finder {
         if let Some(m) = found.first()
             && m.len() == MAX_LEN
         {
-            let at = self.next - 1;
+            let at = self.base + self.next - 1;
             let slot = at & (self.alike.len() - 1);
             self.alike[slot] = [at as u32, m.off()];
         }
     }
 
-    /// How far before `at`, which was visited, the last position with the same
+    /// How far before `at` in the block, which was visited, the last position with the same
     /// [`MAX_LEN`] bytes is, or 0 if there is none or that is forgotten.
     #[inline(always)]
     pub(crate) fn older(&self, at: usize) -> usize {
@@ -119,8 +265,8 @@ impl Finder {
     /// first, each nearer than the one before. Returns how many there are.
     ///
     /// # Safety
-    /// `start` must have been given at least `next + 1` bytes, and `out` have
-    /// room for a match of each length up to [`MAX_LEN`].
+    /// The window must have a position `next`, and `out` have room for a match
+    /// of each length up to [`MAX_LEN`].
     #[inline(always)]
     pub(crate) unsafe fn visit(&mut self, out: &mut [Match]) -> usize {
         let now = self.next;
@@ -319,6 +465,41 @@ mod tests {
                 let got: Vec<_> = out[..k].iter().map(|m| (m.len(), m.off())).collect();
                 let all = slow(&s, i, 3);
                 assert_eq!(got, all, "case {case} position {i}");
+            }
+        }
+    }
+
+    /// With a window, matches must be right, and the nearest of each length is
+    /// found at least as far back as half the window.
+    #[test]
+    fn finds_matches_in_a_moving_window() {
+        let mut r = Rng::new(4);
+        let mut f = Finder::default();
+        for case in 0..60 {
+            let n = 2 + r.below(900) as usize;
+            let alpha = 1 + r.below(if case % 2 == 0 { 3 } else { 30 });
+            let mut s: Vec<u8> = (0..n).map(|_| r.below(alpha) as u8).collect();
+            let k = r.below(n as u32 / 2) as usize;
+            s.copy_within(..k, n - k);
+            let window = 2 * (1 + r.below(150) as usize);
+            f.start_window(&s, 3, window);
+            let mut out = [Match::default(); MAX_LEN as usize + 1];
+            for i in 0..n {
+                // SAFETY: one visit a position, and room for every length.
+                let k = unsafe { f.matches(&s, &mut out, 3) };
+                let got: Vec<_> = out[..k].iter().map(|m| (m.len(), m.off())).collect();
+                assert!(got.is_sorted_by(|a, b| a.0 > b.0 && a.1 > b.1));
+                for &(len, off) in &got {
+                    let (a, b) = (&s[i - off as usize..], &s[i..]);
+                    let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+                    assert_eq!(len, (same as u32).min(MAX_LEN), "case {case} position {i}");
+                }
+                for want in slow(&s, i, 3) {
+                    // The first position of a window finds and gives nothing.
+                    if (want.1 as usize) < window / 2 {
+                        assert!(got.contains(&want), "case {case} position {i}");
+                    }
+                }
             }
         }
     }
