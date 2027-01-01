@@ -30,7 +30,7 @@ const UNITS: usize = (1 << crate::MAX_BLOCK_LOG) / UNIT;
 /// How large level 5 makes a sample against the sort, if either may be better
 /// for the rest. What it is above that counts for the sort, but no more than
 /// up to the second number, as samples can be odd.
-const EVEN: f32 = 1.18;
+const EVEN: f32 = 1.2;
 const MOST: f32 = 1.3;
 /// What a change from one kind to the other has to gain, in the same terms.
 const CHANGE: f32 = 0.2;
@@ -44,7 +44,7 @@ const SORTED: usize = bwt::MAX_BLOCK & !0xFFF;
 impl Best {
     pub(crate) fn new() -> Self {
         Best {
-            deep: deepenc::Encoder::new(),
+            deep: deepenc::Encoder::new().smallest(),
             short: lzenc::Encoder::new(crate::DEEP_LEVEL - 1),
             sort: cm::Encoder::new(),
             quick: lzenc::Encoder::new(5),
@@ -111,7 +111,8 @@ impl Best {
             let lz = size(dst, ok);
             let ok = self.sort.encode(dst, sample, sample.len());
             let sorted = size(dst, ok);
-            let gain = (lz / sorted).min(MOST) - EVEN;
+            let share = unit.len() as f32 / UNIT as f32;
+            let gain = ((lz / sorted).min(MOST) - EVEN) * share;
             *changed = (both - CHANGE > sort, sort - CHANGE > both);
             (sort, both) = (sort.max(both - CHANGE) + gain, both.max(sort - CHANGE));
         }

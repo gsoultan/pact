@@ -1127,8 +1127,7 @@ mod tests {
         let mut src = vec![b' '; 2];
         while src.len() < 4 * mib {
             let n = src.len();
-            let odd = r.below(12).min(r.below(12)).min(r.below(12));
-            let c = src[n - 2] as u32 * 11 + src[n - 1] as u32 * 37 + odd;
+            let c = src[n - 2] as u32 * 11 + src[n - 1] as u32 * 37 + r.below(3);
             src.push(b' ' + (c % 64) as u8);
         }
         while src.len() < 7 * mib {
@@ -1137,9 +1136,9 @@ mod tests {
             src.push(r.next() as u8);
         }
         let (text, mixed) = (0..4 * mib, 4 * mib..7 * mib);
-        src.extend_from_within(text.clone());
         src.extend((0..mib).map(|_| r.next() as u8));
         src.extend_from_within(mixed);
+        src.extend_from_within(text);
         for threads in [1, 2] {
             let opt = Options {
                 threads,

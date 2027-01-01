@@ -28,6 +28,12 @@ impl Encoder {
         }
     }
 
+    /// The same for the smallest blocks, whatever time they take the decoder.
+    pub(crate) fn smallest(mut self) -> Self {
+        self.writer = self.writer.smallest();
+        self
+    }
+
     /// The same without the code for newer CPUs.
     #[cfg(test)]
     pub(crate) fn plain(mut self) -> Self {
@@ -219,6 +225,9 @@ pub(crate) struct Writer {
     from: usize,
     to: usize,
     reps: [u32; 3],
+    /// [`DEAR`] and [`DEAR_OTHER`], or 0.
+    dear: u64,
+    dear_other: u64,
     rows: Rows,
     /// The literals' rows before the chunk, and the others.
     saved: Vec<Row>,
@@ -261,6 +270,12 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
+    /// See [`Encoder::smallest`].
+    fn smallest(mut self) -> Self {
+        (self.dear, self.dear_other) = (0, 0);
+        self
+    }
+
     pub(crate) fn new() -> Self {
         let mut rows = Rows::new();
         let saved = rows.literals().to_vec();
@@ -277,6 +292,8 @@ impl Writer {
             from: 0,
             to: 0,
             reps: lz::FIRST_REPS,
+            dear: DEAR,
+            dear_other: DEAR_OTHER,
             rows,
             saved,
             others,
@@ -467,7 +484,7 @@ impl Writer {
             unsafe { c.encode::<false>(&mut self.sections, list, 8, false) };
         }
         let size = 8 * (self.sections.len() - at) as u64;
-        if n == 0 || size > cost + n * DEAR_OTHER / 256 {
+        if n == 0 || size > cost + n * self.dear_other / 256 {
             self.sections.truncate(at);
             self.fixed = before;
             return false;
@@ -570,7 +587,7 @@ impl Writer {
             }
             let costs = self.model(c, usize::MAX);
             let learns = self.learnt < LEARN && c.src.len() - c.end >= LATER;
-            let dear = if learns { 0 } else { DEAR };
+            let dear = if learns { 0 } else { self.dear };
             let mut others = 0;
             for k in 1..=LIMITS.len() {
                 others += costs[k - 1] + sizes[k - 1] * dear / 256;
