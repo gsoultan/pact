@@ -16,7 +16,7 @@ jobs:
       - run: cargo test --workspace --release
       # Sums that fit 64 bits may not fit 32.
       - run: rustup target add i686-unknown-linux-musl
-      - run: cargo test -p pact --release --target i686-unknown-linux-musl
+      - run: cargo test -p pressa --release --target i686-unknown-linux-musl
   fuzz:
     runs-on: ubuntu-latest
     steps:

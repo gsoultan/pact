@@ -1,4 +1,5 @@
 /target
+*.pressa
 *.pact
 fuzz/target
 fuzz/corpus

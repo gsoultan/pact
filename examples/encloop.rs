@@ -2,8 +2,8 @@
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let src = std::fs::read(&a[1]).unwrap();
-    let mut c = pact::Compressor::new(a[2].parse().unwrap()).checksum(false);
-    let mut dst = Vec::with_capacity(pact::compress_bound(src.len()));
+    let mut c = pressa::Compressor::new(a[2].parse().unwrap()).checksum(false);
+    let mut dst = Vec::with_capacity(pressa::compress_bound(src.len()));
     let runs: u32 = a[3].parse().unwrap();
     let mut best = f64::MAX;
     for _ in 0..runs {

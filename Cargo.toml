@@ -1,11 +1,11 @@
 [package]
-name = "pact"
+name = "pressa"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 description = "A fast lossless compression library and tool"
-repository = "https://github.com/gsoultan/pact"
+repository = "https://github.com/gsoultan/pressa"
 readme = "README.md"
 keywords = ["compression", "lz77", "ans", "zstd"]
 categories = ["compression"]

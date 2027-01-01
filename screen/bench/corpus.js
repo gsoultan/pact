@@ -1,4 +1,4 @@
-// Records screen-like 1080p sessions as PNG frames, for the pact-screen
+// Records screen-like 1080p sessions as PNG frames, for the pressa-screen
 // benchmark. Needs Node and Playwright with Chromium.
 //
 //   node corpus.js OUT_DIR CODE_FILE MARKDOWN_FILE

@@ -5,8 +5,8 @@ use libfuzzer_sys::fuzz_target;
 // must not panic.
 fuzz_target!(|data: &[u8]| {
     let Some((&[how, lo, hi, flip], src)) = data.split_first_chunk() else { return };
-    let opt = pact::Options {
-        level: 1 + how as u32 % pact::MAX_LEVEL,
+    let opt = pressa::Options {
+        level: 1 + how as u32 % pressa::MAX_LEVEL,
         block_log: 16,
         threads: 1,
         checksum: false,
@@ -14,13 +14,13 @@ fuzz_target!(|data: &[u8]| {
     };
     // Level 9 has a coder of its own only for blocks longer than most inputs
     // here, so these repeat, with a few changes.
-    let mut src = src.repeat(1 + how as usize / pact::MAX_LEVEL as usize);
+    let mut src = src.repeat(1 + how as usize / pressa::MAX_LEVEL as usize);
     for i in (0..src.len()).step_by(997) {
         src[i] = src[i].wrapping_add((i >> 10) as u8);
     }
-    let mut enc = pact::compress(&src, &opt);
-    assert_eq!(pact::decompress(&enc, &opt).unwrap(), src);
+    let mut enc = pressa::compress(&src, &opt);
+    assert_eq!(pressa::decompress(&enc, &opt).unwrap(), src);
     let at = u16::from_le_bytes([lo, hi]) as usize % enc.len();
     enc[at] ^= flip;
-    let _ = pact::decompress(&enc, &pact::Options { max_output: 1 << 22, ..opt });
+    let _ = pressa::decompress(&enc, &pressa::Options { max_output: 1 << 22, ..opt });
 });

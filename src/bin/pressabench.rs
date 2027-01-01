@@ -1,8 +1,8 @@
-//! Measures pact levels on files, single-threaded by default, and prints CSV
+//! Measures pressa levels on files, single-threaded by default, and prints CSV
 //! in lzbench's column order so results line up with other codecs.
 //!
 //! ```text
-//! pactbench [-levels 1,3,5] [-runs 3] [-druns 3] [-T 1] [-b 22] file...
+//! pressabench [-levels 1,3,5] [-runs 3] [-druns 3] [-T 1] [-b 22] file...
 //! ```
 
 use std::time::{Duration, Instant};
@@ -53,7 +53,7 @@ fn main() {
         let src = std::fs::read(f).expect("read input");
         for l in levels.split(',') {
             let level: u32 = l.trim().parse().expect("bad level");
-            let opt = pact::Options {
+            let opt = pressa::Options {
                 level,
                 threads,
                 checksum: false,
@@ -62,11 +62,11 @@ fn main() {
             };
             // Buffers are made and touched before the clock starts, as lzbench
             // does for the codecs it runs.
-            let mut enc = vec![1; pact::compress_bound(src.len())];
+            let mut enc = vec![1; pressa::compress_bound(src.len())];
             let mut out = vec![1; src.len()];
             let (ct, dt);
             if threads == 1 {
-                let mut c = pact::Compressor::new(level).checksum(false);
+                let mut c = pressa::Compressor::new(level).checksum(false);
                 if block_log > 0 {
                     c = c.block_log(block_log);
                 }
@@ -74,18 +74,18 @@ fn main() {
                     enc.clear();
                     c.compress_into(&src, &mut enc);
                 });
-                let mut d = pact::Decompressor::new();
+                let mut d = pressa::Decompressor::new();
                 dt = best(dec_runs, || {
                     d.decompress_to_slice(&enc, &mut out).expect("decompress");
                 });
             } else {
                 ct = best(runs, || {
                     enc.clear();
-                    pact::compress_into(&mut enc, &src, &opt);
+                    pressa::compress_into(&mut enc, &src, &opt);
                 });
                 dt = best(dec_runs, || {
                     out.clear();
-                    pact::decompress_into(&mut out, &enc, &opt).expect("decompress");
+                    pressa::decompress_into(&mut out, &enc, &opt).expect("decompress");
                 });
             }
             assert!(out == src, "round trip mismatch");
@@ -95,7 +95,7 @@ fn main() {
                 .unwrap()
                 .to_string_lossy();
             println!(
-                "pact-rs -{level},{:.2},{:.2},{},{},{:.2},{name}",
+                "pressa-rs -{level},{:.2},{:.2},{},{},{:.2},{name}",
                 mb / ct.as_secs_f64(),
                 mb / dt.as_secs_f64(),
                 src.len(),

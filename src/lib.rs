@@ -1,9 +1,9 @@
-//! pact is a fast lossless general-purpose compressor.
+//! pressa is a fast lossless general-purpose compressor.
 //!
 //! ```
 //! let data = b"hello hello hello hello".repeat(100);
-//! let frame = pact::compress(&data, &pact::Options::default());
-//! assert_eq!(pact::decompress(&frame, &pact::Options::default()).unwrap(), data);
+//! let frame = pressa::compress(&data, &pressa::Options::default());
+//! assert_eq!(pressa::decompress(&frame, &pressa::Options::default()).unwrap(), data);
 //! ```
 //!
 //! For repeated work without allocation, keep a [`Compressor`] and a
@@ -11,12 +11,12 @@
 //!
 //! ```
 //! let data = b"hello hello hello hello".repeat(100);
-//! let mut c = pact::Compressor::new(3);
-//! let mut frame = Vec::with_capacity(pact::compress_bound(data.len()));
+//! let mut c = pressa::Compressor::new(3);
+//! let mut frame = Vec::with_capacity(pressa::compress_bound(data.len()));
 //! c.compress_into(&data, &mut frame); // no allocation once warmed up
 //!
-//! let mut d = pact::Decompressor::new();
-//! let mut out = vec![0u8; pact::content_size(&frame).unwrap() as usize];
+//! let mut d = pressa::Decompressor::new();
+//! let mut out = vec![0u8; pressa::content_size(&frame).unwrap() as usize];
 //! let n = d.decompress_to_slice(&frame, &mut out).unwrap();
 //! assert_eq!(&out[..n], &data[..]);
 //! ```
@@ -100,7 +100,7 @@ const MAX_BLOCK_LOG: u32 = 26;
 /// Why a frame could not be decompressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The input is not a valid pact frame, or is larger than allowed.
+    /// The input is not a valid pressa frame, or is larger than allowed.
     Corrupt,
     /// A block's bytes do not match its checksum.
     Checksum,
@@ -111,9 +111,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Error::Corrupt => "pact: corrupt input",
-            Error::Checksum => "pact: checksum mismatch",
-            Error::OutputTooSmall => "pact: output buffer too small",
+            Error::Corrupt => "pressa: corrupt input",
+            Error::Checksum => "pressa: checksum mismatch",
+            Error::OutputTooSmall => "pressa: output buffer too small",
         })
     }
 }

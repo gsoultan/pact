@@ -1,5 +1,5 @@
 [package]
-name = "pact-fuzz"
+name = "pressa-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -9,8 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-pact = { path = ".." }
-pact-screen = { path = "../screen" }
+pressa = { path = ".." }
+pressa-screen = { path = "../screen" }
 
 [[bin]]
 name = "decompress"

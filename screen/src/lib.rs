@@ -1,4 +1,4 @@
-//! pact-screen compresses a shared screen, losslessly.
+//! pressa-screen compresses a shared screen, losslessly.
 //!
 //! An [`Encoder`] turns each captured frame into one packet, at once: there
 //! is no lookahead and no buffering, so a packet can go on the wire the
@@ -7,7 +7,7 @@
 //! screen it came from.
 //!
 //! ```
-//! use pact_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat};
+//! use pressa_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat};
 //!
 //! let (w, h) = (320, 200);
 //! let mut pixels = vec![0u8; w * h * 4]; // BGRX, as most capture APIs give it
@@ -15,7 +15,7 @@
 //! let frame = Frame::new(&pixels, w as u32, h as u32, w * 4, PixelFormat::Bgrx);
 //!
 //! let mut enc = Encoder::new(EncoderConfig::default());
-//! let mut packet = Vec::with_capacity(pact_screen::max_packet_len(w as u32, h as u32));
+//! let mut packet = Vec::with_capacity(pressa_screen::max_packet_len(w as u32, h as u32));
 //! enc.encode(&frame, &mut packet).unwrap();
 //!
 //! let mut dec = Decoder::new();
@@ -187,10 +187,10 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Error::BadFrame => "pact-screen: frame does not fit its size",
-            Error::BadConfig => "pact-screen: configuration out of range",
-            Error::Corrupt => "pact-screen: corrupt packet",
-            Error::NeedKey => "pact-screen: packet needs a key packet first",
+            Error::BadFrame => "pressa-screen: frame does not fit its size",
+            Error::BadConfig => "pressa-screen: configuration out of range",
+            Error::Corrupt => "pressa-screen: corrupt packet",
+            Error::NeedKey => "pressa-screen: packet needs a key packet first",
         })
     }
 }

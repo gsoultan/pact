@@ -1,4 +1,4 @@
-//! The format of level 9, pact's strongest LZ coder, and the model behind it.
+//! The format of level 9, pressa's strongest LZ coder, and the model behind it.
 //! `deepparse` finds the matches, `deepenc` writes them and `deepdec` reads
 //! them.
 //!

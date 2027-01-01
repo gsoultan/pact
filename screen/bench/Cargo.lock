@@ -133,28 +133,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pact"
-version = "0.3.0"
-dependencies = [
- "crc32c",
-]
-
-[[package]]
-name = "pact-screen"
-version = "0.1.0"
-
-[[package]]
-name = "pact-screen-bench"
-version = "0.0.0"
-dependencies = [
- "lz4_flex",
- "pact",
- "pact-screen",
- "png",
- "zstd",
-]
-
-[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -171,6 +149,28 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "pressa"
+version = "0.3.0"
+dependencies = [
+ "crc32c",
+]
+
+[[package]]
+name = "pressa-screen"
+version = "0.1.0"
+
+[[package]]
+name = "pressa-screen-bench"
+version = "0.0.0"
+dependencies = [
+ "lz4_flex",
+ "png",
+ "pressa",
+ "pressa-screen",
+ "zstd",
 ]
 
 [[package]]

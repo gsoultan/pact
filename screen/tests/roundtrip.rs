@@ -1,4 +1,4 @@
-use pact_screen::{
+use pressa_screen::{
     Decoder, Encoder, EncoderConfig, Error, Frame, PixelFormat, Rect, max_packet_len,
 };
 

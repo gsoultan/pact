@@ -106,17 +106,17 @@ fn warm_contexts_do_not_allocate() {
     let first = [warm.clone(), program(warm.len())];
     inputs.extend(scraps());
     let mut out = vec![0u8; warm.len()];
-    for level in pact::MIN_LEVEL..=pact::MAX_LEVEL {
-        let mut c = pact::Compressor::new(level);
-        let mut d = pact::Decompressor::new();
+    for level in pressa::MIN_LEVEL..=pressa::MAX_LEVEL {
+        let mut c = pressa::Compressor::new(level);
+        let mut d = pressa::Decompressor::new();
         let more = if level < 8 { &[] } else { &inputs[..] };
         for s in first.iter().chain(more).chain(&first) {
-            let mut frame = Vec::with_capacity(pact::compress_bound(s.len()));
+            let mut frame = Vec::with_capacity(pressa::compress_bound(s.len()));
             c.compress_into(s, &mut frame);
             d.decompress_to_slice(&frame, &mut out).unwrap();
         }
         for (i, s) in inputs.iter().enumerate() {
-            let mut frame = Vec::with_capacity(pact::compress_bound(s.len()));
+            let mut frame = Vec::with_capacity(pressa::compress_bound(s.len()));
             let before = CALLS.load(Relaxed);
             c.compress_into(s, &mut frame);
             let packed = CALLS.load(Relaxed);

@@ -1,15 +1,15 @@
-dashboard pact-screen pictures q85: PSNR 51.10 dB
-dashboard pact-screen pictures q70: PSNR 48.55 dB
-dashboard pact-screen pictures q85 then exact after 10 still frames: PSNR 57.12 dB
-scroll pact-screen pictures q85: PSNR inf dB
-scroll pact-screen pictures q70: PSNR inf dB
-scroll pact-screen pictures q85 then exact after 10 still frames: PSNR inf dB
-switching pact-screen pictures q85: PSNR inf dB
-switching pact-screen pictures q70: PSNR inf dB
-switching pact-screen pictures q85 then exact after 10 still frames: PSNR inf dB
-terminal pact-screen pictures q85: PSNR inf dB
-terminal pact-screen pictures q70: PSNR inf dB
-terminal pact-screen pictures q85 then exact after 10 still frames: PSNR inf dB
-typing pact-screen pictures q85: PSNR inf dB
-typing pact-screen pictures q70: PSNR inf dB
-typing pact-screen pictures q85 then exact after 10 still frames: PSNR inf dB
+dashboard pressa-screen pictures q85: PSNR 51.10 dB
+dashboard pressa-screen pictures q70: PSNR 48.55 dB
+dashboard pressa-screen pictures q85 then exact after 10 still frames: PSNR 57.12 dB
+scroll pressa-screen pictures q85: PSNR inf dB
+scroll pressa-screen pictures q70: PSNR inf dB
+scroll pressa-screen pictures q85 then exact after 10 still frames: PSNR inf dB
+switching pressa-screen pictures q85: PSNR inf dB
+switching pressa-screen pictures q70: PSNR inf dB
+switching pressa-screen pictures q85 then exact after 10 still frames: PSNR inf dB
+terminal pressa-screen pictures q85: PSNR inf dB
+terminal pressa-screen pictures q70: PSNR inf dB
+terminal pressa-screen pictures q85 then exact after 10 still frames: PSNR inf dB
+typing pressa-screen pictures q85: PSNR inf dB
+typing pressa-screen pictures q70: PSNR inf dB
+typing pressa-screen pictures q85 then exact after 10 still frames: PSNR inf dB

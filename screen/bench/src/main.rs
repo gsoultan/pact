@@ -1,4 +1,4 @@
-//! Compares pact-screen with general compressors and with what Argus sends
+//! Compares pressa-screen with general compressors and with what Argus sends
 //! today, on recorded screen sessions.
 //!
 //!   cargo run --release -- CORPUS_DIR [scenario ...]
@@ -12,7 +12,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use pact_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat, max_packet_len};
+use pressa_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat, max_packet_len};
 
 struct Clip {
     name: String,
@@ -295,7 +295,7 @@ fn compress_rect(out: &mut Vec<u8>, fb: &[u8], stride: usize, x: usize, y: usize
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let dir = Path::new(args.first().expect("usage: pact-screen-bench CORPUS_DIR [scenario ...]"));
+    let dir = Path::new(args.first().expect("usage: pressa-screen-bench CORPUS_DIR [scenario ...]"));
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -312,12 +312,12 @@ fn main() {
         let c = load(&dir.join(n));
         let raw = c.w * c.h * 3 * c.frames.len();
         let mut rows = vec![
-            screen(&c, EncoderConfig::default(), "pact-screen"),
-            screen(&c, EncoderConfig { fast: true, ..EncoderConfig::default() }, "pact-screen fast"),
-            screen(&c, EncoderConfig { cache_tiles: 0, scroll: true, ..EncoderConfig::default() }, "pact-screen no cache"),
-            screen(&c, EncoderConfig { picture_quality: 85, ..EncoderConfig::default() }, "pact-screen pictures q85"),
-            screen(&c, EncoderConfig { picture_quality: 70, ..EncoderConfig::default() }, "pact-screen pictures q70"),
-            screen(&c, EncoderConfig { picture_quality: 85, sharpen_after: 10, ..EncoderConfig::default() }, "pact-screen pictures q85 then exact after 10 still frames"),
+            screen(&c, EncoderConfig::default(), "pressa-screen"),
+            screen(&c, EncoderConfig { fast: true, ..EncoderConfig::default() }, "pressa-screen fast"),
+            screen(&c, EncoderConfig { cache_tiles: 0, scroll: true, ..EncoderConfig::default() }, "pressa-screen no cache"),
+            screen(&c, EncoderConfig { picture_quality: 85, ..EncoderConfig::default() }, "pressa-screen pictures q85"),
+            screen(&c, EncoderConfig { picture_quality: 70, ..EncoderConfig::default() }, "pressa-screen pictures q70"),
+            screen(&c, EncoderConfig { picture_quality: 85, sharpen_after: 10, ..EncoderConfig::default() }, "pressa-screen pictures q85 then exact after 10 still frames"),
         ];
         if !quick {
             rows.push(argus(&c, "argus today (tiles + RLE + moves)", None));
@@ -327,18 +327,18 @@ fn main() {
             rows.push(whole(&c, "zstd-3 per frame", |b| zstd::bulk::compress(b, 3).unwrap(), |z| zstd::bulk::decompress(z, 1 << 24).unwrap()));
             rows.push(whole(&c, "zstd-19 per frame", |b| zstd::bulk::compress(b, 19).unwrap(), |z| zstd::bulk::decompress(z, 1 << 24).unwrap()));
             rows.push(whole(&c, "lz4 per frame", |b| lz4_flex::compress_prepend_size(b), |z| lz4_flex::decompress_size_prepended(z).unwrap()));
-            let mut pc = pact::Compressor::new(3);
-            let mut pd = pact::Decompressor::new();
+            let mut pc = pressa::Compressor::new(3);
+            let mut pd = pressa::Decompressor::new();
             rows.push(whole(
                 &c,
-                "pact-3 per frame",
+                "pressa-3 per frame",
                 |b| {
                     let mut o = Vec::new();
                     pc.compress_into(b, &mut o);
                     o
                 },
                 |z| {
-                    let mut o = vec![0; pact::content_size(z).unwrap() as usize];
+                    let mut o = vec![0; pressa::content_size(z).unwrap() as usize];
                     let n = pd.decompress_to_slice(z, &mut o).unwrap();
                     o.truncate(n);
                     o

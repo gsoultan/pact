@@ -1,4 +1,4 @@
-| pact-screen is smaller than | typing | scroll | terminal | switching | dashboard | all bytes | geometric mean |
+| pressa-screen is smaller than | typing | scroll | terminal | switching | dashboard | all bytes | geometric mean |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | zstd-3 per frame | 124.2x | 55.9x | 33.2x | 8.9x | 43.9x | 34.4x | 39.0x |
 | zstd-19 per frame | 92.1x | 40.4x | 22.4x | 6.4x | 34.7x | 26.0x | 28.4x |
