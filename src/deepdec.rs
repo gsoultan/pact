@@ -13,15 +13,23 @@ pub(crate) struct Decoder {
     /// Whether the block has yet to come to a chunk that predicts literals.
     fresh: bool,
     weights: Weights,
+    /// For the plain literals.
     code: huff::Decoder,
-    plain: Box<[u8]>,
+    with: Buffers,
+    len_contexts: Box<[u8]>,
+    off_contexts: Box<[u8]>,
+    fast_x86: bool,
+}
+
+/// What a chunk is unpacked into.
+struct Buffers {
+    /// For the lengths of runs and of matches, offset symbols and commands.
+    codes: [huff::Decoder; 4],
+    lits: Box<[u8]>,
     cmds: Box<[u8]>,
     lens: Box<[u8]>,
-    len_contexts: Box<[u8]>,
     off_syms: Box<[u8]>,
-    off_contexts: Box<[u8]>,
     offs: Box<[u32]>,
-    fast_x86: bool,
 }
 
 /// Where the coder's states and words come from.
@@ -74,13 +82,16 @@ impl Decoder {
             fresh: true,
             weights: EVEN,
             code: huff::Decoder::default(),
-            plain: vec![0; lz::MAX_LITS + SLACK].into(),
-            cmds: vec![0; lz::MAX_SEQS].into(),
-            lens: vec![0; 2 * lz::MAX_SEQS + 2].into(),
+            with: Buffers {
+                codes: Default::default(),
+                lits: vec![0; lz::MAX_LITS + SLACK].into(),
+                cmds: vec![0; lz::MAX_SEQS].into(),
+                lens: vec![0; 2 * lz::MAX_SEQS + SLACK].into(),
+                off_syms: vec![0; lz::MAX_SEQS].into(),
+                offs: vec![0; lz::MAX_SEQS + SLACK].into(),
+            },
             len_contexts: vec![0; 2 * lz::MAX_SEQS + SLACK].into(),
-            off_syms: vec![0; lz::MAX_SEQS].into(),
             off_contexts: vec![0; lz::MAX_SEQS + SLACK].into(),
-            offs: vec![0; lz::MAX_SEQS + 1].into(),
             fast_x86: crate::cpu::fast_x86(),
         }
     }
@@ -90,6 +101,7 @@ impl Decoder {
     pub(crate) fn plain(mut self) -> Self {
         self.fast_x86 = false;
         self.code = self.code.plain();
+        self.with.codes = self.with.codes.map(huff::Decoder::plain);
         self
     }
 
@@ -105,6 +117,9 @@ impl Decoder {
         self.fresh = true;
         self.weights = EVEN;
         self.code.reset();
+        for c in &mut self.with.codes {
+            c.reset();
+        }
         let mut st = State {
             out,
             op: 0,
@@ -138,9 +153,13 @@ impl Decoder {
             }
             Ok(v as usize)
         };
+        let with = &mut self.with;
         let flags = take(&mut p, 1)?[0];
         let shortest = take(&mut p, 1)?[0];
-        if flags & !(FLAG_DELTA | FLAG_WEIGHTS | FLAG_START) != 0 {
+        let known = FLAG_FIXED
+            .iter()
+            .fold(FLAG_DELTA | FLAG_WEIGHTS | FLAG_START, |a, b| a | b);
+        if flags & !known != 0 {
             return Err(Error::Corrupt);
         }
         let n_seqs = number(&mut p, lz::MAX_SEQS)?;
@@ -198,8 +217,13 @@ impl Decoder {
             turn: 0,
         };
 
-        let cmds = &mut self.cmds[..n_seqs];
-        stream(&mut self.rows, &Commands, &mut source, cmds, self.fast_x86);
+        let cmds = &mut with.cmds[..n_seqs];
+        let fixed = FLAG_FIXED.map(|f| flags & f != 0);
+        if fixed[0] {
+            with.codes[3].decode(cmds, n_seqs, src, &mut p)?;
+        } else {
+            stream(&mut self.rows, &Commands, &mut source, cmds, self.fast_x86);
+        }
         let (lens, offs) = (&mut *self.len_contexts, &mut *self.off_contexts);
         let [n_lens, n_offs] = match self.fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
@@ -212,20 +236,41 @@ impl Decoder {
             *c = *c >> 4 & 3 | (*c & 15) << 2 | *c & 0xc0;
         }
         let of = Lengths(&self.len_contexts[..n_lens]);
-        let lens = &mut self.lens[..n_lens];
-        stream(&mut self.rows, &of, &mut source, lens, self.fast_x86);
+        let lens = &mut with.lens[..n_lens];
+        if fixed[1] {
+            let n =
+                of.0.iter()
+                    .map(|&c| (c >= OF_MATCH) as usize)
+                    .sum::<usize>();
+            // There is room for these where the plain literals will go.
+            let (a, b) = with.lits.split_at_mut(lz::MAX_LITS / 2);
+            with.codes[0].decode(a, n_lens - n, src, &mut p)?;
+            with.codes[1].decode(b, n, src, &mut p)?;
+            match self.fast_x86 {
+                // SAFETY: `fast_x86` is set only on CPUs with these features.
+                #[cfg(target_arch = "x86_64")]
+                true => unsafe { x86::merge(lens, of.0, a, b) },
+                _ => merge(lens, of.0, a, b),
+            }
+        } else {
+            stream(&mut self.rows, &of, &mut source, lens, self.fast_x86);
+        }
         let of = Offsets(&self.off_contexts[..n_offs]);
-        let syms = &mut self.off_syms[..n_offs];
-        stream(&mut self.rows, &of, &mut source, syms, self.fast_x86);
+        let syms = &mut with.off_syms[..n_offs];
+        if fixed[2] {
+            with.codes[2].decode(syms, n_offs, src, &mut p)?;
+        } else {
+            stream(&mut self.rows, &of, &mut source, syms, self.fast_x86);
+        }
 
-        let mut lits = &self.plain[..];
+        let mut lits = &with.lits[..];
         if n_plain > 0 {
-            let raw = (self.code).decode_or_borrow(&mut self.plain, n_plain, src, &mut p)?;
-            lits = lzdec::with_slack(raw, &mut self.plain, src, p);
+            let raw = (self.code).decode_or_borrow(&mut with.lits, n_plain, src, &mut p)?;
+            lits = lzdec::with_slack(raw, &mut with.lits, src, p);
         }
         let extra = src.get(p..).ok_or(Error::Corrupt)?;
         take(&mut p, n_extra)?;
-        let offs = &mut self.offs[..n_offs];
+        let offs = &mut with.offs[..n_offs];
         let mut at = 0;
         lzdec::offsets(self.fast_x86, offs, syms, extra, &mut at);
         if at.div_ceil(8) != n_extra {
@@ -234,10 +279,10 @@ impl Decoder {
         let longs = take(&mut p, n_longs)?;
 
         let c = Chunk {
-            cmds: &self.cmds[..n_seqs],
-            lens: &self.lens,
+            cmds: &with.cmds[..n_seqs],
+            lens: &with.lens,
             n_lens,
-            offs: &self.offs,
+            offs: &with.offs,
             n_offs,
             longs,
             lits,
@@ -262,6 +307,19 @@ impl Decoder {
             return Err(Error::Corrupt);
         }
         Ok(p)
+    }
+}
+
+/// Puts the lengths of runs `a` and those of matches `b` in one list, in the
+/// order that `contexts` tells. Neither may be empty.
+fn merge(to: &mut [u8], contexts: &[u8], a: &[u8], b: &[u8]) {
+    let (mut i, mut k) = (0, 0);
+    for (to, &c) in to.iter_mut().zip(contexts) {
+        let of_match = c >= OF_MATCH;
+        let (x, y) = (a[i.min(a.len() - 1)], b[k.min(b.len() - 1)]);
+        *to = std::hint::select_unpredictable(of_match, y, x);
+        k += of_match as usize;
+        i += !of_match as usize;
     }
 }
 
@@ -327,30 +385,30 @@ impl Kernel for lzdec::Plain {
             // SAFETY: the caller vouches for these.
             unsafe {
                 let to = to.add(i);
-                let past = [*to.sub(1), *to.sub(2), *to.sub(last)];
-                *to = literal(rows, weights, source, past, i == 0);
+                let near = *to.sub(1 + (i > 0) as usize);
+                *to = literal(rows, weights, source, near, *to.sub(last), i == 0);
             }
         }
     }
 }
 
-/// Decodes one literal, given the two bytes before it, the one at the most
-/// recent offset, and whether it is the first of its run.
+/// Decodes one literal; see [`literal_high`] for what it is given.
 #[inline(always)]
 fn literal(
     rows: &mut Rows,
     weights: &Weights,
     source: &mut Source,
-    [p1, p2, like]: [u8; 3],
+    near: u8,
+    like: u8,
     first: bool,
 ) -> u8 {
     let state = source.turn;
     source.turn = (state + 1) % LANES;
-    let r = literal_high(highs(p1, p2), like, first);
+    let r = literal_high(near, like, first);
     let was = rows.get(r);
     let high = source.half(state, &average(&was), 0);
     rows.learn(r, was, &COUNTED[high]);
-    let r = literal_low(p1, like, first, high);
+    let r = literal_low(like, first, high);
     let was = rows.get(r);
     let low = source.half(state, &blend(&was, weights[weight(first, high)]), 0);
     rows.learn(r, was, &BARE[low]);
@@ -403,8 +461,9 @@ impl State<'_> {
         for i in self.op..mid {
             let back = |o: usize| if i >= o { self.out[i - o] } else { 0 };
             self.out[i] = if !plain {
-                let past = [back(1), back(2), back(last)];
-                literal(rows, &how.weights, source, past, i == self.op)
+                let first = i == self.op;
+                let near = back(if first { 1 } else { 2 });
+                literal(rows, &how.weights, source, near, back(last), first)
             } else if how.delta {
                 lits[i - self.op].wrapping_add(back(last))
             } else {
@@ -835,6 +894,28 @@ mod x86 {
         [n + a, k + b]
     }
 
+    /// The same as the other [`merge`](super::merge), but eight at a time.
+    /// Contexts must be below 32.
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) fn merge(to: &mut [u8], contexts: &[u8], a: &[u8], b: &[u8]) {
+        const { assert!(OF_MATCH == 16) };
+        let (eights, rest) = to.as_chunks_mut::<8>();
+        let (all, others) = contexts.split_at(8 * eights.len());
+        let (mut i, mut k) = (0, 0);
+        let word = |list: &[u8], at: usize| match list.get(at..at + 8) {
+            Some(w) => u64::from_le_bytes(w.try_into().unwrap()),
+            None => 0,
+        };
+        for (to, c) in eights.iter_mut().zip(all.as_chunks::<8>().0) {
+            let of_match = (u64::from_le_bytes(*c) >> 4 & 0x0101_0101_0101_0101) * 255;
+            let bytes = _pdep_u64(word(a, i), !of_match) | _pdep_u64(word(b, k), of_match);
+            *to = bytes.to_le_bytes();
+            let n = of_match.count_ones() as usize / 8;
+            (i, k) = (i + 8 - n, k + n);
+        }
+        super::merge(rest, others, &a[i..], &b[k..]);
+    }
+
     impl Kernel for V3 {
         #[inline(always)]
         fn fetch(p: *const u8) {
@@ -855,20 +936,20 @@ mod x86 {
             let rows = rows.as_mut_ptr();
             // SAFETY: the caller vouches for the bytes and words.
             unsafe {
-                let p1 = *to.sub(1);
-                let mut past = (p1, highs(p1, *to.sub(2)));
-                literal::<true>(rows, source, to, last, &mut past);
+                // The last byte and the one before. Only their high halves have
+                // to be right, and waiting for the low ones would take longer.
+                let p2 = *to.sub(1);
+                let mut past = (literal::<true>(rows, source, to, last, p2), p2);
                 for i in 1..n {
-                    literal::<false>(rows, source, to.add(i), last, &mut past);
+                    let high = literal::<false>(rows, source, to.add(i), last, past.1);
+                    past = (high, past.0);
                 }
             }
         }
     }
 
-    /// Decodes one literal to `to`. `past` is the byte before it and the
-    /// [`highs`] there. Those are kept apart because the high half of a literal
-    /// does not depend on the low half of the last one: the processor can start
-    /// it early.
+    /// Decodes one literal to `to`, given the most recent offset and the byte
+    /// near it that [`literal_high`] asks for. Returns its high half times 16.
     ///
     /// # Safety
     /// As for [`Kernel::literals`].
@@ -878,18 +959,17 @@ mod x86 {
         source: &mut Source,
         to: *mut u8,
         last: usize,
-        past: &mut (u8, usize),
-    ) {
+        near: u8,
+    ) -> u8 {
         // SAFETY: the caller vouches for the bytes and words, and the rows
         // named by a literal's contexts exist.
         unsafe {
-            let (p1, two) = *past;
             let like = *to.sub(last);
             let x = source.states.get_unchecked_mut(source.turn % LANES);
             source.turn = (source.turn + 1) % LANES;
             let mut y = *x;
-            let high = half(rows, &mut y, literal_high(two, like, FIRST));
-            let [p, q] = literal_low(p1, like, FIRST, high).map(|r| rows.add(r));
+            let high = half(rows, &mut y, literal_high(near, like, FIRST));
+            let [p, q] = literal_low(like, FIRST, high).map(|r| rows.add(r));
             let (a, b) = (load(p), load(q));
             let k = rows.add(FACTORS).cast::<u8>().add(weight(FIRST, 0) * 8);
             let k = k.add(high.shl(3)).cast::<i32>();
@@ -901,9 +981,8 @@ mod x86 {
             nudge::<6>(q, b, to_bare);
             refill(&mut y, source.words.as_ptr().cast(), &mut source.at);
             *x = y;
-            let byte = (high.shl(4) + low.shl(0)) as u8;
-            *to = byte;
-            *past = (byte, high.shl(8) + (two >> 4 & 0xf0));
+            *to = (high.shl(4) + low.shl(0)) as u8;
+            high.shl(4) as u8
         }
     }
 }

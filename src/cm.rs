@@ -301,7 +301,7 @@ fn answer<C: Coder, const USED: u32>(
     // Between two points of the curve.
     let (i, part) = (at >> 7 & 31, at as i32 & 127);
     let (a, b) = (curve[i] as i32, curve[i + 1] as i32);
-    let bent = (a + ((b - a) * part >> 7)) as u32;
+    let bent = (a + (((b - a) * part) >> 7)) as u32;
     // `mixed` keeps this off 0 and `TOTAL`.
     let p = (mixed + bent) >> 2;
     let near = &mut curve[i + (part >> 6) as usize];

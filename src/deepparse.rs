@@ -447,12 +447,12 @@ impl Stats {
     }
 
     #[inline(always)]
-    fn literal(&mut self, [p1, p2, like]: [u8; 3], first: bool, b: u8) {
+    fn literal(&mut self, near: u8, like: u8, first: bool, b: u8) {
         let (high, low) = (b as usize >> 4, b as usize & 15);
-        for r in literal_high(highs(p1, p2), like, first) {
+        for r in literal_high(near, like, first) {
             self.add(r - LIT_HI[0], high);
         }
-        for r in literal_low(p1, like, first, high) {
+        for r in literal_low(like, first, high) {
             self.add(r - LIT_HI[0], low);
         }
     }
@@ -763,8 +763,9 @@ impl Prices {
 /// there is still to be added.
 #[derive(Clone, Copy)]
 struct Literal {
+    /// For one that is not the first of its run, and for one that is.
     high: [usize; 2],
-    low: [usize; 2],
+    low: usize,
 }
 
 impl Literal {
@@ -772,9 +773,10 @@ impl Literal {
     #[inline(always)]
     fn new(p1: u8, p2: u8, b: u8) -> Self {
         let (high, low) = (b as usize >> 4, b as usize & 15);
+        let row = |r: usize| (r - LIT_HI[0]) * 16;
         Literal {
-            high: literal_high(highs(p1, p2), 0, false).map(|r| (r - LIT_HI[0]) * 16 + high),
-            low: literal_low(p1, 0, false, high).map(|r| (r - LIT_HI[0]) * 16 + low),
+            high: [(p2, false), (p1, true)].map(|(p, f)| row(literal_high(p, 0, f)[0]) + high),
+            low: high << 4 | low,
         }
     }
 
@@ -785,14 +787,20 @@ impl Literal {
     /// `list` must be that of [`Prices`].
     #[inline(always)]
     unsafe fn price(self, list: *const u16, like: usize, first: bool) -> i32 {
-        let f = first as usize;
+        const TABLES: [usize; 3] = [
+            (LIT_HI[1] - LIT_HI[0]) * 16,
+            (LIT_LO[0] - LIT_HI[0]) * 16,
+            (LIT_LO[1] - LIT_HI[0]) * 16,
+        ];
+        let [b, c, d] = TABLES;
+        let (f, half) = (first as usize, self.low >> 4);
         // SAFETY: the sums are what the rows would be with these, times 16,
         // and the symbol.
         unsafe {
-            let high = *list.add(self.high[0] + (f << 16 | like & 0xf0)) as usize
-                + *list.add(self.high[1] + (f << 12 | like << 4)) as usize;
-            let low = *list.add(self.low[0]) as usize
-                + *list.add(self.low[1] + (f << 16 | like << 8)) as usize;
+            let high = *list.add(self.high[f] + (like & 0xf0)) as usize
+                + *list.add(b + (f << 12 | like << 4) + half) as usize;
+            let low = *list.add(c + (f << 12 | (like & 0xf0) << 4) + self.low) as usize
+                + *list.add(d + (f << 16 | like << 8) + self.low) as usize;
             let bits = |x: usize| *list.add(BITS + (x >> 4)) as i32;
             (bits(high) + bits(low)).min(DEAREST)
         }
@@ -1029,9 +1037,7 @@ impl Parser {
             // SAFETY: `p` is in the block; there is room for the most
             // matches one position can have.
             let more = unsafe { self.finder.visit(&mut self.matches[n..]) };
-            let longest = self.matches[n];
-            let alike = more > 0 && longest.len() == MAX_LEN;
-            self.finder.alike[p] = if alike { longest.off() } else { 0 };
+            self.finder.note(&self.matches[n..n + more]);
             n += more;
             self.starts[p - from + 1] = n as u32;
         }
@@ -1152,7 +1158,7 @@ impl Parser {
                             text.common(then, at).min(32)
                         };
                     }
-                    let price = literal.price(list, like, run == 0 && at > 0)
+                    let price = literal.price(list, like, run == 0)
                         + *list.add(STEPS + run.min(511) as usize) as i16 as i32
                         + LITERAL as i32;
                     let base = key & !3 | w as i32;
@@ -1352,7 +1358,7 @@ impl Parser {
                 let key = key + self.prices.off(off as u32);
                 self.long::<W>(i, key, row, off as u32, len);
             }
-            match self.finder.alike[at - off] as usize {
+            match self.finder.older(at - off) {
                 0 => break,
                 next => off += next,
             }
@@ -1429,7 +1435,7 @@ impl Parser {
             {
                 return true;
             }
-            match self.finder.alike[at - off] as usize {
+            match self.finder.older(at - off) {
                 0 => break,
                 next => off += next,
             }
@@ -1459,8 +1465,9 @@ impl Parser {
             let pos = q.pos as usize;
             let last = state.reps[0] as usize;
             for (i, &b) in (at..).zip(&s[at..pos]) {
-                let past = [back(i, 1), back(i, 2), back(i, last)];
-                c.literal(past, i == at && i > 0, b);
+                let first = i == at;
+                let near = back(i, if first { 1 } else { 2 });
+                c.literal(near, back(i, last), first, b);
             }
             let run = (pos - at) as u32;
             if q.len == 0 {

@@ -1157,7 +1157,12 @@ mod tests {
 
     #[test]
     fn retired_block_type_is_refused() {
-        let src = b"level ten level ten level ten ".repeat(100);
+        // Level 10 sorts this. It would leave long repeats to the other coder.
+        let mut r = Rng::new(3);
+        let words = ["level", "ten", "sorts", "its", "blocks", "of", "words"];
+        let src: Vec<u8> = (0..3000)
+            .flat_map(|_| [words[r.below(7) as usize], " "].concat().into_bytes())
+            .collect();
         let opt = Options {
             level: 10,
             ..Options::default()

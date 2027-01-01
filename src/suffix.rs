@@ -49,9 +49,11 @@ pub(crate) struct Finder {
     /// A position's smallest interval, or once visited, the interval that
     /// this position was last seen in.
     leaves: Vec<u32>,
-    /// For each position visited, how far back the last one with the same
-    /// [`MAX_LEN`] bytes is, or 0.
-    pub(crate) alike: Vec<u32>,
+    /// Positions that have the same [`MAX_LEN`] bytes as one before them, and
+    /// how far back the last of those is. Each goes to the slot with the lowest
+    /// bits of its number, where a later one may take its place. Empty slots
+    /// have 0 for both.
+    alike: Vec<[u32; 2]>,
     next: usize,
     /// How many positions there are.
     end: usize,
@@ -67,6 +69,10 @@ const LEAD: usize = 4;
 
 const RING: usize = 32;
 
+/// The most slots for positions that are like others. There may be more of
+/// those, but the older ones are hardly ever missed.
+const ALIKE: usize = 1 << 22;
+
 impl Finder {
     /// Prepares for the positions of `s`, from 0. Matches shorter than `min`
     /// are left out.
@@ -79,11 +85,34 @@ impl Finder {
         if self.intervals.len() < n {
             self.intervals.resize(n, 0);
             self.leaves.resize(n, 0);
-            self.alike.resize(n, 0);
         }
+        self.alike.clear();
+        self.alike
+            .resize((n / 8).next_power_of_two().min(ALIKE), [0; 2]);
         let sa = &mut self.intervals[..n];
         self.sorter.run(s, sa, &mut self.leaves);
         tree(s, sa, &mut self.leaves[..n], min);
+    }
+
+    /// Notes the matches `found` at the position last visited, for
+    /// [`older`](Self::older).
+    #[inline(always)]
+    pub(crate) fn note(&mut self, found: &[Match]) {
+        if let Some(m) = found.first()
+            && m.len() == MAX_LEN
+        {
+            let at = self.next - 1;
+            let slot = at & (self.alike.len() - 1);
+            self.alike[slot] = [at as u32, m.off()];
+        }
+    }
+
+    /// How far before `at`, which was visited, the last position with the same
+    /// [`MAX_LEN`] bytes is, or 0 if there is none or that is forgotten.
+    #[inline(always)]
+    pub(crate) fn older(&self, at: usize) -> usize {
+        let [p, off] = self.alike[at & (self.alike.len() - 1)];
+        if p as usize == at { off as usize } else { 0 }
     }
 
     /// Visits the next position and writes its matches to `out`, longest

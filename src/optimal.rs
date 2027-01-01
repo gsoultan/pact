@@ -413,9 +413,7 @@ impl Optimal {
                 // SAFETY: `p` is in the block; there is room for the most
                 // matches one position can have.
                 let more = unsafe { self.finder.visit(&mut self.matches[n..]) };
-                let longest = self.matches[n];
-                let alike = more > 0 && longest.len() == MAX_LEN;
-                self.finder.alike[p] = if alike { longest.off() } else { 0 };
+                self.finder.note(&self.matches[n..n + more]);
                 n += more;
                 self.ends[p - from] = n as u32;
             }
@@ -618,7 +616,7 @@ impl Optimal {
                                 path.offer(i + len, c, len, off as u32);
                             }
                         }
-                        let next = self.finder.alike[at - off] as usize;
+                        let next = self.finder.older(at - off);
                         if next == 0 {
                             break;
                         }

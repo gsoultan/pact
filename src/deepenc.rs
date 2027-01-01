@@ -162,7 +162,10 @@ const LIMITS: [usize; 5] = [1, 8, 16, 32, 64];
 /// What a literal that is not plain counts extra for the time it takes the
 /// decoder, in 1/256 of a bit.
 const DEAR: u64 = 144;
-/// Chunks do without that until the model has seen this many literals. What it
+/// What one of the other bytes counts extra if it is predicted. They take the
+/// decoder less time.
+const DEAR_OTHER: u64 = 96;
+/// For literals, chunks do without that until the model has seen this many literals. What it
 /// has not seen it predicts badly, so otherwise it might never get to learn what
 /// it could use in the rest of the block. More than this makes files a little
 /// smaller still, but decoding clearly slower.
@@ -209,7 +212,7 @@ impl Chunk<'_> {
 }
 
 /// Writes chunks. Its buffers never grow.
-struct Writer {
+pub(crate) struct Writer {
     /// The matches of the chunk that is being gathered, and where it starts
     /// and ends so far.
     seqs: Vec<Seq>,
@@ -217,8 +220,15 @@ struct Writer {
     to: usize,
     reps: [u32; 3],
     rows: Rows,
-    /// The literals' rows before the chunk.
+    /// The literals' rows before the chunk, and the others.
     saved: Vec<Row>,
+    others: Vec<Row>,
+    /// Codes for commands, lengths of runs, those of matches, and offset
+    /// symbols, and the sections with those.
+    fixed: [huff::Encoder; 4],
+    sections: Vec<u8>,
+    /// The lengths of runs and those of matches.
+    apart: [Vec<u8>; 2],
     /// Whether those are as they were at the start of the block.
     fresh: bool,
     /// How many literals the model has seen in this block.
@@ -251,9 +261,10 @@ struct Writer {
 }
 
 impl Writer {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut rows = Rows::new();
         let saved = rows.literals().to_vec();
+        let others = rows.others().to_vec();
         let bits = (0..=TOTAL).map(|n| {
             let bits = F_BITS as f64 - (n.max(1) as f64).log2();
             (bits * 256.0).round() as u16
@@ -268,6 +279,10 @@ impl Writer {
             reps: lz::FIRST_REPS,
             rows,
             saved,
+            others,
+            fixed: Default::default(),
+            sections: Vec::with_capacity(4 * huff::section_room(lz::MAX_SEQS)),
+            apart: [0; 2].map(|_| Vec::with_capacity(lz::MAX_SEQS)),
             fresh: true,
             learnt: 0,
             start_list: Vec::with_capacity(huff::section_room(START_LEN)),
@@ -295,7 +310,7 @@ impl Writer {
 
     /// Starts a block at `at` in the output that has to take less than `max`
     /// bytes.
-    fn begin(&mut self, at: usize, max: usize) {
+    pub(crate) fn begin(&mut self, at: usize, max: usize) {
         (self.start, self.next, self.limit) = (at, at, at + max);
         self.seqs.clear();
         (self.from, self.to) = (0, 0);
@@ -306,12 +321,15 @@ impl Writer {
         self.learnt = 0;
         self.weights = EVEN;
         self.code.reset();
+        for c in &mut self.fixed {
+            c.reset();
+        }
     }
 
     /// Takes the matches of the next part of the block `src`, up to `to`.
     /// Returns false once it is clear that the block takes too much. Then none
     /// of it is left in `dst`.
-    fn part(&mut self, dst: &mut Vec<u8>, src: &[u8], seqs: &[Seq], to: usize) -> bool {
+    pub(crate) fn part(&mut self, dst: &mut Vec<u8>, src: &[u8], seqs: &[Seq], to: usize) -> bool {
         // Two parts make a chunk, if they fit in one.
         let fits = self.seqs.len() + seqs.len() <= lz::MAX_SEQS && to - self.from <= lz::CHUNK;
         if !fits && !self.chunk(dst, src) {
@@ -357,13 +375,29 @@ impl Writer {
             list_contexts(&self.cmds, &mut self.len_contexts, &mut self.off_contexts);
         debug_assert!(n_lens == self.lens.len() && n_offs == self.offs.len());
         let mut ends = [0; 4];
+        self.others.copy_from_slice(self.rows.others());
+        self.sections.clear();
+        let mut flags = 0;
         let (rows, bytes) = (&mut self.rows, &mut self.bytes);
         ends[0] = stream(rows, &Commands, &mut self.cmds, bytes);
+        if self.fixed(0, 0) {
+            flags |= FLAG_FIXED[0];
+            ends[0] = 0;
+        }
+        let (rows, bytes) = (&mut self.rows, &mut self.bytes);
         let of = Lengths(&self.len_contexts[..n_lens]);
         ends[1] = stream(rows, &of, &mut self.lens, bytes);
+        if self.fixed(1, ends[0]) {
+            flags |= FLAG_FIXED[1];
+            ends[1] = ends[0];
+        }
+        let (rows, bytes) = (&mut self.rows, &mut self.bytes);
         let of = Offsets(&self.off_contexts[..n_offs]);
         ends[2] = stream(rows, &of, &mut self.offs, bytes);
-        let mut flags = 0;
+        if self.fixed(2, ends[1]) {
+            flags |= FLAG_FIXED[2];
+            ends[2] = ends[1];
+        }
         let shortest = self.literals(c, &mut flags);
         ends[3] = self.bytes.len();
         let states = self.pour(ends);
@@ -396,12 +430,52 @@ impl Writer {
         }
         // The words were made back to front.
         out.extend(self.words.iter().rev().flat_map(|w| w.to_le_bytes()));
+        out.extend_from_slice(&self.sections);
         if !self.plain.is_empty() {
             // SAFETY: this asks nothing of the CPU.
             unsafe { self.code.encode::<false>(out, &self.plain, 8, false) };
         }
         out.extend_from_slice(&self.extra);
         out.extend_from_slice(&self.longs);
+    }
+
+    /// Decides whether stream `k`, which was modelled and starts at `start` in
+    /// the list of bytes, gets a code of its own instead. That takes the
+    /// decoder less time. If so, writes its sections and undoes the modelling.
+    fn fixed(&mut self, k: usize, start: usize) -> bool {
+        let bits = |s: &Span| self.bits[s.width as usize] as u64;
+        let all = self.bytes[start..].as_flattened();
+        let cost = all.iter().map(bits).sum::<u64>() / 256;
+        let n = (self.bytes.len() - start) as u64;
+        let at = self.sections.len();
+        for list in &mut self.apart {
+            list.clear();
+        }
+        let (codes, lists) = match k {
+            0 => (0..1, [&self.cmds[..], &[]]),
+            1 => {
+                for (&l, &c) in self.lens.iter().zip(&self.len_contexts) {
+                    self.apart[(c >= OF_MATCH) as usize].push(l);
+                }
+                (1..3, self.apart.each_ref().map(|l| &l[..]))
+            }
+            _ => (3..4, [&self.offs[..], &[]]),
+        };
+        let before = self.fixed.clone();
+        for (c, list) in self.fixed[codes].iter_mut().zip(lists) {
+            // SAFETY: this asks nothing of the CPU.
+            unsafe { c.encode::<false>(&mut self.sections, list, 8, false) };
+        }
+        let size = 8 * (self.sections.len() - at) as u64;
+        if n == 0 || size > cost + n * DEAR_OTHER / 256 {
+            self.sections.truncate(at);
+            self.fixed = before;
+            return false;
+        }
+        let rows = PARTS[k].clone();
+        self.rows.others()[rows.clone()].copy_from_slice(&self.others[rows]);
+        self.bytes.truncate(start);
+        true
     }
 
     /// Splits the matches of a chunk into the streams they are sent in.
@@ -581,13 +655,14 @@ impl Writer {
             let mut cost = 0u64;
             for i in at..at + n {
                 let first = i == at;
-                let (p1, p2, like) = (c.back(i, 1), c.back(i, 2), c.back(i, last));
+                let like = c.back(i, last);
+                let near = c.back(i, if first { 1 } else { 2 });
                 let (high, half) = (c.src[i] as usize >> 4, c.src[i] as usize & 15);
-                let r = literal_high(highs(p1, p2), like, first);
+                let r = literal_high(near, like, first);
                 let was = rows.get(r);
                 let span = Span::of(&average(&was), high);
                 rows.learn(r, was, &COUNTED[high]);
-                let r = literal_low(p1, like, first, high);
+                let r = literal_low(like, first, high);
                 let was = rows.get(r);
                 let weight = weight(first, high) as u8;
                 let low = Low {

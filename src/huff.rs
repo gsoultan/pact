@@ -585,6 +585,7 @@ pub(crate) fn section_room(n: usize) -> usize {
 }
 
 /// Encodes the sections of one kind. Keep one per kind.
+#[derive(Clone)]
 pub(crate) struct Encoder {
     counts: [u32; 256],
     lens: [u8; 256],

@@ -197,7 +197,8 @@ coded with the help of a model that learns from what the block has had so far.
 
 ```
 u8        flags: bit 0 plain literals are deltas, bit 1 weights follow, bit 2
-          starts for literals follow; other bits must be 0
+          starts for literals follow, bits 3, 4 and 5 commands, length bytes
+          and offset symbols have fixed codes; other bits must be 0
 u8        s: runs of this many literals or more are plain; 0: none are
 varint    sequences, at most 2^16
 varint    literals after the last sequence, at most 2^18; not 0 when there are
@@ -212,6 +213,13 @@ if flag bit 2:
     section   272 shares, see Starts
 u64 x 4   states, each in 2^31 to 2^63-1
 u32 x n   words
+if flag bit 3:
+    section   commands
+if flag bit 4:
+    section   length bytes for runs
+    section   length bytes for matches
+if flag bit 5:
+    section   offset symbols
 if plain literals > 0:
     section   plain literals
 bytes     extra bits of offsets
@@ -220,10 +228,11 @@ bytes     long length bytes
 
 The states and words hold four lists, one after the other: a command for each
 sequence, the length bytes, the symbols of new offsets, and the literals that
-are not plain. How many length bytes and new offsets there are follows from the
-commands. All literals of a run are plain or none is, and the literals after
-the last sequence are a run, too. Plain literals may be deltas, as in an lz
-body; the others never are.
+are not plain. A list with a fixed code is in its sections instead, and the
+model neither sees nor learns any of it. How many length bytes and new offsets
+there are follows from the commands. All literals of a run are plain or none is,
+and the literals after the last sequence are a run, too. Plain literals may be
+deltas, as in an lz body; the others never are.
 
 | Bits | Field        | Meaning                                              |
 |------|--------------|------------------------------------------------------|
@@ -326,18 +335,18 @@ or 0 at the start of a lane. `hi(x)` and `lo(x)` are the halves of `x`.
 | length byte, low | `m`, `high`, whether `high = hi(c)`, `lo(c)` | `m`, `high`, `k` |
 | offset symbol, high | `e`, `l` | `c >> 3`, the smaller of `e` and 3 |
 | offset symbol, low | `high`, `e` | `high`, `c & 7` |
-| literal, high | `first`, `hi(p1)`, `hi(p2)`, `hi(r)` | `first`, `r` |
-| literal, low | `p1`, `high` | `first`, `r`, `high` |
+| literal, high | `first`, `hi(p)`, `hi(r)` | `first`, `r` |
+| literal, low | `first`, `hi(r)`, `high` | `first`, `r`, `high` |
 
 - `m` is whether the length byte is for a match, and `k` is the high half of
   its command.
 - `l` is bits 4 and 5 of the command that the offset belongs to, and `e` is a
   class for its bits 0 to 3: 0 to 5 are classes of their own, 6 to 13 are class
   6, and 14 and 15 are class 7.
-- `p1` and `p2` are the last byte of the output and the one before it, and `r`
-  is the one at the most recent offset, as for delta literals. They are 0 where
-  that is before the block.
 - `first` is whether the literal is the first of its run.
+- `p` is the last byte of the output if the literal is the first of its run, and
+  else the one before that. `r` is the one at the most recent offset, as for
+  delta literals. They are 0 where that is before the block.
 
 ## bwt body
 
