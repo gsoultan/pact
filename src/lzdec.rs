@@ -1,13 +1,17 @@
 //! Decoder for the LZ engine; see `lz` for the format.
 
 use crate::Error;
+use crate::cpu::{WRITE_AHEAD, will_write};
 use crate::fixed::FIXED;
 use crate::huff;
 use crate::lz::*;
+use crate::neardec;
 use crate::varint;
 
 /// Bytes past the end of a buffer that short copies may read or write.
 pub(crate) const SLACK: usize = 32;
+/// Bytes that must be left of the output after a copy that is not checked.
+const OUT_SLACK: usize = 64;
 
 /// Bytes that the loads of length bytes may read past the last of them.
 const PAST: usize = 8;
@@ -143,6 +147,8 @@ pub(crate) struct Sums {
     pub(crate) lits: usize,
     /// Literals and matches.
     pub(crate) total: usize,
+    /// How many matches are longer than 32 bytes.
+    pub(crate) wide: usize,
     pub(crate) nearest: u32,
     pub(crate) farthest: u32,
 }
@@ -160,8 +166,9 @@ impl Batch {
     /// Sums up the first `n` sequences.
     #[inline(always)]
     pub(crate) fn sums(&self, n: usize) -> Sums {
-        let (mut lits, mut matches, mut big) = (0u32, 0u32, 0u32);
+        let (mut lits, mut matches, mut big, mut wide) = (0u32, 0u32, 0u32, 0u32);
         for &[l, m] in &self.len[..n] {
+            wide += (m > 32) as u32;
             lits += l as u32;
             matches += m as u32;
             big += (l == BIG) as u32 + (m == BIG) as u32;
@@ -175,6 +182,7 @@ impl Batch {
             big: big as usize,
             lits: lits as usize,
             total: (lits + matches) as usize,
+            wide: wide as usize,
             nearest,
             farthest,
         }
@@ -208,8 +216,6 @@ struct State<'a> {
 
 /// The new offsets of a chunk, read for a batch or two at a time.
 struct Offsets<'a> {
-    /// Those that are plain numbers, or the symbols of the others.
-    near: &'a [[u8; 2]],
     syms: &'a [u8],
     /// The extra bits, of which there are `n_bits` bytes, and where in them
     /// the next offset is.
@@ -231,28 +237,19 @@ impl Offsets<'_> {
         if at > self.have {
             return Err(Error::Corrupt);
         }
-        let all = self.near.is_empty() && self.syms.is_empty();
+        let all = self.syms.is_empty();
         if at + BATCH <= if all { self.list.len() } else { self.have } {
             return Ok(at);
         }
         self.list.copy_within(at - 3..self.have, 0);
         self.have -= at - 3;
         let room = &mut self.list[self.have..3 + 2 * BATCH];
-        if self.near.is_empty() {
-            let n = room.len().min(self.syms.len());
-            let syms = self.syms.split_off(..n).unwrap();
-            offsets(self.fast_x86, &mut room[..n], syms, self.bits, &mut self.at);
-            self.have += n;
-            if self.syms.is_empty() && self.at.div_ceil(8) != self.n_bits {
-                return Err(Error::Corrupt);
-            }
-        } else {
-            let n = room.len().min(self.near.len());
-            let near = self.near.split_off(..n).unwrap();
-            for (o, b) in room.iter_mut().zip(near) {
-                *o = u16::from_le_bytes(*b) as u32;
-            }
-            self.have += n;
+        let n = room.len().min(self.syms.len());
+        let syms = self.syms.split_off(..n).unwrap();
+        offsets(self.fast_x86, &mut room[..n], syms, self.bits, &mut self.at);
+        self.have += n;
+        if self.syms.is_empty() && self.at.div_ceil(8) != self.n_bits {
+            return Err(Error::Corrupt);
         }
         Ok(3)
     }
@@ -280,7 +277,11 @@ impl Decoder {
         };
         let mut p = 0;
         while p < src.len() {
-            p = self.chunk(&mut st, src, p)?;
+            if src[p] & FLAG_NEAR != 0 {
+                (st.op, p) = neardec::chunk(self.fast_x86, st.out, st.op, src, p)?;
+            } else {
+                p = self.chunk(&mut st, src, p)?;
+            }
         }
         if st.op != st.out.len() {
             return Err(Error::Corrupt);
@@ -346,7 +347,6 @@ impl Decoder {
         }
         let lens = room.section(len_code, n_lens, PAST, m, src, &mut p)?;
         let mut offs = Offsets {
-            near: &[],
             syms: &[],
             bits: &[],
             n_bits: 0,
@@ -355,26 +355,20 @@ impl Decoder {
             have: 3,
             fast_x86: self.fast_x86,
         };
-        if flags & FLAG_NEAR != 0 {
-            let raw = src.get(p..p + 2 * n_offs).ok_or(Error::Corrupt)?;
-            p += 2 * n_offs;
-            offs.near = raw.as_chunks().0;
+        let syms = room.section(off_code, n_offs, 0, m, src, &mut p)?;
+        offs.syms = &syms[..n_offs];
+        let n = if small {
+            let bits = offs.syms.iter().map(|&s| s as usize >> 3).sum::<usize>();
+            bits.div_ceil(8)
         } else {
-            let syms = room.section(off_code, n_offs, 0, m, src, &mut p)?;
-            offs.syms = &syms[..n_offs];
-            let n = if small {
-                let bits = offs.syms.iter().map(|&s| s as usize >> 3).sum::<usize>();
-                bits.div_ceil(8)
-            } else {
-                number(&mut p, 4 * n_offs)?
-            };
-            if n > src.len() - p || n_offs == 0 && n > 0 {
-                return Err(Error::Corrupt);
-            }
-            offs.bits = &src[p..];
-            offs.n_bits = n;
-            p += n;
+            number(&mut p, 4 * n_offs)?
+        };
+        if n > src.len() - p || n_offs == 0 && n > 0 {
+            return Err(Error::Corrupt);
         }
+        offs.bits = &src[p..];
+        offs.n_bits = n;
+        p += n;
         if flags & FLAG_LONGS != 0 {
             n_longs = number(&mut p, 8 * n_seqs)?;
         }
@@ -936,6 +930,7 @@ pub(crate) unsafe fn copy_match<K: Kernel>(to: *mut u8, off: usize, n: usize) {
             if n > 32 {
                 let mut i = 32;
                 loop {
+                    will_write(to.wrapping_add(WRITE_AHEAD + i));
                     copy16(from.add(i), to.add(i));
                     copy16(from.add(i + 16), to.add(i + 16));
                     i += 32;
@@ -943,6 +938,35 @@ pub(crate) unsafe fn copy_match<K: Kernel>(to: *mut u8, off: usize, n: usize) {
                         break;
                     }
                 }
+            }
+        } else {
+            K::repeat(to, off, n);
+        }
+    }
+}
+
+/// [`copy_match`] with 64 bytes at a time, of which up to 63 are too many.
+/// That costs a little, but where matches are often longer than 32 bytes it
+/// saves a branch that is hard to foresee.
+///
+/// # Safety
+/// `to - off` to `to + n + 63` must be valid and `off` not 0.
+#[inline(always)]
+unsafe fn copy_wide<K: Kernel>(to: *mut u8, off: usize, n: usize) {
+    // SAFETY: the caller vouches for the range.
+    unsafe {
+        if off >= 16 {
+            let from = to.sub(off).cast_const();
+            let mut i = 0;
+            loop {
+                for k in [0, 16, 32, 48] {
+                    copy16(from.add(i + k), to.add(i + k));
+                }
+                i += 64;
+                if i >= n {
+                    break;
+                }
+                will_write(to.wrapping_add(WRITE_AHEAD + i));
             }
         } else {
             K::repeat(to, off, n);
@@ -982,7 +1006,7 @@ fn run<K: Kernel, const DELTA: bool>(
         // all of them pass.
         let n = cmds.len();
         let sums = b.sums(n);
-        let room = st.out.len().saturating_sub(SLACK + 16);
+        let room = st.out.len().saturating_sub(OUT_SLACK);
         // Long lengths are in the list, not in the totals.
         let long = b.long(&sums);
         let sure = st.op + sums.total + long <= room
@@ -990,10 +1014,14 @@ fn run<K: Kernel, const DELTA: bool>(
             && sums.nearest > 0
             && sums.farthest as usize <= st.op
             && last <= st.op;
-        lp = match (sure, sums.big > 0) {
-            (true, false) => copy_batch::<K, DELTA, true, false>(st, c, b, n, lp, last),
-            (true, true) => copy_batch::<K, DELTA, true, true>(st, c, b, n, lp, last),
-            (false, _) => copy_batch::<K, DELTA, false, true>(st, c, b, n, lp, last),
+        let wide = sums.wide > n / 4;
+        lp = match (sure, sums.big > 0, wide) {
+            (true, false, false) => {
+                copy_batch::<K, DELTA, true, false, false>(st, c, b, n, lp, last)
+            }
+            (true, false, true) => copy_batch::<K, DELTA, true, false, true>(st, c, b, n, lp, last),
+            (true, true, _) => copy_batch::<K, DELTA, true, true, true>(st, c, b, n, lp, last),
+            (false, _, _) => copy_batch::<K, DELTA, false, true, false>(st, c, b, n, lp, last),
         }?;
     }
     st.reps = at.reps;
@@ -1006,9 +1034,15 @@ fn run<K: Kernel, const DELTA: bool>(
 /// Runs the first `n` sequences of a batch. `lp` literals are used already
 /// and `last` is the offset before the batch. With `SURE`, the batch was found
 /// to have no long lengths and to stay clear of the ends of all buffers.
-/// Returns the new `lp`.
+/// Returns the new `lp`. With `WIDE`, matches are copied 64 bytes at a time.
 #[inline(always)]
-fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
+fn copy_batch<
+    K: Kernel,
+    const DELTA: bool,
+    const SURE: bool,
+    const LONG: bool,
+    const WIDE: bool,
+>(
     st: &mut State,
     c: &Chunk,
     b: &Batch,
@@ -1016,8 +1050,8 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
     mut lp: usize,
     mut last: usize,
 ) -> Result<usize, Error> {
-    // A sequence that ends by here may write SLACK bytes too many.
-    let fast_out = st.out.len().saturating_sub(SLACK + 16);
+    // A sequence that ends by here may write OUT_SLACK bytes too many.
+    let fast_out = st.out.len().saturating_sub(OUT_SLACK);
     let lits_end = c.lits_end();
     let mut op = st.op;
     let mut base = st.out.as_mut_ptr();
@@ -1051,12 +1085,13 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
             return Err(Error::Corrupt);
         }
         debug_assert!(lp + ll + 32 <= c.lits.len());
-        // SAFETY: `end + SLACK + 16 <= out.len()`, copies below write at most
-        // 32 bytes past `mid` or `end`, and `off <= mid`. Literal reads end
+        // SAFETY: `end + OUT_SLACK <= out.len()`, copies below write at most
+        // as much past `mid` or `end`, and `off <= mid`. Literal reads end
         // at most 32 bytes past `lp + ll`, where SLACK bytes are readable.
         unsafe {
             let from = lits.add(lp);
             let to = base.add(op);
+            will_write(to.wrapping_add(WRITE_AHEAD));
             if DELTA {
                 copy_deltas(from, to, ll, last);
             } else {
@@ -1073,7 +1108,10 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
                     }
                 }
             }
-            copy_match::<K>(base.add(mid), off, ml);
+            match WIDE {
+                true => copy_wide::<K>(base.add(mid), off, ml),
+                false => copy_match::<K>(base.add(mid), off, ml),
+            }
         }
         op = end;
         lp += ll;

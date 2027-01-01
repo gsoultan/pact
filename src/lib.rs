@@ -52,6 +52,7 @@ mod lzdec;
 mod lzenc;
 mod lzp;
 mod near;
+mod neardec;
 mod optimal;
 mod parse;
 mod rows;

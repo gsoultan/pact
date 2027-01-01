@@ -7,7 +7,7 @@
 //! What can make a match better sits behind branches that are rarely taken:
 //! the CPU then goes on with the next search before it knows the answer.
 
-use crate::lz::{CHUNK, FIRST_REPS};
+use crate::lz::FIRST_REPS;
 use crate::lzenc::Sink;
 use crate::parse::Bytes;
 use std::hint::select_unpredictable;
@@ -23,9 +23,6 @@ const SKIP: usize = 128;
 /// The search stops this far from the end of the block, where it can still
 /// read whole vectors.
 const END: usize = 48;
-/// Where a chunk may end at the latest. A match can start one byte later, and
-/// the literals before it have to fit.
-const LAST: usize = CHUNK - 1;
 /// What empty table slots hold. A real position needs no check that there is
 /// one, and from here on eight bytes may be read before it.
 const FIRST: usize = 8;
@@ -161,11 +158,12 @@ fn longer(s: Bytes, a: usize, b: usize) -> usize {
 unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<LOG>) -> usize {
     let s = Bytes(out.src);
     let limit = s.0.len() - END;
-    let mut w = out.cursor();
+    // Where the chunk or the search ends. A match can start one byte later, and
+    // the literals before it have to fit.
+    let stop_at = |i: usize, more: usize| limit.min(i + more - 1);
     let (mut r0, mut r1) = (FIRST_REPS[0] as usize, FIRST_REPS[1] as usize);
-    // The end of the last match, and where the chunk or the search ends.
+    // The end of the last match.
     let mut anchor = 0;
-    let mut stop = limit.min(LAST);
     let mut i = FIRST + 1;
     // SAFETY: `i` and `i + 1` are below `stop`, and `j` is at most `stop`,
     // which is at most `limit`. So there are END bytes to read from each. The
@@ -175,10 +173,13 @@ unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<L
     // to the table that made them.
     //
     // What the cursor asks for: a search starts below `stop - 2`, and at least
-    // 4 bytes after the one before, so a chunk gets at most CHUNK / 4
-    // sequences; and a match starts at `stop + 1` at the latest, so there are
-    // at most LAST + 1 literals before it.
+    // 4 bytes after the one before, so there is at most a sequence for each 4
+    // bytes that `more_at` allowed; and a match starts at `stop + 1` at the
+    // latest, so its literals are within what was allowed, too.
     unsafe {
+        let w = out.cursor();
+        let (mut w, more) = out.more_at(w, &mut anchor, 0);
+        let mut stop = stop_at(0, more);
         'block: while i + 2 < stop {
             let mut step = 2;
             let mut next = (i + SKIP).min(stop - 2);
@@ -226,9 +227,9 @@ unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<L
                 if i + step >= limit {
                     break 'block;
                 }
-                w = out.end_at(w, anchor, i);
-                anchor = i;
-                stop = limit.min(i + LAST);
+                let more;
+                (w, more) = out.more_at(w, &mut anchor, i);
+                stop = stop_at(i, more);
                 next = i;
             };
             let mut len = same::<V3>(s, from, at);
@@ -262,8 +263,9 @@ unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<L
                 if i + 2 >= limit {
                     break;
                 }
-                w = out.end_at(w, i, i);
-                stop = limit.min(i + LAST);
+                let more;
+                (w, more) = out.more_at(w, &mut anchor, i);
+                stop = stop_at(i, more);
             }
             t.set(t.hash(s.u64(at + 2)), at + 2);
             t.set(t.hash(s.u64(i - 2)), i - 2);
@@ -279,8 +281,9 @@ unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<L
                     if i + 2 >= limit {
                         break 'block;
                     }
-                    w = out.end_at(w, i, i);
-                    stop = limit.min(i + LAST);
+                    let more;
+                    (w, more) = out.more_at(w, &mut anchor, i);
+                    stop = stop_at(i, more);
                 }
             }
         }
@@ -324,6 +327,9 @@ mod tests {
     use crate::lzdec::Decoder;
     use crate::lzenc::Encoder;
     use crate::testrng::Rng;
+
+    /// The literals a chunk can hold, and four times its sequences.
+    const CHUNK: usize = crate::lz::CHUNK / 2;
 
     /// Level 2 with and without the code for newer CPUs, and a decoder.
     struct Pair(Encoder, Encoder, Decoder);

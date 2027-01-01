@@ -1,7 +1,6 @@
 //! Match finders and parsers for the LZ engine, one style per level from 2 to 8.
 
 use crate::fast::Fast;
-use crate::lz::CHUNK;
 use crate::lzenc::{Sink, Style};
 use crate::optimal::Optimal;
 use crate::rows::Rows;
@@ -50,7 +49,7 @@ pub(crate) fn block_log(level: u32) -> u32 {
 /// How a level writes its chunks.
 pub(crate) fn style(level: u32) -> Style {
     Style {
-        chunk: CHUNK,
+        half: level <= 3,
         min_gain: 6,
         delta: level >= 3,
         quick: level == 2,

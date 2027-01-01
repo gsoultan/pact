@@ -232,7 +232,8 @@ const RUN_LONG: usize = 13; // 10 to 137, 7 bits
 /// Writes the lengths of symbols `0..=max`: u8 `max`, u8 byte length of the
 /// rest, then a forward LSB-first bit stream: 14 pre-code lengths of 3 bits,
 /// then the coded lengths and runs.
-fn write_lengths(dst: &mut Vec<u8>, lens: &[u8; 256]) {
+/// Returns the bytes and how many count.
+fn write_lengths(lens: &[u8; 256]) -> ([u8; 258], usize) {
     let max = lens.iter().rposition(|&l| l > 0).unwrap();
     // Gather symbols first, with extra bits above the low four. Whether a run
     // ends is hard to predict, so runs and lengths are written always and
@@ -285,8 +286,8 @@ fn write_lengths(dst: &mut Vec<u8>, lens: &[u8; 256]) {
     });
     // At most 42 bits and then 7 a symbol, or 14 for a run, which stands for
     // two symbols or more.
-    let mut out = [0u8; 256];
-    let (mut acc, mut bits, mut at) = (0u64, 0, 0);
+    let mut out = [0u8; 258];
+    let (mut acc, mut bits, mut at) = (0u64, 0, 2);
     for &l in &pre[..PRE_SYMS] {
         acc |= (l as u64) << bits;
         bits += 3;
@@ -304,8 +305,8 @@ fn write_lengths(dst: &mut Vec<u8>, lens: &[u8; 256]) {
     }
     out[at..at + 8].copy_from_slice(&acc.to_le_bytes());
     at += bits.div_ceil(8) as usize;
-    dst.extend_from_slice(&[max as u8, at as u8]);
-    dst.extend_from_slice(&out[..at]);
+    (out[0], out[1]) = (max as u8, (at - 2) as u8);
+    (out, at)
 }
 
 /// The symbol for a run of absent symbols, by its length.
@@ -572,6 +573,7 @@ pub(crate) fn looks_random(syms: &[u8]) -> bool {
 
 /// Appends a raw section for `syms`.
 #[inline(always)]
+#[cfg(test)]
 pub(crate) fn raw(dst: &mut Vec<u8>, syms: &[u8]) {
     dst.push(MODE_RAW);
     dst.extend_from_slice(syms);
@@ -647,11 +649,16 @@ impl Encoder {
     ) {
         let at = dst.len();
         dst.push(MODE_RAW);
+        dst.reserve(section_room(syms.len()));
         // SAFETY: as the caller promises.
-        dst[at] = unsafe { self.encode_body::<V3>(dst, syms, min_gain, quick) };
+        let mode = unsafe { self.encode_body::<V3>(dst, syms, min_gain, quick, usize::MAX) };
+        dst[at] = mode.expect("there is no limit");
     }
 
-    /// Like [`encode`](Self::encode), but the mode is returned and not written.
+    /// Like [`encode`](Self::encode), but the mode is returned and not written,
+    /// or None if `dst` would not stay shorter than `end`. This never asks for
+    /// more room than that. Some of the section may be in `dst` then. It is
+    /// faster with [`section_room`] bytes of spare capacity.
     ///
     /// # Safety
     /// The CPU must have what `V3` says.
@@ -662,19 +669,26 @@ impl Encoder {
         syms: &[u8],
         min_gain: u32,
         quick: bool,
-    ) -> u8 {
+        end: usize,
+    ) -> Option<u8> {
         let n = syms.len();
         debug_assert!(n <= MAX_SECTION);
         let start = dst.len();
+        let put = |dst: &mut Vec<u8>, b: &[u8]| {
+            let fits = dst.len() + b.len() < end;
+            if fits {
+                dst.extend_from_slice(b);
+            }
+            fits
+        };
         let raw = |dst: &mut Vec<u8>| {
             dst.truncate(start);
-            dst.extend_from_slice(syms);
-            MODE_RAW
+            put(dst, syms).then_some(MODE_RAW)
         };
+        let tight = dst.capacity() - start < section_room(n);
         if n < ONLY_FIXED {
             if n > 1 && syms.iter().all(|&s| s == syms[0]) {
-                dst.push(syms[0]);
-                return MODE_RLE;
+                return put(dst, &syms[..1]).then_some(MODE_RLE);
             }
             return match self.fixed {
                 Some(f) if n >= MIN_FIXED => {
@@ -683,8 +697,11 @@ impl Encoder {
                     if bits / 8 + 2 >= n {
                         return raw(dst);
                     }
+                    if tight {
+                        return write_tight(&f.codes, dst, syms, 1, end).then_some(MODE_FIXED);
+                    }
                     write_streams::<1>(&f.codes, dst, syms);
-                    MODE_FIXED
+                    (dst.len() < end).then_some(MODE_FIXED)
                 }
                 _ => raw(dst),
             };
@@ -698,8 +715,7 @@ impl Encoder {
             histogram(syms, &mut self.counts);
         }
         if self.counts[syms[0] as usize] as u64 == counted {
-            dst.push(syms[0]);
-            return MODE_RLE;
+            return put(dst, &syms[..1]).then_some(MODE_RLE);
         }
         let bits = code_lengths::<256, { MAX_LEN as usize }>(&self.counts, &mut self.lens);
         let streams = streams(n);
@@ -733,20 +749,23 @@ impl Encoder {
         if !repeat {
             let least = if quick { QUICK_GAIN } else { 0 };
             let mut new = size(bits);
+            let (mut head, mut head_len) = ([0; 258], 0);
             if new < most.min(fixed_size) {
-                write_lengths(dst, &self.lens);
-                new += dst.len() - start;
+                (head, head_len) = write_lengths(&self.lens);
+                new += head_len;
             }
             if fixed_size <= new + least {
                 if fixed_size >= most {
                     return raw(dst);
                 }
-                dst.truncate(start);
                 mode = MODE_FIXED;
                 codes = &self.fixed.unwrap().codes;
             } else {
                 if new >= most || new + least >= n {
                     return raw(dst);
+                }
+                if !put(dst, &head[..head_len]) {
+                    return None;
                 }
                 mode = MODE_HUFF;
                 self.last = self.lens;
@@ -754,6 +773,16 @@ impl Encoder {
                 assign(&self.lens, &mut self.codes);
                 codes = &self.codes;
             }
+        }
+        if tight {
+            let before = dst.len();
+            let size = tight_size(codes, syms, streams);
+            // A sample can be wrong.
+            if before - start + size > n {
+                self.has_last = false;
+                return raw(dst);
+            }
+            return write_tight(codes, dst, syms, streams, end).then_some(mode);
         }
         match streams {
             #[cfg(target_arch = "x86_64")]
@@ -771,8 +800,76 @@ impl Encoder {
             self.has_last = false;
             return raw(dst);
         }
-        mode
+        (dst.len() < end).then_some(mode)
     }
+}
+
+/// The bytes that `syms` takes in so many streams, with their lengths.
+#[cold]
+#[inline(never)]
+fn tight_size(codes: &[u64; 256], syms: &[u8], streams: usize) -> usize {
+    let sizes = stream_sizes(codes, syms, streams);
+    let all = sizes.iter().sum::<usize>();
+    all + match streams {
+        MANY => 2 * (MANY - 1) + 3,
+        s => sizes[..s].iter().map(|&l| varint::len(l as u64)).sum(),
+    }
+}
+
+fn stream_sizes(codes: &[u64; 256], syms: &[u8], streams: usize) -> [usize; MANY] {
+    let mut sizes = [0; MANY];
+    let parts = syms.chunks(syms.len().div_ceil(streams));
+    for (size, part) in sizes.iter_mut().zip(parts) {
+        let bits: u64 = part.iter().map(|&b| codes[b as usize] & 63).sum();
+        // And the mark at the end.
+        *size = (bits as usize + 1).div_ceil(8);
+    }
+    sizes
+}
+
+/// Does what `write_streams` does, where there may be no more room than that
+/// takes, but slowly. Writes nothing and returns false if `dst` would not stay
+/// shorter than `end`.
+#[cold]
+#[inline(never)]
+fn write_tight(
+    codes: &[u64; 256],
+    dst: &mut Vec<u8>,
+    syms: &[u8],
+    streams: usize,
+    end: usize,
+) -> bool {
+    if dst.len() + tight_size(codes, syms, streams) >= end {
+        return false;
+    }
+    let sizes = stream_sizes(codes, syms, streams);
+    if streams == MANY {
+        for &size in &sizes[..MANY - 1] {
+            dst.extend_from_slice(&(size as u16).to_le_bytes());
+        }
+        let all = sizes.iter().sum::<usize>() as u32;
+        dst.extend_from_slice(&all.to_le_bytes()[..3]);
+    } else {
+        for &size in &sizes[..streams] {
+            varint::put(dst, size as u64);
+        }
+    }
+    for part in syms.chunks(syms.len().div_ceil(streams)) {
+        let (mut acc, mut n) = (0u64, 0);
+        for &s in part.iter().rev() {
+            let code = codes[s as usize];
+            let len = code & 63;
+            acc |= (code >> (64 - len)) << n;
+            n += len;
+            while n >= 8 {
+                dst.push(acc as u8);
+                acc >>= 8;
+                n -= 8;
+            }
+        }
+        dst.push(acc as u8 | 1 << n);
+    }
+    true
 }
 
 /// Appends the lengths of the streams for `syms` and the streams.
@@ -1264,16 +1361,40 @@ impl Decoder {
 
     /// Pairs up symbols whose codes fit in one lookup together.
     fn build_x2(&mut self) {
-        for (i, x) in self.x2.iter_mut().enumerate() {
-            let a = self.x1[i] as u32;
-            let la = a & 15;
-            let b = self.x1[(i << la) & (LUT_SIZE - 1)] as u32;
-            let both = la + (b & 15);
-            *x = if both <= MAX_LEN {
-                (b >> 8) << 24 | (a >> 8) << 16 | 2 << 8 | both
-            } else {
-                (a >> 8) << 16 | 1 << 8 | la
+        let (x1, x2) = (&self.x1, &mut self.x2);
+        // What may follow a symbol depends only on the length of its code, and
+        // symbols with equal lengths stand together, so the second halves are
+        // made once for each length.
+        let mut seconds = [0u32; LUT_SIZE];
+        let mut made = 0;
+        let mut at = 0;
+        while at < LUT_SIZE {
+            let e = x1[at] as u32;
+            // The code is complete, so this is 1 to MAX_LEN, and the entries of
+            // a symbol end inside the table.
+            let l = (e & 15).clamp(1, MAX_LEN);
+            let n = 1usize << (MAX_LEN - l);
+            let seconds = &mut seconds[..n];
+            if l != made {
+                made = l;
+                for (s, b) in seconds.iter_mut().zip(x1.iter().step_by(1 << l)) {
+                    let b = *b as u32;
+                    let both = l + (b & 15);
+                    *s = if both <= MAX_LEN {
+                        (b >> 8) << 24 | 2 << 8 | both
+                    } else {
+                        1 << 8 | l
+                    };
+                }
+            }
+            let first = (e >> 8) << 16;
+            let Some(to) = x2.get_mut(at..at + n) else {
+                break;
             };
+            for (x, s) in to.iter_mut().zip(seconds) {
+                *x = *s | first;
+            }
+            at += n;
         }
         self.has_x2 = true;
     }
@@ -1449,9 +1570,14 @@ mod tests {
     use super::*;
     use crate::testrng::Rng;
 
-    /// An encoder, two that use the code for newer CPUs, and a decoder.
+    fn put_lengths(dst: &mut Vec<u8>, lens: &[u8; 256]) {
+        let (bytes, n) = write_lengths(lens);
+        dst.extend_from_slice(&bytes[..n]);
+    }
+
+    /// An encoder, three that use the code for newer CPUs, and a decoder.
     #[derive(Default)]
-    struct Coders(Encoder, [Encoder; 2], Decoder);
+    struct Coders(Encoder, [Encoder; 3], Decoder);
 
     impl Coders {
         /// Codes and decodes a section. Returns it. All encoders must write
@@ -1462,7 +1588,8 @@ mod tests {
             // SAFETY: this asks nothing of the CPU.
             unsafe { self.0.encode::<false>(&mut enc, syms, 9, quick) };
             // Writing eight streams at once takes more room than they need.
-            for (e, room) in self.1.iter_mut().zip([0, 2 * n + 1000]) {
+            let [tight, others @ ..] = &mut self.1;
+            for (e, room) in others.iter_mut().zip([0, 2 * n + 1000]) {
                 let mut same = Vec::with_capacity(8 + room);
                 same.resize(8, 0);
                 // SAFETY: `V3` is used only if the CPU has it.
@@ -1473,6 +1600,22 @@ mod tests {
                     }
                 }
                 assert!(same == enc, "{n} symbols, {room} to spare");
+            }
+            // With no room to spare, and with a byte less than it takes.
+            let before = tight.clone();
+            for end in [enc.len(), enc.len() + 1] {
+                *tight = before.clone();
+                let mut same = Vec::with_capacity(end);
+                let room = same.capacity();
+                same.resize(9, 0);
+                // SAFETY: this asks nothing of the CPU.
+                let mode = unsafe { tight.encode_body::<false>(&mut same, syms, 9, quick, end) };
+                assert_eq!(mode.is_some(), end > enc.len(), "{n} symbols");
+                if let Some(mode) = mode {
+                    same[8] = mode;
+                    assert!(same == enc, "{n} symbols, none to spare");
+                }
+                assert_eq!(same.capacity(), room);
             }
             let mut out = vec![0; n];
             let mut at = 8;
@@ -1581,9 +1724,9 @@ mod tests {
         for fixed in &crate::fixed::FIXED {
             // Each symbol as often as its code says.
             let likely: Vec<u8> = (fixed.x1.iter()).map(|&e| (e >> 8) as u8).collect();
-            let encoders = [(); 3].map(|_| Encoder::with_fixed(fixed));
-            let [a, b, c] = encoders;
-            let mut p = Coders(a, [b, c], Decoder::with_fixed(fixed));
+            let encoders = [(); 4].map(|_| Encoder::with_fixed(fixed));
+            let [a, b, c, d] = encoders;
+            let mut p = Coders(a, [b, c, d], Decoder::with_fixed(fixed));
             let mut plain = Decoder::with_fixed(fixed).plain();
             let mut used = 0;
             for n in (0..300).chain((300..6000).step_by(97)) {
@@ -1771,7 +1914,7 @@ mod tests {
             }
 
             let mut coded = Vec::new();
-            write_lengths(&mut coded, &lens);
+            put_lengths(&mut coded, &lens);
             let mut read = [0; 256];
             assert_eq!(read_lengths(&coded, &mut read), Ok(coded.len()));
             assert_eq!(read, lens);
@@ -1798,7 +1941,7 @@ mod tests {
                 let mut lens = [0; 256];
                 (lens[first], lens[last]) = (1, 1);
                 let mut coded = Vec::new();
-                write_lengths(&mut coded, &lens);
+                put_lengths(&mut coded, &lens);
                 let mut read = [0; 256];
                 assert_eq!(read_lengths(&coded, &mut read), Ok(coded.len()));
                 assert_eq!(read, lens);
@@ -1807,7 +1950,7 @@ mod tests {
         // One length for all: a code with a single symbol.
         let lens = [8; 256];
         let mut coded = Vec::new();
-        write_lengths(&mut coded, &lens);
+        put_lengths(&mut coded, &lens);
         assert!(coded.len() < 42);
         let mut read = [0; 256];
         assert_eq!(read_lengths(&coded, &mut read), Ok(coded.len()));

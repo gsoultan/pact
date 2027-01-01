@@ -113,10 +113,10 @@ const fn rates(shifts: [(u32, u32); 4]) -> Rates {
 }
 
 /// Arithmetic on the eight counters behind an answer. Both versions give the
-/// same results.
+/// same results. SSE2 is part of x86-64, so none of this needs a check at run
+/// time.
 #[cfg(target_arch = "x86_64")]
 mod lanes {
-    //! SSE2 is part of x86-64, so none of this needs a check at run time.
     use super::{Rates, STRETCH, Slot, Weights};
     use std::arch::x86_64::*;
 

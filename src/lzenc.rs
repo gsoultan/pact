@@ -78,8 +78,9 @@ impl Encoder {
 /// How a level writes its chunks.
 #[derive(Clone, Copy)]
 pub(crate) struct Style {
-    /// Raw bytes after which a chunk ends.
-    pub(crate) chunk: usize,
+    /// Whether a chunk holds half of what the format allows. It ends early where
+    /// that is too little.
+    pub(crate) half: bool,
     /// Sections are coded only if that saves over `len >> min_gain` bytes.
     pub(crate) min_gain: u32,
     /// Try delta literals.
@@ -92,6 +93,9 @@ pub(crate) struct Style {
 /// The chunk being gathered. Its buffers never grow.
 pub(crate) struct Chunks {
     style: Style,
+    /// What a chunk of this style may hold.
+    max_lits: usize,
+    max_seqs: usize,
     codes: [huff::Encoder; 4],
     lits: Box<[u8]>,
     n_lits: usize,
@@ -106,8 +110,6 @@ pub(crate) struct Chunks {
     longs: Vec<u8>,
     off_syms: Vec<u8>,
     bits: Vec<u8>,
-    /// For a section that is not sure to have room in the output.
-    aside: Vec<u8>,
     /// What the length of the output must stay below, and whether it cannot.
     end: usize,
     full: bool,
@@ -121,28 +123,37 @@ pub(crate) struct Chunks {
 }
 
 const SLACK: usize = 32;
-/// The most long length bytes a chunk can have: a length that takes some, up
-/// to four, needs 224 raw bytes, except in the last sequence.
-const LONGS: usize = 4 * (CHUNK / LONG as usize + 2);
 
 impl Chunks {
     fn new(style: Style) -> Self {
+        let (max_lits, max_seqs) = match style.half {
+            true => (MAX_LITS / 2, MAX_SEQS / 2),
+            false => (MAX_LITS, MAX_SEQS),
+        };
+        // A length byte stands for three literals and a match at least, or for
+        // a match of 18. The last sequence may go on past the chunk's end. One
+        // more byte is written ahead of time.
+        let max_lens = MAX_LITS / 6 + 4;
+        // A length that takes long length bytes, up to four, needs 224 raw
+        // bytes, except in the last sequence.
+        let longs = 4 * (CHUNK / LONG as usize + 2);
         Chunks {
+            max_lits,
+            max_seqs,
             style,
             codes: FIXED.each_ref().map(huff::Encoder::with_fixed),
-            lits: vec![0; MAX_LITS + SLACK].into(),
+            lits: vec![0; max_lits + SLACK].into(),
             n_lits: 0,
-            deltas: vec![0; if style.delta { MAX_LITS + SLACK } else { 0 }].into(),
-            cmds: vec![0; MAX_SEQS].into(),
+            deltas: vec![0; if style.delta { max_lits + SLACK } else { 0 }].into(),
+            cmds: vec![0; max_seqs].into(),
             n_seqs: 0,
-            lens: vec![0; 2 * MAX_SEQS + 1].into(),
+            lens: vec![0; max_lens].into(),
             n_lens: 0,
-            offs: vec![0; MAX_SEQS].into(),
+            offs: vec![0; max_seqs].into(),
             n_offs: 0,
-            longs: Vec::with_capacity(LONGS),
-            off_syms: Vec::with_capacity(MAX_SEQS),
-            bits: Vec::with_capacity(3 * MAX_SEQS + 16),
-            aside: Vec::with_capacity(huff::section_room(MAX_LITS)),
+            longs: Vec::with_capacity(longs),
+            off_syms: Vec::with_capacity(max_seqs),
+            bits: Vec::with_capacity(3 * max_seqs + 16),
             end: 0,
             full: false,
             len: 0,
@@ -340,7 +351,6 @@ impl Chunks {
         }
         let mut out = Out {
             dst,
-            aside: &mut self.aside,
             end: self.end,
             full: false,
             gain,
@@ -406,7 +416,6 @@ impl Chunks {
 /// Where a chunk is written to. Nothing more is once that is `full`.
 struct Out<'a> {
     dst: &'a mut Vec<u8>,
-    aside: &'a mut Vec<u8>,
     /// What the length of the output must stay below.
     end: usize,
     full: bool,
@@ -454,24 +463,15 @@ impl Out<'_> {
         if self.full {
             return 0;
         }
-        let fits = self.dst.capacity() - self.dst.len() >= huff::section_room(syms.len());
-        // Writing takes more room than what is written.
-        let to = if fits {
-            &mut *self.dst
-        } else {
-            &mut *self.aside
-        };
-        if !fits {
-            to.clear();
-        }
+        // Writing is faster with more room than what is written takes, but the
+        // block may never have more than this.
+        let most = self.end.saturating_sub(self.dst.len());
+        self.dst.reserve(huff::section_room(syms.len()).min(most));
         // SAFETY: as the caller promises.
-        let mode = unsafe { code.encode_body::<V3>(to, syms, self.gain, self.quick) };
-        if !fits {
-            let aside = std::mem::take(self.aside);
-            self.bytes(&aside);
-            *self.aside = aside;
-        }
-        mode
+        let mode =
+            unsafe { code.encode_body::<V3>(self.dst, syms, self.gain, self.quick, self.end) };
+        self.full = mode.is_none();
+        mode.unwrap_or(0)
     }
 }
 
@@ -669,7 +669,7 @@ impl Sink<'_> {
     pub(crate) fn seq(&mut self, pos: usize, ml: usize, off: u32) {
         let ll = pos - self.c.at;
         debug_assert!(ml >= MIN_MATCH && off as usize <= pos && off > 0);
-        if ll > MAX_LITS - self.c.n_lits || self.c.n_seqs == MAX_SEQS {
+        if ll > self.c.max_lits - self.c.n_lits || self.c.n_seqs == self.c.max_seqs {
             self.make_room(pos);
         }
         let [a, b, d] = self.c.reps;
@@ -706,8 +706,11 @@ impl Sink<'_> {
     ///
     /// # Safety
     /// `w` must stand for all that was added to this chunk. With this sequence
-    /// it may have no more than [`MAX_SEQS`] and [`MAX_LITS`]. The input must
-    /// have [`SLACK`] bytes after the literals.
+    /// it may have no more than its style allows, `max_lits` and `max_seqs`, and
+    /// all but this one must lie within [`CHUNK`] bytes. [`more_at`] tells how
+    /// far it can go on. The input must have [`SLACK`] bytes after the literals.
+    ///
+    /// [`more_at`]: Self::more_at
     #[inline(always)]
     pub(crate) unsafe fn seq_at(
         &mut self,
@@ -753,12 +756,47 @@ impl Sink<'_> {
         w
     }
 
-    /// Ends the chunk after literals `from..to`, and starts the next.
+    /// How many more input bytes the chunk takes for sure, after literals
+    /// `from..to`, if each four bytes may be a sequence and all of them
+    /// literals. Ends it if those are few, and then starts the next.
     ///
     /// # Safety
     /// As for `seq_at`.
     #[cold]
-    pub(crate) unsafe fn end_at(&mut self, w: Cursor, from: usize, to: usize) -> Cursor {
+    pub(crate) unsafe fn more_at(
+        &mut self,
+        mut w: Cursor,
+        from: &mut usize,
+        to: usize,
+    ) -> (Cursor, usize) {
+        let c = &*self.c;
+        // SAFETY: both point into the buffers they are compared with.
+        let (lits, seqs) = unsafe {
+            (
+                w.lits.offset_from(c.lits.as_ptr()) as usize + to - *from,
+                w.cmds.offset_from(c.cmds.as_ptr()) as usize,
+            )
+        };
+        let more = |lits: usize, seqs: usize, raw: usize| {
+            (c.max_lits.saturating_sub(lits))
+                .min(4 * (c.max_seqs - seqs))
+                .min(CHUNK.saturating_sub(raw))
+        };
+        let (left, new) = (more(lits, seqs, to - c.from), more(0, 0, 0));
+        if left >= CHUNK / 16 {
+            return (w, left);
+        }
+        // SAFETY: as the caller promises.
+        w = unsafe { self.end_at(w, *from, to) };
+        *from = to;
+        (w, new)
+    }
+
+    /// Ends the chunk after literals `from..to`, and starts the next.
+    ///
+    /// # Safety
+    /// As for `seq_at`.
+    unsafe fn end_at(&mut self, w: Cursor, from: usize, to: usize) -> Cursor {
         // SAFETY: as the caller promises.
         unsafe { self.leave(w, from, [0; 2]) };
         self.literals(to - from);
@@ -780,7 +818,7 @@ impl Sink<'_> {
             c.n_lens = w.lens.offset_from(c.lens.as_ptr()) as usize;
             c.n_offs = w.offs.offset_from(c.offs.as_ptr()) as usize;
         }
-        debug_assert!(c.n_lits <= MAX_LITS && c.n_seqs <= MAX_SEQS);
+        debug_assert!(c.n_lits <= c.max_lits && c.n_seqs <= c.max_seqs);
         c.at = at;
         // The third was not kept track of. No offset is 0, so it is not used.
         c.reps = [reps[0], reps[1], 0];
@@ -789,7 +827,8 @@ impl Sink<'_> {
     /// Adds a sequence that uses the second most recent offset.
     #[inline(always)]
     pub(crate) fn seq_second(&mut self, pos: usize, ml: usize) {
-        if pos - self.c.at > MAX_LITS - self.c.n_lits || self.c.n_seqs == MAX_SEQS {
+        let ll = pos - self.c.at;
+        if ll > self.c.max_lits - self.c.n_lits || self.c.n_seqs == self.c.max_seqs {
             self.make_room(pos);
         }
         let [a, b, d] = self.c.reps;
@@ -810,7 +849,7 @@ impl Sink<'_> {
         c.push_len(ll, LL_MORE);
         c.push_len(ml as u32, ML_MORE + MIN_MATCH as u32);
         c.at = pos + ml;
-        if c.at - c.from >= c.style.chunk {
+        if c.at - c.from >= CHUNK {
             self.c.write(self.dst);
         }
     }
@@ -823,11 +862,11 @@ impl Sink<'_> {
         let to = c.n_lits;
         let off = c.reps[0] as usize;
         // Whole vectors while the input has them; the excess is overwritten.
-        let wild = from + n + SLACK <= self.src.len() && to + n <= MAX_LITS;
+        let wild = from + n + SLACK <= self.src.len() && to + n <= c.max_lits;
         if wild && !c.style.delta {
             // SAFETY: the last vector starts under `n`, so it ends within
             // SLACK bytes after the `n` that were just checked against the
-            // input. `lits` has as many past MAX_LITS.
+            // input. `lits` has as many past `max_lits`.
             unsafe {
                 let s = self.src.as_ptr().add(from);
                 let d = c.lits.as_mut_ptr().add(to);
@@ -886,15 +925,15 @@ impl Sink<'_> {
     #[cold]
     fn make_room(&mut self, pos: usize) {
         self.c.write(self.dst);
-        while pos - self.c.at > MAX_LITS {
-            self.literals(MAX_LITS);
+        while pos - self.c.at > self.c.max_lits {
+            self.literals(self.c.max_lits);
             self.c.write(self.dst);
         }
     }
 
     /// Adds the input up to `end` as literals and ends the chunk.
     pub(crate) fn end_chunk(&mut self, end: usize) {
-        if end - self.c.at > MAX_LITS - self.c.n_lits {
+        if end - self.c.at > self.c.max_lits - self.c.n_lits {
             self.make_room(end);
         }
         self.literals(end - self.c.at);

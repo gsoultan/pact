@@ -7,16 +7,16 @@
 //! remaining literals are copied.
 //!
 //! ```text
-//! u8      flags: bit 0 literals are deltas, bit 1 offsets are plain u16,
-//!         bits 2 and 3 see below
+//! u8      flags: bit 0 literals are deltas; bit 1 is for level 1, whose
+//!         chunks are laid out in another way (see `near`); for bits 2 and 3
+//!         see below
 //! varint  literals, varint sequences
 //! section literals                                (see `huff`)
 //! if sequences > 0:
 //!   varint  new offsets, varint lengths, varint long length bytes
 //!   section commands, one byte a sequence
 //!   section lengths, one byte each
-//!   offsets: a section of symbols, varint n, n bytes of extra bits;
-//!            or, with flag bit 1, a u16 each
+//!   offsets: a section of symbols, varint n, n bytes of extra bits
 //!   the long length bytes
 //! ```
 //!
@@ -383,16 +383,18 @@ pub(crate) mod tests {
         let mut decoders = [Decoder::default(), Decoder::default().plain()];
         for n in 0..40 {
             for ll in 0..3.min(n + 1) {
-                let mut src = vec![FLAG_NEAR, 100, 0];
+                let mut src = vec![0, 100, 0];
                 huff::raw(&mut src, &[200; 100]);
                 // Two matches at the offset that blocks start with, 1.
-                src.extend([FLAG_NEAR, n, 2]);
+                src.extend([0, n, 2]);
                 let lits: Vec<u8> = (0..n).collect();
                 huff::raw(&mut src, &lits);
                 // No new offsets, one length byte and no long lengths.
                 src.extend([0, 1, 0]);
                 huff::raw(&mut src, &[command(ll as u32, 17, 0), command(0, 218, 0)]);
                 huff::raw(&mut src, &[218 - 18]);
+                huff::raw(&mut src, &[]);
+                src.push(0);
                 let src = src.into_boxed_slice();
 
                 let (used, rest) = lits.split_at(ll as usize);
