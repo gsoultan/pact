@@ -2,7 +2,7 @@
 //! network transfer, pipes, logs, or anything too large to hold in memory.
 //!
 //! [`Encoder`] wraps a [`Write`] and [`Decoder`] wraps a [`Read`]. Both keep
-//! one block in memory (4 to 32 MiB by default, depending on the level), and
+//! one block in memory (4 to 64 MiB by default, depending on the level), and
 //! neither allocates once warmed up.
 //!
 //! ```
@@ -227,6 +227,9 @@ type BlockInfo = (u8, usize, usize, Option<u32>);
 /// blocks larger than [`max_block_log`](Self::max_block_log) are refused,
 /// which bounds the memory a sender can make the decoder use.
 ///
+/// After an error inside a frame, all further reads fail: what follows would
+/// have a hole in front of it.
+///
 /// The reader is read in small pieces (block headers are 9 bytes); wrap an
 /// unbuffered source such as a socket in a [`std::io::BufReader`].
 pub struct Decoder<R: Read> {
@@ -235,6 +238,8 @@ pub struct Decoder<R: Read> {
     max_block_log: u32,
     started: bool,
     done: bool,
+    /// Something went wrong inside the frame, so there is no going on.
+    broken: bool,
     checksum: bool,
     max_raw: usize,
     size: Option<u64>,
@@ -255,6 +260,7 @@ impl<R: Read> Decoder<R> {
             max_block_log: MAX_BLOCK_LOG,
             started: false,
             done: false,
+            broken: false,
             checksum: false,
             max_raw: 0,
             size: None,
@@ -312,7 +318,9 @@ impl<R: Read> Decoder<R> {
 
     fn start(&mut self) -> io::Result<()> {
         let mut h = [0u8; HEADER_LEN];
-        self.r.read_exact(&mut h)?;
+        self.r.read_exact(&mut h[..1])?;
+        self.broken = true;
+        self.r.read_exact(&mut h[1..])?;
         let (flags, block_log, size) = parse_header(&h).map_err(invalid)?;
         if block_log > self.max_block_log {
             return Err(invalid(Error::Corrupt));
@@ -321,18 +329,22 @@ impl<R: Read> Decoder<R> {
         self.max_raw = 1 << block_log;
         self.size = size;
         self.started = true;
+        self.broken = false;
         Ok(())
     }
 
     /// Reads the next block header and body. Returns `None` at the end mark.
+    /// The frame counts as broken until the block is decoded.
     fn next_block(&mut self) -> io::Result<Option<BlockInfo>> {
         let mut h = [0u8; BLOCK_HEADER_LEN];
         self.r.read_exact(&mut h[..1])?;
+        self.broken = true;
         if h[0] == END_MARK {
             if self.size.is_some_and(|s| s != self.produced) {
                 return Err(invalid(Error::Corrupt));
             }
             self.done = true;
+            self.broken = false;
             return Ok(None);
         }
         self.r.read_exact(&mut h[1..])?;
@@ -370,6 +382,9 @@ impl<R: Read> Read for Decoder<R> {
             if self.done {
                 return Ok(0);
             }
+            if self.broken {
+                return Err(invalid(Error::Corrupt));
+            }
             if !self.started {
                 self.start()?;
             }
@@ -386,6 +401,7 @@ impl<R: Read> Read for Decoder<R> {
             if buf.len() >= raw {
                 // The caller has room: decode straight into its buffer.
                 decode_block(&mut self.dec, &b, &mut buf[..raw]).map_err(invalid)?;
+                self.broken = false;
                 if raw > 0 {
                     return Ok(raw);
                 }
@@ -395,6 +411,7 @@ impl<R: Read> Read for Decoder<R> {
                 self.out.resize(raw, 0);
             }
             decode_block(&mut self.dec, &b, &mut self.out[..raw]).map_err(invalid)?;
+            self.broken = false;
             self.out_len = raw;
             self.pos = 0;
         }
@@ -556,6 +573,34 @@ mod tests {
                 bad[at] = r.next() as u8;
             }
             let _ = decode(&bad, 4096);
+        }
+    }
+
+    /// After a bad block there is no going on as if it had never been there.
+    #[test]
+    fn stays_broken() {
+        let mut e = Encoder::new(Vec::new(), 3);
+        for part in ["first", "second", "third"] {
+            e.write_all(part.as_bytes()).unwrap();
+            e.flush().unwrap();
+        }
+        let mut frame = e.finish().unwrap();
+        let at = frame.windows(6).position(|w| w == b"second").unwrap();
+        frame[at] ^= 1;
+        // The decoder copies to a small buffer and decodes to a large one.
+        for size in [3, 64] {
+            let (mut d, mut buf) = (Decoder::new(&frame[..]), vec![0; size]);
+            let mut got: Vec<u8> = Vec::new();
+            while let Ok(n) = d.read(&mut buf) {
+                got.extend(&buf[..n]);
+                assert!(n > 0, "ended well");
+            }
+            assert_eq!(got, b"first");
+            for _ in 0..3 {
+                let e = d.read(&mut buf).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            }
+            assert!(!d.next_frame());
         }
     }
 
