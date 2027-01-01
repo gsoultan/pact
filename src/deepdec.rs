@@ -226,7 +226,11 @@ impl Decoder {
         let extra = src.get(p..).ok_or(Error::Corrupt)?;
         take(&mut p, n_extra)?;
         let offs = &mut self.offs[..n_offs];
-        lzdec::offsets(self.fast_x86, offs, syms, extra, n_extra)?;
+        let mut at = 0;
+        lzdec::offsets(self.fast_x86, offs, syms, extra, &mut at);
+        if at.div_ceil(8) != n_extra {
+            return Err(Error::Corrupt);
+        }
         let longs = take(&mut p, n_longs)?;
 
         let c = Chunk {

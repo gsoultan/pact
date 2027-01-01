@@ -7,7 +7,8 @@
 //! remaining literals are copied.
 //!
 //! ```text
-//! u8      flags: bit 0 literals are deltas, bit 1 offsets are plain u16
+//! u8      flags: bit 0 literals are deltas, bit 1 offsets are plain u16,
+//!         bits 2 and 3 see below
 //! varint  literals, varint sequences
 //! section literals                                (see `huff`)
 //! if sequences > 0:
@@ -18,6 +19,15 @@
 //!            or, with flag bit 1, a u16 each
 //!   the long length bytes
 //! ```
+//!
+//! With flag bit 2 a chunk has fewer than 1024 sequences, and at least one, and
+//! says less. A byte with the modes of its sections comes after the number of
+//! sequences: two bits each for literals, commands, lengths and offset symbols,
+//! lowest first. They are what the modes are otherwise, except that 3 stands for
+//! the fixed code. Sections start without theirs. There is no number of new
+//! offsets, lengths and bytes of extra bits, which follow from the commands and
+//! the symbols. And there are long length bytes only with flag bit 3, and then
+//! a varint with their number.
 //!
 //! A command packs three fields: bits 0-1 the literal count (3 means 3 plus a
 //! length byte), bits 2-5 the match length less 3 (15 means 18 plus a length
@@ -46,8 +56,20 @@ pub(crate) const SMALLER: u32 = if cfg!(fuzzing) { 6 } else { 0 };
 pub(crate) const MAX_LITS: usize = 1 << 18;
 pub(crate) const MAX_SEQS: usize = 1 << 16;
 
+/// What a decoder keeps to unpack sections in. Those of a chunk that are not
+/// raw may hold more symbols than this only if the block goes on behind the
+/// chunk for as many bytes and [`ROOM`] more. Then they fit in the output that
+/// is still to be written.
+pub(crate) const KEPT: usize = 1 << 15;
+pub(crate) const ROOM: usize = 64;
+
 pub(crate) const FLAG_DELTA: u8 = 1;
 pub(crate) const FLAG_NEAR: u8 = 2;
+pub(crate) const FLAG_SMALL: u8 = 4;
+pub(crate) const FLAG_LONGS: u8 = 8;
+
+/// A chunk with [`FLAG_SMALL`] has fewer sequences than this.
+pub(crate) const SMALL: usize = 1024;
 
 /// The recent offsets at the start of a block.
 pub(crate) const FIRST_REPS: [u32; 3] = [1, 4, 8];

@@ -2,17 +2,19 @@
 //! and offset symbols.
 //!
 //! Codes are at most 11 bits. A section of 1024 symbols or more is cut into
-//! eight streams and a shorter one into two, so the decoder always has several
-//! symbols in flight. When the codes are short, the decoder resolves two
+//! eight streams and one of 128 or more into two, so the decoder always has
+//! several symbols in flight. When the codes are short, the decoder resolves two
 //! symbols with one lookup.
 //!
 //! Section layout:
 //!
 //! ```text
 //! u8 mode: 0 raw, 1 one repeated byte, 2 huffman, 3 huffman with the lengths
-//!          of the last mode 2 section of the same kind
+//!          of the last mode 2 section of the same kind, 4 huffman with the
+//!          fixed code of its kind (see `fixed`)
 //! mode 2:     code lengths (see `write_lengths`)
-//! mode 2, 3:  u16 x (streams - 1) stream lengths, u24 length of all streams,
+//! mode 2-4:   the lengths of the streams: with eight streams a u16 for each but
+//!             the last and a u24 for all together, else a varint for each
 //!             the streams
 //! ```
 //!
@@ -21,20 +23,27 @@
 //! ends with a 1 bit, and the decoder starts at that mark. A code is written
 //! so that the decoder meets its most significant bit first.
 
-use crate::Error;
+use crate::fixed::Fixed;
+use crate::{Error, varint};
 use std::hint::select_unpredictable;
 
-const MODE_RAW: u8 = 0;
+pub(crate) const MODE_RAW: u8 = 0;
 const MODE_RLE: u8 = 1;
 const MODE_HUFF: u8 = 2;
-const MODE_REPEAT: u8 = 3;
+pub(crate) const MODE_REPEAT: u8 = 3;
+pub(crate) const MODE_FIXED: u8 = 4;
 
 /// Longest code, in bits.
-const MAX_LEN: u32 = 11;
-const LUT_SIZE: usize = 1 << MAX_LEN;
+pub(crate) const MAX_LEN: u32 = 11;
+pub(crate) const LUT_SIZE: usize = 1 << MAX_LEN;
 const LUT_SHIFT: u32 = 64 - MAX_LEN;
-/// Sections shorter than this are stored raw.
+/// Sections shorter than this get no code of their own, and those shorter than
+/// `MIN_FIXED` none at all.
 const MIN_HUFF: usize = 32;
+const MIN_FIXED: usize = 8;
+/// Sections shorter than this try no code but the fixed one. A new one takes ten
+/// bytes or more.
+const ONLY_FIXED: usize = 64;
 /// Sections from this size on may be judged by a sample.
 const SAMPLE_FROM: usize = 1 << 12;
 /// What a new code must save where speed counts most, in bytes. Reading a code
@@ -43,6 +52,8 @@ const QUICK_GAIN: usize = 32;
 /// Sections from this size on use eight streams.
 const MANY_FROM: usize = 1024;
 const MANY: usize = 8;
+/// Sections from this size on use two streams.
+const FEW_FROM: usize = 128;
 const FEW: usize = 2;
 /// Lookups of one stream between refills: 5 * 11 bits fit in 56.
 const PER_REFILL: usize = 5;
@@ -136,6 +147,15 @@ fn code_lengths<const N: usize, const MAX: usize>(counts: &[u32; N], lens: &mut 
         }
     }
     bits as u64
+}
+
+/// How many streams a section of `n` symbols has.
+fn streams(n: usize) -> usize {
+    match n {
+        MANY_FROM.. => MANY,
+        FEW_FROM.. => FEW,
+        _ => 1,
+    }
 }
 
 /// The codes for `lens`, as `canonical` orders them: each in the top bits,
@@ -573,11 +593,14 @@ pub(crate) struct Encoder {
     has_last: bool,
     /// The code in the top bits, its length in the low byte.
     codes: [u64; 256],
+    /// The code for short sections, if this kind has one.
+    fixed: Option<&'static Fixed>,
 }
 
 impl Default for Encoder {
     fn default() -> Self {
         Encoder {
+            fixed: None,
             counts: [0; 256],
             lens: [0; 256],
             last: [0; 256],
@@ -588,9 +611,22 @@ impl Default for Encoder {
 }
 
 impl Encoder {
+    /// For a kind that has a fixed code.
+    pub(crate) fn with_fixed(fixed: &'static Fixed) -> Self {
+        Encoder {
+            fixed: Some(fixed),
+            ..Self::default()
+        }
+    }
+
     /// Forgets the last code. Call at the start of each block.
     pub(crate) fn reset(&mut self) {
         self.has_last = false;
+    }
+
+    /// Whether a section can repeat an earlier code.
+    pub(crate) fn can_repeat(&self) -> bool {
+        self.has_last
     }
 
     /// Appends a section for `syms`. It is stored raw unless coding saves
@@ -608,10 +644,49 @@ impl Encoder {
         min_gain: u32,
         quick: bool,
     ) {
+        let at = dst.len();
+        dst.push(MODE_RAW);
+        // SAFETY: as the caller promises.
+        dst[at] = unsafe { self.encode_body::<V3>(dst, syms, min_gain, quick) };
+    }
+
+    /// Like [`encode`](Self::encode), but the mode is returned and not written.
+    ///
+    /// # Safety
+    /// The CPU must have what `V3` says.
+    #[inline(always)]
+    pub(crate) unsafe fn encode_body<const V3: bool>(
+        &mut self,
+        dst: &mut Vec<u8>,
+        syms: &[u8],
+        min_gain: u32,
+        quick: bool,
+    ) -> u8 {
         let n = syms.len();
         debug_assert!(n <= MAX_SECTION);
-        if n < MIN_HUFF {
-            return raw(dst, syms);
+        let start = dst.len();
+        let raw = |dst: &mut Vec<u8>| {
+            dst.truncate(start);
+            dst.extend_from_slice(syms);
+            MODE_RAW
+        };
+        if n < ONLY_FIXED {
+            if n > 1 && syms.iter().all(|&s| s == syms[0]) {
+                dst.push(syms[0]);
+                return MODE_RLE;
+            }
+            return match self.fixed {
+                Some(f) if n >= MIN_FIXED => {
+                    let bits: usize = syms.iter().map(|&s| f.lens[s as usize] as usize).sum();
+                    // An end mark and a length take a byte each.
+                    if bits / 8 + 2 >= n {
+                        return raw(dst);
+                    }
+                    write_streams::<1>(&f.codes, dst, syms);
+                    MODE_FIXED
+                }
+                _ => raw(dst),
+            };
         }
         let mut counted = n as u64;
         if quick && n >= SAMPLE_FROM {
@@ -622,12 +697,13 @@ impl Encoder {
             histogram(syms, &mut self.counts);
         }
         if self.counts[syms[0] as usize] as u64 == counted {
-            dst.extend_from_slice(&[MODE_RLE, syms[0]]);
-            return;
+            dst.push(syms[0]);
+            return MODE_RLE;
         }
         let bits = code_lengths::<256, { MAX_LEN as usize }>(&self.counts, &mut self.lens);
-        let streams = if n >= MANY_FROM { MANY } else { FEW };
-        let fixed = 4 + 3 * streams; // sizes and end marks
+        let streams = streams(n);
+        // Sizes and end marks.
+        let fixed = if streams == MANY { 28 } else { 3 * streams };
         // What all symbols take, going by those that were counted.
         let size = |bits: u64| (bits * n as u64 / counted) as usize / 8 + fixed;
         let most = n - (n >> min_gain);
@@ -643,194 +719,238 @@ impl Encoder {
             let old = size(old as u64);
             repeat = usable && old <= size(bits) + 40 && old < most;
         }
-        let start = dst.len();
-        if repeat {
-            dst.push(MODE_REPEAT);
-        } else {
-            if size(bits) >= most {
-                return raw(dst, syms);
+        // The fixed code takes no time to read.
+        let fixed_size = match self.fixed {
+            Some(f) if n < SAMPLE_FROM => {
+                let sum = self.counts.iter().zip(&f.lens);
+                size(sum.map(|(&c, &l)| c * l as u32).sum::<u32>() as u64)
             }
-            dst.push(MODE_HUFF);
-            write_lengths(dst, &self.lens);
+            _ => usize::MAX,
+        };
+        let mut mode = MODE_REPEAT;
+        let mut codes = &self.codes;
+        if !repeat {
             let least = if quick { QUICK_GAIN } else { 0 };
-            if dst.len() - start + size(bits) + least >= n {
-                dst.truncate(start);
-                return raw(dst, syms);
+            let mut new = size(bits);
+            if new < most.min(fixed_size) {
+                write_lengths(dst, &self.lens);
+                new += dst.len() - start;
             }
-            self.last = self.lens;
-            self.has_last = true;
-            assign(&self.lens, &mut self.codes);
+            if fixed_size <= new + least {
+                if fixed_size >= most {
+                    return raw(dst);
+                }
+                dst.truncate(start);
+                mode = MODE_FIXED;
+                codes = &self.fixed.unwrap().codes;
+            } else {
+                if new >= most || new + least >= n {
+                    return raw(dst);
+                }
+                mode = MODE_HUFF;
+                self.last = self.lens;
+                self.has_last = true;
+                assign(&self.lens, &mut self.codes);
+                codes = &self.codes;
+            }
         }
         match streams {
             #[cfg(target_arch = "x86_64")]
             MANY if V3 && dst.capacity() - dst.len() >= eight_room(n) => {
                 // SAFETY: the caller promises what the CPU has. The room was
                 // just checked, and there are enough symbols.
-                unsafe { self.write_eight(dst, syms) }
+                unsafe { write_eight(codes, dst, syms) }
             }
-            MANY => self.write_streams::<MANY>(dst, syms),
-            _ => self.write_streams::<FEW>(dst, syms),
+            MANY => write_streams::<MANY>(codes, dst, syms),
+            FEW => write_streams::<FEW>(codes, dst, syms),
+            _ => write_streams::<1>(codes, dst, syms),
         }
         // A sample can be wrong.
         if dst.len() - start > n {
-            dst.truncate(start);
             self.has_last = false;
-            raw(dst, syms);
+            return raw(dst);
         }
+        mode
     }
+}
 
-    #[inline(always)]
-    fn write_streams<const S: usize>(&self, dst: &mut Vec<u8>, syms: &[u8]) {
-        let sizes = dst.len();
-        dst.resize(sizes + 2 * (S - 1) + 3, 0);
-        let first = dst.len();
-        let q = syms.len().div_ceil(S);
-        let part = |j: usize| &syms[(j * q).min(syms.len())..((j + 1) * q).min(syms.len())];
-        for j in (0..S).step_by(2) {
-            let at = dst.len();
-            let mid = self.write_two(dst, [part(j), part(j + 1)]);
-            for (j, l) in [(j, mid - at), (j + 1, dst.len() - mid)] {
-                if j < S - 1 {
-                    let at = sizes + 2 * j;
-                    dst[at..at + 2].copy_from_slice(&(l as u16).to_le_bytes());
-                }
+/// Appends the lengths of the streams for `syms` and the streams.
+#[inline(always)]
+fn write_streams<const S: usize>(codes: &[u64; 256], dst: &mut Vec<u8>, syms: &[u8]) {
+    if S < MANY {
+        return write_few::<S>(codes, dst, syms);
+    }
+    let sizes = dst.len();
+    dst.resize(sizes + 2 * (S - 1) + 3, 0);
+    let first = dst.len();
+    let q = syms.len().div_ceil(S);
+    let part = |j: usize| &syms[(j * q).min(syms.len())..((j + 1) * q).min(syms.len())];
+    for j in (0..S).step_by(2) {
+        let at = dst.len();
+        let mid = write_two(codes, dst, [part(j), part(j + 1)]);
+        for (j, l) in [(j, mid - at), (j + 1, dst.len() - mid)] {
+            if j < S - 1 {
+                let at = sizes + 2 * j;
+                dst[at..at + 2].copy_from_slice(&(l as u16).to_le_bytes());
             }
         }
-        let all = ((dst.len() - first) as u32).to_le_bytes();
-        dst[sizes + 2 * (S - 1)..first].copy_from_slice(&all[..3]);
     }
+    let all = ((dst.len() - first) as u32).to_le_bytes();
+    dst[sizes + 2 * (S - 1)..first].copy_from_slice(&all[..3]);
+}
 
-    /// Does what `write_streams` does for eight streams, by adding a symbol to
-    /// each of them at a time.
-    ///
-    /// # Safety
-    /// The CPU must have AVX2, BMI1, BMI2 and LZCNT. There must be
-    /// [`MANY_FROM`] symbols or more, and `dst` must have room for
-    /// [`eight_room`] more bytes.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-    unsafe fn write_eight(&self, dst: &mut Vec<u8>, syms: &[u8]) {
-        use std::arch::x86_64::*;
-        let n = syms.len();
-        const { assert!(MANY == 8) };
-        debug_assert!(n >= MANY_FROM && dst.capacity() - dst.len() >= eight_room(n));
-        // The last stream is the shortest: it says how many groups all of them
-        // have. The symbols before those are written last.
-        let q = n.div_ceil(8);
-        let part = |j: usize| &syms[j * q..((j + 1) * q).min(n)];
-        let groups = part(7).len() / PER_REFILL;
-        let heads: [usize; 8] = std::array::from_fn(|j| part(j).len() - groups * PER_REFILL);
-        let room = stream_room(q);
-        let all = |x: i64| _mm256_set1_epi64x(x);
-        // SAFETY: the symbols that are read lie between the end of a head and
-        // the end of its part. Each stream is written to a room of its own in
-        // the spare capacity, and stays in it for the reasons that `write_two`
-        // gives. All bytes up to the new length are written.
-        unsafe {
-            let first = dst.as_mut_ptr().add(dst.len() + 17);
-            let code = |j: usize, i: usize| {
-                let s = *syms.get_unchecked(j * q + heads[j] + i);
-                self.codes.as_ptr().add(s as usize).cast::<f64>()
-            };
-            // Symbol `i` of the groups, from stream `j` and the next three.
-            let four = |j: usize, i: usize| {
-                let ab = _mm_loadh_pd(_mm_load_sd(code(j, i)), code(j + 1, i));
-                let cd = _mm_loadh_pd(_mm_load_sd(code(j + 2, i)), code(j + 3, i));
-                _mm256_castpd_si256(_mm256_set_m128d(cd, ab))
-            };
-            // Two halves of what `Bits` has, except that `n` is exact.
-            let mut acc = [all(0); 2];
-            let mut bits = [all(0); 2];
-            let mut to = [0, 4].map(|j| {
-                let to = |j: usize| (j * room) as i64;
-                _mm256_setr_epi64x(to(j), to(j + 1), to(j + 2), to(j + 3))
-            });
-            for g in (0..groups).rev() {
-                for k in (0..PER_REFILL).rev() {
-                    for h in 0..2 {
-                        let c = four(4 * h, g * PER_REFILL + k);
-                        let l = _mm256_and_si256(c, all(63));
-                        // As in `Bits::group`, the last length would overlap.
-                        let c = if k > 0 { c } else { _mm256_xor_si256(c, l) };
-                        acc[h] = _mm256_or_si256(_mm256_srlv_epi64(acc[h], l), c);
-                        bits[h] = _mm256_add_epi64(bits[h], l);
-                    }
-                }
+/// The same for one or two streams.
+fn write_few<const S: usize>(codes: &[u64; 256], dst: &mut Vec<u8>, syms: &[u8]) {
+    let sizes = dst.len();
+    // A stream of so few symbols has under 16384 bytes.
+    dst.resize(sizes + 2 * S, 0);
+    let first = dst.len();
+    let (a, b) = syms.split_at(syms.len().div_ceil(S));
+    let mid = write_two(codes, dst, [a, b]);
+    if S == 1 {
+        // Drop the end mark of a stream of nothing.
+        dst.truncate(mid);
+    }
+    let mut at = sizes;
+    for len in [mid - first, dst.len() - mid].into_iter().take(S) {
+        at = varint::set(dst, at, len as u64);
+    }
+    if at < first {
+        dst.copy_within(first.., at);
+        dst.truncate(dst.len() - (first - at));
+    }
+}
+
+/// Does what `write_streams` does for eight streams, by adding a symbol to
+/// each of them at a time.
+///
+/// # Safety
+/// The CPU must have AVX2, BMI1, BMI2 and LZCNT. There must be
+/// [`MANY_FROM`] symbols or more, and `dst` must have room for
+/// [`eight_room`] more bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+unsafe fn write_eight(codes: &[u64; 256], dst: &mut Vec<u8>, syms: &[u8]) {
+    use std::arch::x86_64::*;
+    let n = syms.len();
+    const { assert!(MANY == 8) };
+    debug_assert!(n >= MANY_FROM && dst.capacity() - dst.len() >= eight_room(n));
+    // The last stream is the shortest: it says how many groups all of them
+    // have. The symbols before those are written last.
+    let q = n.div_ceil(8);
+    let part = |j: usize| &syms[j * q..((j + 1) * q).min(n)];
+    let groups = part(7).len() / PER_REFILL;
+    let heads: [usize; 8] = std::array::from_fn(|j| part(j).len() - groups * PER_REFILL);
+    let room = stream_room(q);
+    let all = |x: i64| _mm256_set1_epi64x(x);
+    // SAFETY: the symbols that are read lie between the end of a head and
+    // the end of its part. Each stream is written to a room of its own in
+    // the spare capacity, and stays in it for the reasons that `write_two`
+    // gives. All bytes up to the new length are written.
+    unsafe {
+        let first = dst.as_mut_ptr().add(dst.len() + 17);
+        let code = |j: usize, i: usize| {
+            let s = *syms.get_unchecked(j * q + heads[j] + i);
+            codes.as_ptr().add(s as usize).cast::<f64>()
+        };
+        // Symbol `i` of the groups, from stream `j` and the next three.
+        let four = |j: usize, i: usize| {
+            let ab = _mm_loadh_pd(_mm_load_sd(code(j, i)), code(j + 1, i));
+            let cd = _mm_loadh_pd(_mm_load_sd(code(j + 2, i)), code(j + 3, i));
+            _mm256_castpd_si256(_mm256_set_m128d(cd, ab))
+        };
+        // Two halves of what `Bits` has, except that `n` is exact.
+        let mut acc = [all(0); 2];
+        let mut bits = [all(0); 2];
+        let mut to = [0, 4].map(|j| {
+            let to = |j: usize| (j * room) as i64;
+            _mm256_setr_epi64x(to(j), to(j + 1), to(j + 2), to(j + 3))
+        });
+        for g in (0..groups).rev() {
+            for k in (0..PER_REFILL).rev() {
                 for h in 0..2 {
-                    let w = _mm256_srlv_epi64(acc[h], _mm256_sub_epi64(all(64), bits[h]));
-                    let (ab, cd) = (_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w));
-                    let p = std::mem::transmute::<__m256i, [usize; 4]>(to[h]).map(|x| first.add(x));
-                    _mm_storel_epi64(p[0].cast(), ab);
-                    _mm_storeh_pd(p[1].cast(), _mm_castsi128_pd(ab));
-                    _mm_storel_epi64(p[2].cast(), cd);
-                    _mm_storeh_pd(p[3].cast(), _mm_castsi128_pd(cd));
-                    to[h] = _mm256_add_epi64(to[h], _mm256_srli_epi64::<3>(bits[h]));
-                    bits[h] = _mm256_and_si256(bits[h], all(7));
+                    let c = four(4 * h, g * PER_REFILL + k);
+                    let l = _mm256_and_si256(c, all(63));
+                    // As in `Bits::group`, the last length would overlap.
+                    let c = if k > 0 { c } else { _mm256_xor_si256(c, l) };
+                    acc[h] = _mm256_or_si256(_mm256_srlv_epi64(acc[h], l), c);
+                    bits[h] = _mm256_add_epi64(bits[h], l);
                 }
             }
-            let acc = std::mem::transmute::<[__m256i; 2], [u64; 8]>(acc);
-            let bits = std::mem::transmute::<[__m256i; 2], [u64; 8]>(bits);
-            let to = std::mem::transmute::<[__m256i; 2], [usize; 8]>(to);
-            let mut end = first;
-            let mut sizes = [0; 17];
-            for j in 0..8 {
-                let mut o = Bits {
-                    p: first.add(to[j]),
-                    acc: acc[j],
-                    n: bits[j],
-                };
-                o.last(&self.codes, &part(j)[..heads[j]]);
-                // Each stream moves down to the end of the one before.
-                let from = first.add(j * room);
-                let len = o.end().offset_from(from) as usize;
-                debug_assert!(len + 8 <= room);
-                from.copy_to(end, len);
-                end = end.add(len);
-                // The last of these is overwritten.
-                sizes[2 * j..2 * j + 2].copy_from_slice(&(len as u16).to_le_bytes());
+            for h in 0..2 {
+                let w = _mm256_srlv_epi64(acc[h], _mm256_sub_epi64(all(64), bits[h]));
+                let (ab, cd) = (_mm256_castsi256_si128(w), _mm256_extracti128_si256::<1>(w));
+                let p = std::mem::transmute::<__m256i, [usize; 4]>(to[h]).map(|x| first.add(x));
+                _mm_storel_epi64(p[0].cast(), ab);
+                _mm_storeh_pd(p[1].cast(), _mm_castsi128_pd(ab));
+                _mm_storel_epi64(p[2].cast(), cd);
+                _mm_storeh_pd(p[3].cast(), _mm_castsi128_pd(cd));
+                to[h] = _mm256_add_epi64(to[h], _mm256_srli_epi64::<3>(bits[h]));
+                bits[h] = _mm256_and_si256(bits[h], all(7));
             }
-            let len = end.offset_from(first) as usize;
-            sizes[14..].copy_from_slice(&(len as u32).to_le_bytes()[..3]);
-            dst.extend_from_slice(&sizes);
-            dst.set_len(dst.len() + len);
         }
+        let acc = std::mem::transmute::<[__m256i; 2], [u64; 8]>(acc);
+        let bits = std::mem::transmute::<[__m256i; 2], [u64; 8]>(bits);
+        let to = std::mem::transmute::<[__m256i; 2], [usize; 8]>(to);
+        let mut end = first;
+        let mut sizes = [0; 17];
+        for j in 0..8 {
+            let mut o = Bits {
+                p: first.add(to[j]),
+                acc: acc[j],
+                n: bits[j],
+            };
+            o.last(codes, &part(j)[..heads[j]]);
+            // Each stream moves down to the end of the one before.
+            let from = first.add(j * room);
+            let len = o.end().offset_from(from) as usize;
+            debug_assert!(len + 8 <= room);
+            from.copy_to(end, len);
+            end = end.add(len);
+            // The last of these is overwritten.
+            sizes[2 * j..2 * j + 2].copy_from_slice(&(len as u16).to_le_bytes());
+        }
+        let len = end.offset_from(first) as usize;
+        sizes[14..].copy_from_slice(&(len as u32).to_le_bytes()[..3]);
+        dst.extend_from_slice(&sizes);
+        dst.set_len(dst.len() + len);
     }
+}
 
-    /// Appends two streams and returns where the second one starts. Each
-    /// code waits for the one before it in its stream, so writing two at once
-    /// takes little longer than one.
-    #[inline(always)]
-    fn write_two(&self, dst: &mut Vec<u8>, syms: [&[u8]; 2]) -> usize {
-        let room = syms.map(|s| stream_room(s.len()));
-        dst.reserve(room[0] + room[1]);
-        let start = dst.len();
-        // Groups that both have, taken from their ends.
-        let both = syms[0].len().min(syms[1].len()) / PER_REFILL * PER_REFILL;
-        let [(rest_a, a), (rest_b, b)] = syms.map(|s| s.split_at(s.len() - both));
-        // SAFETY: the bytes after `len` were just reserved, and each stream
-        // stays in its room: every group moves its pointer by the whole bytes
-        // among at most 55 + 7 bits, and all symbols take at most 11 bits, so
-        // every 8-byte store fits. All bytes up to the new length are written.
-        unsafe {
-            let p = dst.as_mut_ptr().add(start);
-            let mut out = [Bits::new(p), Bits::new(p.add(room[0]))];
-            let [oa, ob] = &mut out;
-            for (a, b) in a.as_chunks().0.iter().zip(b.as_chunks().0).rev() {
-                oa.group(&self.codes, a);
-                ob.group(&self.codes, b);
-            }
-            oa.last(&self.codes, rest_a);
-            ob.last(&self.codes, rest_b);
-            let [a, b] = out.map(|o| o.end());
-            let (la, lb) = (
-                a.offset_from(p) as usize,
-                b.offset_from(p.add(room[0])) as usize,
-            );
-            debug_assert!(la + 8 <= room[0] && lb + 8 <= room[1]);
-            p.add(room[0]).copy_to(p.add(la), lb);
-            dst.set_len(start + la + lb);
-            start + la
+/// Appends two streams and returns where the second one starts. Each
+/// code waits for the one before it in its stream, so writing two at once
+/// takes little longer than one.
+#[inline(always)]
+fn write_two(codes: &[u64; 256], dst: &mut Vec<u8>, syms: [&[u8]; 2]) -> usize {
+    let room = syms.map(|s| stream_room(s.len()));
+    dst.reserve(room[0] + room[1]);
+    let start = dst.len();
+    // Groups that both have, taken from their ends.
+    let both = syms[0].len().min(syms[1].len()) / PER_REFILL * PER_REFILL;
+    let [(rest_a, a), (rest_b, b)] = syms.map(|s| s.split_at(s.len() - both));
+    // SAFETY: the bytes after `len` were just reserved, and each stream
+    // stays in its room: every group moves its pointer by the whole bytes
+    // among at most 55 + 7 bits, and all symbols take at most 11 bits, so
+    // every 8-byte store fits. All bytes up to the new length are written.
+    unsafe {
+        let p = dst.as_mut_ptr().add(start);
+        let mut out = [Bits::new(p), Bits::new(p.add(room[0]))];
+        let [oa, ob] = &mut out;
+        for (a, b) in a.as_chunks().0.iter().zip(b.as_chunks().0).rev() {
+            oa.group(codes, a);
+            ob.group(codes, b);
         }
+        oa.last(codes, rest_a);
+        ob.last(codes, rest_b);
+        let [a, b] = out.map(|o| o.end());
+        let (la, lb) = (
+            a.offset_from(p) as usize,
+            b.offset_from(p.add(room[0])) as usize,
+        );
+        debug_assert!(la + 8 <= room[0] && lb + 8 <= room[1]);
+        p.add(room[0]).copy_to(p.add(la), lb);
+        dst.set_len(start + la + lb);
+        start + la
     }
 }
 
@@ -1017,19 +1137,22 @@ unsafe fn rounds_bmi2<const S: usize, const X2: bool>(
 /// Decodes the sections of one kind. Keep one per kind.
 pub(crate) struct Decoder {
     /// symbol << 8 | length, by the next 11 bits.
-    x1: Box<[u16; LUT_SIZE]>,
+    x1: [u16; LUT_SIZE],
     /// second symbol << 24 | first symbol << 16 | symbols << 8 | length.
-    x2: Box<[u32; LUT_SIZE]>,
+    x2: [u32; LUT_SIZE],
     has_code: bool,
     has_x2: bool,
     bmi2: bool,
+    /// The code for short sections, if this kind has one.
+    fixed: Option<&'static Fixed>,
 }
 
 impl Default for Decoder {
     fn default() -> Self {
         Decoder {
-            x1: Box::new([0; LUT_SIZE]),
-            x2: Box::new([0; LUT_SIZE]),
+            fixed: None,
+            x1: [0; LUT_SIZE],
+            x2: [0; LUT_SIZE],
             has_code: false,
             has_x2: false,
             bmi2: crate::cpu::fast_x86(),
@@ -1038,6 +1161,14 @@ impl Default for Decoder {
 }
 
 impl Decoder {
+    /// For a kind that has a fixed code.
+    pub(crate) fn with_fixed(fixed: &'static Fixed) -> Self {
+        Decoder {
+            fixed: Some(fixed),
+            ..Self::default()
+        }
+    }
+
     /// The same without the code for newer CPUs.
     #[cfg(test)]
     pub(crate) fn plain(mut self) -> Self {
@@ -1059,10 +1190,9 @@ impl Decoder {
         src: &[u8],
         at: &mut usize,
     ) -> Result<(), Error> {
-        if let Some(raw) = self.decode_or_borrow(buf, n, src, at)? {
-            buf.get_mut(..n).ok_or(Error::Corrupt)?.copy_from_slice(raw);
-        }
-        Ok(())
+        let mode = *src.get(*at).ok_or(Error::Corrupt)?;
+        *at += 1;
+        self.decode_body(mode, buf.get_mut(..n).ok_or(Error::Corrupt)?, src, at)
     }
 
     /// Like [`decode`](Self::decode), but a raw section is returned in place
@@ -1074,36 +1204,54 @@ impl Decoder {
         src: &'a [u8],
         at: &mut usize,
     ) -> Result<Option<&'a [u8]>, Error> {
-        let p = *at;
-        let out = buf.get_mut(..n).ok_or(Error::Corrupt)?;
-        match *src.get(p).ok_or(Error::Corrupt)? {
+        if src.get(*at) == Some(&MODE_RAW) {
+            let p = *at + 1;
+            *at = p + n;
+            return src.get(p..p + n).map(Some).ok_or(Error::Corrupt);
+        }
+        self.decode(buf, n, src, at)?;
+        Ok(None)
+    }
+
+    /// Reads what follows a section's mode into `out`.
+    pub(crate) fn decode_body(
+        &mut self,
+        mode: u8,
+        out: &mut [u8],
+        src: &[u8],
+        at: &mut usize,
+    ) -> Result<(), Error> {
+        let (p, n) = (*at, out.len());
+        let mut fixed = None;
+        match mode {
             MODE_RAW => {
-                *at = p + 1 + n;
-                return src.get(p + 1..p + 1 + n).map(Some).ok_or(Error::Corrupt);
+                *at = p + n;
+                out.copy_from_slice(src.get(p..p + n).ok_or(Error::Corrupt)?);
+                return Ok(());
             }
             MODE_RLE => {
-                *at = p + 2;
-                out.fill(*src.get(p + 1).ok_or(Error::Corrupt)?);
-                return Ok(None);
+                *at = p + 1;
+                out.fill(*src.get(p).ok_or(Error::Corrupt)?);
+                return Ok(());
             }
             MODE_HUFF if n >= MIN_HUFF => {
-                *at = p + 1 + self.read_code(&src[p + 1..])?;
+                *at = p + self.read_code(src.get(p..).ok_or(Error::Corrupt)?)?;
             }
-            MODE_REPEAT if n >= MIN_HUFF && self.has_code => *at = p + 1,
+            MODE_REPEAT if n >= MIN_HUFF && self.has_code => {}
+            MODE_FIXED if n >= MIN_FIXED && self.fixed.is_some() => fixed = self.fixed,
             _ => return Err(Error::Corrupt),
         }
-        if n >= MANY_FROM {
-            self.read_streams::<MANY>(out, src, at)?;
-        } else {
-            self.read_streams::<FEW>(out, src, at)?;
+        match streams(n) {
+            MANY => self.read_streams::<MANY>(fixed, out, src, at),
+            FEW => self.read_streams::<FEW>(fixed, out, src, at),
+            _ => self.read_streams::<1>(fixed, out, src, at),
         }
-        Ok(None)
     }
 
     fn read_code(&mut self, src: &[u8]) -> Result<usize, Error> {
         let mut lens = [0u8; 256];
         let used = read_lengths(src, &mut lens)?;
-        let x1 = &mut *self.x1;
+        let x1 = &mut self.x1;
         canonical(&lens, MAX_LEN, |s, l, c| {
             let first = (c << (MAX_LEN - l)) as usize;
             x1[first..first + (1 << (MAX_LEN - l))].fill((s << 8) as u16 | l as u16);
@@ -1131,29 +1279,76 @@ impl Decoder {
 
     fn read_streams<const S: usize>(
         &mut self,
+        fixed: Option<&'static Fixed>,
         out: &mut [u8],
         src: &[u8],
         at: &mut usize,
     ) -> Result<(), Error> {
+        let mut ends = [0; S];
+        let first;
+        if S == MANY {
+            first = *at + 2 * (S - 1) + 3;
+            let head = src.get(*at..first).ok_or(Error::Corrupt)?;
+            let mut p = first;
+            for (end, len) in ends.iter_mut().zip(head.as_chunks().0) {
+                p += u16::from_le_bytes(*len) as usize;
+                *end = p;
+            }
+            let t = &head[2 * (S - 1)..];
+            let all = t[0] as usize | (t[1] as usize) << 8 | (t[2] as usize) << 16;
+            ends[S - 1] = first + all;
+        } else {
+            let mut p = *at;
+            for end in &mut ends {
+                let h = src.get(p..).ok_or(Error::Corrupt)?;
+                let (len, k) = varint::get(h).ok_or(Error::Corrupt)?;
+                // No stream of so few symbols is longer.
+                if len > MANY_FROM as u64 {
+                    return Err(Error::Corrupt);
+                }
+                p += k;
+                *end = len as usize;
+            }
+            first = p;
+            for end in &mut ends {
+                p += *end;
+                *end = p;
+            }
+        }
+        *at = ends[S - 1];
+        let src = src.get(..ends[S - 1]).ok_or(Error::Corrupt)?;
+        if first >= 8 {
+            return self.read_lanes(fixed, out, src, first, ends);
+        }
+        // The first words of a stream are read with what is before it.
+        let mut buf = [0; 8 + 2 * MANY_FROM];
+        let part = buf.get_mut(8..8 + src.len()).ok_or(Error::Corrupt)?;
+        part.copy_from_slice(src);
+        let src = &buf[..8 + src.len()];
+        self.read_lanes(fixed, out, src, 8 + first, ends.map(|e| 8 + e))
+    }
+
+    /// Reads streams that end at `ends`, the first of which starts at `first`,
+    /// with at least 8 bytes before it.
+    fn read_lanes<const S: usize>(
+        &mut self,
+        fixed: Option<&'static Fixed>,
+        out: &mut [u8],
+        src: &[u8],
+        first: usize,
+        ends: [usize; S],
+    ) -> Result<(), Error> {
         let n = out.len();
         let q = n.div_ceil(S);
-        let sizes = *at;
-        let first = sizes + 2 * (S - 1) + 3;
-        let head = src.get(sizes..first).ok_or(Error::Corrupt)?;
-        let t = &head[2 * (S - 1)..];
-        let all = t[0] as usize | (t[1] as usize) << 8 | (t[2] as usize) << 16;
-        let end = first + all;
-        *at = end;
-        if end > src.len() || first < 8 {
-            return Err(Error::Corrupt);
-        }
+        let all = src.len() - first;
         // Two symbols a lookup pays for its table on long sections of short
         // codes: about 20,000 symbols at 4.5 bits, 8,000 at 3 bits.
         let saved = (11 * n as isize) / 2 - 8 * all as isize;
-        if saved > 20_000 && !self.has_x2 {
+        if saved > 20_000 && !self.has_x2 && fixed.is_none() {
             self.build_x2();
         }
-        let use_x2 = saved > 0 && self.has_x2;
+        let use_x2 = saved > 0 && self.has_x2 && fixed.is_none();
+        let x1 = fixed.map_or(&self.x1, |f| &f.x1);
 
         let base = src.as_ptr();
         let out_base = out.as_mut_ptr();
@@ -1165,16 +1360,11 @@ impl Decoder {
         }; S];
         let mut p = first;
         for j in 0..S {
-            let len = if j < S - 1 {
-                u16::from_le_bytes([head[2 * j], head[2 * j + 1]]) as usize
-            } else {
-                end.checked_sub(p).ok_or(Error::Corrupt)?
-            };
             starts[j] = p;
-            p += len;
-            if len == 0 || p > end || src[p - 1] == 0 {
+            if ends[j] <= p || ends[j] > src.len() || src[ends[j] - 1] == 0 {
                 return Err(Error::Corrupt);
             }
+            p = ends[j];
             let taken = src[p - 1].leading_zeros() + 1;
             let w = u64::from_le_bytes(src[p - 8..p].try_into().unwrap());
             lanes[j] = Lane {
@@ -1187,7 +1377,7 @@ impl Decoder {
         }
         let lane_end = |j: usize| ((j + 1) * q).min(n);
         let step = if use_x2 { 2 * PER_REFILL } else { PER_REFILL };
-        let (x1, x2) = (self.x1.as_ptr(), self.x2.as_ptr());
+        let (p1, p2) = (x1.as_ptr(), self.x2.as_ptr());
         // Rounds every lane can take without leaving the input or its part
         // of the output.
         let room = |l: &Lane, j: usize| {
@@ -1201,11 +1391,11 @@ impl Decoder {
                 unsafe {
                     match (self.bmi2, use_x2) {
                         #[cfg(target_arch = "x86_64")]
-                        (true, true) => rounds_bmi2::<$s, true>($lanes, x1, x2, $iters),
+                        (true, true) => rounds_bmi2::<$s, true>($lanes, p1, p2, $iters),
                         #[cfg(target_arch = "x86_64")]
-                        (true, false) => rounds_bmi2::<$s, false>($lanes, x1, x2, $iters),
-                        (_, true) => rounds::<$s, true>($lanes, x1, x2, $iters),
-                        (_, false) => rounds::<$s, false>($lanes, x1, x2, $iters),
+                        (true, false) => rounds_bmi2::<$s, false>($lanes, p1, p2, $iters),
+                        (_, true) => rounds::<$s, true>($lanes, p1, p2, $iters),
+                        (_, false) => rounds::<$s, false>($lanes, p1, p2, $iters),
                     }
                 }
             };
@@ -1240,7 +1430,7 @@ impl Decoder {
                 // SAFETY: the bits left are not negative, so `ip` less the
                 // bytes taken is at least starts[j] - 8, and starts[j] >= 8.
                 unsafe { l.refill() };
-                let e = self.x1[(l.bits >> LUT_SHIFT) as usize];
+                let e = x1[(l.bits >> LUT_SHIFT) as usize];
                 // SAFETY: i < lane_end(j) <= out.len().
                 unsafe { *out_base.add(i) = (e >> 8) as u8 };
                 l.bits <<= e & 63;
@@ -1380,6 +1570,43 @@ mod tests {
                 last = syms;
             }
             assert!(modes.iter().all(|&m| m > 5), "{modes:?}");
+        }
+    }
+
+    /// Short sections of symbols like those that the fixed codes were made for.
+    #[test]
+    fn fixed_codes() {
+        let mut r = Rng::new(21);
+        for fixed in &crate::fixed::FIXED {
+            // Each symbol as often as its code says.
+            let likely: Vec<u8> = (fixed.x1.iter()).map(|&e| (e >> 8) as u8).collect();
+            let encoders = [(); 3].map(|_| Encoder::with_fixed(fixed));
+            let [a, b, c] = encoders;
+            let mut p = Coders(a, [b, c], Decoder::with_fixed(fixed));
+            let mut plain = Decoder::with_fixed(fixed).plain();
+            let mut used = 0;
+            for n in (0..300).chain((300..6000).step_by(97)) {
+                let syms: Vec<u8> = (0..n)
+                    .map(|_| likely[r.below(LUT_SIZE as u32) as usize])
+                    .collect();
+                let coded = p.check(&syms, r.below(2) == 0);
+                used += (coded[0] == MODE_FIXED) as u32;
+                // Nothing is in front of it here, and the end has to be right.
+                let mut out = vec![0; n];
+                let mut at = 0;
+                assert_eq!(plain.decode(&mut out, n, &coded, &mut at), Ok(()));
+                assert!(out == syms && at == coded.len());
+                if coded[0] == MODE_FIXED {
+                    let short = &coded[..coded.len() - 1];
+                    assert!(plain.decode(&mut out, n, short, &mut 0).is_err());
+                    let mut other = coded.clone();
+                    other[1] ^= 1;
+                    assert!(plain.decode(&mut out, n, &other, &mut 0).is_err() || out != syms);
+                }
+                p.0.reset();
+                p.1.iter_mut().for_each(Encoder::reset);
+            }
+            assert!(used > 200, "{used}");
         }
     }
 

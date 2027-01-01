@@ -595,11 +595,29 @@ impl Chunk {
 
     /// Writes the chunk, which has `rest` as its last literals.
     fn write(&self, dst: &mut Vec<u8>, rest: &[u8]) {
-        dst.push(FLAG_NEAR);
+        let small = (1..SMALL).contains(&self.n_seqs);
+        let longs = small && !self.longs.is_empty();
+        let more = [(small, FLAG_SMALL), (longs, FLAG_LONGS)];
+        dst.push(
+            more.iter()
+                .fold(FLAG_NEAR, |f, &(is, bit)| f | is as u8 * bit),
+        );
         varint::put(dst, (self.n_lits + rest.len()) as u64);
         varint::put(dst, self.n_seqs as u64);
-        huff::raw(dst, &self.lits[..self.n_lits]);
+        // All sections are raw.
+        dst.push(huff::MODE_RAW);
+        dst.extend_from_slice(&self.lits[..self.n_lits]);
         dst.extend_from_slice(rest);
+        if small {
+            dst.extend_from_slice(&self.cmds[..self.n_seqs]);
+            dst.extend_from_slice(&self.lens[..self.n_lens]);
+            dst.extend_from_slice(self.offs[..self.n_offs].as_flattened());
+            if longs {
+                varint::put(dst, self.longs.len() as u64);
+                dst.extend_from_slice(&self.longs);
+            }
+            return;
+        }
         varint::put(dst, self.n_offs as u64);
         varint::put(dst, self.n_lens as u64);
         varint::put(dst, self.longs.len() as u64);

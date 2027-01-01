@@ -1,6 +1,7 @@
 //! Decoder for the LZ engine; see `lz` for the format.
 
 use crate::Error;
+use crate::fixed::FIXED;
 use crate::huff;
 use crate::lz::*;
 use crate::varint;
@@ -8,48 +9,120 @@ use crate::varint;
 /// Bytes past the end of a buffer that short copies may read or write.
 pub(crate) const SLACK: usize = 32;
 
-/// Expands blocks. Keep one per thread to reuse its buffers.
+/// Bytes that the loads of length bytes may read past the last of them.
+const PAST: usize = 8;
+
+/// Expands blocks. Keep one per thread to reuse its tables.
 pub(crate) struct Decoder {
     codes: [huff::Decoder; 4],
-    lits: Box<[u8]>,
-    cmds: Box<[u8]>,
-    lens: Box<[u8]>,
-    off_syms: Box<[u8]>,
-    offs: Box<[u32]>,
+    /// Sections are unpacked here, or else in what is left of the output.
+    kept: [u8; KEPT + 4 * SLACK],
+    /// The offsets for the next sequences. They are kept because clearing them
+    /// takes longer than a small chunk.
+    list: [u32; LIST],
     fast_x86: bool,
 }
 
 impl Default for Decoder {
     fn default() -> Self {
         Decoder {
-            codes: Default::default(),
-            lits: vec![0; MAX_LITS + SLACK].into(),
-            cmds: vec![0; MAX_SEQS].into(),
-            lens: vec![0; 2 * MAX_SEQS + 2].into(),
-            off_syms: vec![0; MAX_SEQS].into(),
-            offs: vec![0; MAX_SEQS + 1].into(),
+            codes: FIXED.each_ref().map(huff::Decoder::with_fixed),
+            kept: [0; KEPT + 4 * SLACK],
+            list: [0; LIST],
             fast_x86: crate::cpu::fast_x86(),
         }
     }
 }
 
+/// Room for the sections of a chunk.
+struct Room<'a> {
+    kept: &'a mut [u8],
+    /// The output, which they take from its end, and where the chunk begins.
+    out: &'a mut [u8],
+    from: usize,
+}
+
+impl<'a> Room<'a> {
+    /// Takes `n` bytes, from the memory that is kept if it has as many left.
+    fn take(&mut self, n: usize) -> Result<&'a mut [u8], Error> {
+        if n <= self.kept.len() {
+            return Ok(self.kept.split_off_mut(..n).unwrap());
+        }
+        if n > self.out.len() - self.from {
+            return Err(Error::Corrupt);
+        }
+        Ok(self.out.split_off_mut(self.out.len() - n..).unwrap())
+    }
+
+    /// Reads the mode of a section at `src[*p]`, or takes it from the front of
+    /// `modes` if there are some, and then its `n` symbols with `code`. The
+    /// slice has up to `more` bytes after them.
+    fn section(
+        &mut self,
+        code: &mut huff::Decoder,
+        n: usize,
+        more: usize,
+        modes: &mut Option<u8>,
+        src: &'a [u8],
+        p: &mut usize,
+    ) -> Result<&'a [u8], Error> {
+        let mode = match modes {
+            Some(m) => {
+                let mode = *m & 3;
+                *m >>= 2;
+                if mode == 3 { huff::MODE_FIXED } else { mode }
+            }
+            None => {
+                *p += 1;
+                *src.get(*p - 1).ok_or(Error::Corrupt)?
+            }
+        };
+        if mode == huff::MODE_RAW {
+            let from = *p;
+            *p = from + n;
+            if *p > src.len() {
+                return Err(Error::Corrupt);
+            }
+            return Ok(&src[from..src.len().min(*p + more)]);
+        }
+        let buf = self.take(n + more)?;
+        code.decode_body(mode, &mut buf[..n], src, p)?;
+        Ok(buf)
+    }
+}
+
 /// Everything one chunk's sequences are made from.
+#[derive(Clone, Copy)]
 pub(crate) struct Chunk<'a> {
     pub(crate) cmds: &'a [u8],
-    /// Length bytes, with at least `2 * cmds.len() + 2` readable.
+    /// Length bytes, and a few more so that several can be read at once.
     pub(crate) lens: &'a [u8],
     pub(crate) n_lens: usize,
-    /// New offsets, with at least `cmds.len() + 1` readable.
+    /// New offsets, all of them or what the next batch can use, with at least
+    /// one more readable.
     pub(crate) offs: &'a [u32],
     pub(crate) n_offs: usize,
     pub(crate) longs: &'a [u8],
-    /// Literals, with [`SLACK`] more bytes readable for short copies.
+    /// Literals, with up to [`SLACK`] more bytes readable for short copies.
     pub(crate) lits: &'a [u8],
     pub(crate) n_lits: usize,
 }
 
+impl Chunk<'_> {
+    /// Where the literals end, with [`SLACK`] more or as many as there are. A
+    /// short copy must leave SLACK bytes before this. (Taking SLACK from the
+    /// number of literals instead would let empty copies pass if there are
+    /// fewer.)
+    #[inline(always)]
+    fn lits_end(&self) -> usize {
+        self.lits.len().min(self.n_lits + SLACK)
+    }
+}
+
 /// Sequences unpacked at a time.
 pub(crate) const BATCH: usize = 256;
+/// The length of `Offsets::list`.
+const LIST: usize = 3 + 2 * BATCH + 8;
 /// Stands for a length that is in `Batch::big` instead.
 pub(crate) const BIG: u8 = 255;
 
@@ -127,9 +200,62 @@ pub(crate) struct Cursor<'a> {
 
 /// Where decoding a block has got to.
 struct State<'a> {
+    /// The output, or what of it a chunk may write to.
     out: &'a mut [u8],
     op: usize,
     reps: [u32; 3],
+}
+
+/// The new offsets of a chunk, read for a batch or two at a time.
+struct Offsets<'a> {
+    /// Those that are plain numbers, or the symbols of the others.
+    near: &'a [[u8; 2]],
+    syms: &'a [u8],
+    /// The extra bits, of which there are `n_bits` bytes, and where in them
+    /// the next offset is.
+    bits: &'a [u8],
+    n_bits: usize,
+    at: usize,
+    /// The last three that were used and then those to use next. The fast code
+    /// reads a few past the last one.
+    list: &'a mut [u32; LIST],
+    have: usize,
+    fast_x86: bool,
+}
+
+impl Offsets<'_> {
+    /// Makes sure that the offsets that a batch can use are there. `at` is
+    /// where the next one is in the list. Returns where it has gone to.
+    #[inline(always)]
+    fn fill(&mut self, at: usize) -> Result<usize, Error> {
+        if at > self.have {
+            return Err(Error::Corrupt);
+        }
+        let all = self.near.is_empty() && self.syms.is_empty();
+        if at + BATCH <= if all { self.list.len() } else { self.have } {
+            return Ok(at);
+        }
+        self.list.copy_within(at - 3..self.have, 0);
+        self.have -= at - 3;
+        let room = &mut self.list[self.have..3 + 2 * BATCH];
+        if self.near.is_empty() {
+            let n = room.len().min(self.syms.len());
+            let syms = self.syms.split_off(..n).unwrap();
+            offsets(self.fast_x86, &mut room[..n], syms, self.bits, &mut self.at);
+            self.have += n;
+            if self.syms.is_empty() && self.at.div_ceil(8) != self.n_bits {
+                return Err(Error::Corrupt);
+            }
+        } else {
+            let n = room.len().min(self.near.len());
+            let near = self.near.split_off(..n).unwrap();
+            for (o, b) in room.iter_mut().zip(near) {
+                *o = u16::from_le_bytes(*b) as u32;
+            }
+            self.have += n;
+        }
+        Ok(3)
+    }
 }
 
 impl Decoder {
@@ -166,7 +292,8 @@ impl Decoder {
     fn chunk(&mut self, st: &mut State, src: &[u8], mut p: usize) -> Result<usize, Error> {
         let flags = src[p];
         p += 1;
-        if flags & !(FLAG_DELTA | FLAG_NEAR) != 0 {
+        let small = flags & FLAG_SMALL != 0;
+        if flags >= 16 || !small && flags & FLAG_LONGS != 0 {
             return Err(Error::Corrupt);
         }
         let number = |p: &mut usize, max: usize| -> Result<usize, Error> {
@@ -179,66 +306,121 @@ impl Decoder {
         };
         let n_lits = number(&mut p, MAX_LITS)?;
         let n_seqs = number(&mut p, MAX_SEQS)?;
-        if n_lits + n_seqs == 0 {
+        if n_lits + n_seqs == 0 || small && !(1..SMALL).contains(&n_seqs) {
             return Err(Error::Corrupt);
         }
         let [lit_code, cmd_code, len_code, off_code] = &mut self.codes;
-        let raw = lit_code.decode_or_borrow(&mut self.lits, n_lits, src, &mut p)?;
         let delta = flags & FLAG_DELTA != 0;
         if n_seqs == 0 {
-            st.last_literals(raw.unwrap_or(&self.lits[..n_lits]), delta)?;
+            // They go where they belong.
+            let out = (st.out.get_mut(st.op..st.op + n_lits)).ok_or(Error::Corrupt)?;
+            lit_code.decode(out, n_lits, src, &mut p)?;
+            if delta {
+                undo_delta(st.out, st.op, st.op + n_lits, st.reps[0] as usize);
+            }
+            st.op += n_lits;
             return Ok(p);
         }
-        let lits = with_slack(raw, &mut self.lits, src, p);
-
-        let n_offs = number(&mut p, n_seqs)?;
-        let n_lens = number(&mut p, 2 * n_seqs)?;
-        let n_longs = number(&mut p, 8 * n_seqs)?;
-        cmd_code.decode(&mut self.cmds, n_seqs, src, &mut p)?;
-        len_code.decode(&mut self.lens, n_lens, src, &mut p)?;
+        let mut room = Room {
+            kept: &mut self.kept,
+            out: &mut *st.out,
+            from: st.op,
+        };
+        let mut modes = None;
+        if small {
+            modes = Some(*src.get(p).ok_or(Error::Corrupt)?);
+            p += 1;
+        }
+        let m = &mut modes;
+        let lits = room.section(lit_code, n_lits, SLACK, m, src, &mut p)?;
+        let (cmds, n_offs, n_lens);
+        let mut n_longs = 0;
+        if small {
+            cmds = room.section(cmd_code, n_seqs, 0, m, src, &mut p)?;
+            (n_offs, n_lens) = count(&cmds[..n_seqs]);
+        } else {
+            n_offs = number(&mut p, n_seqs)?;
+            n_lens = number(&mut p, 2 * n_seqs)?;
+            n_longs = number(&mut p, 8 * n_seqs)?;
+            cmds = room.section(cmd_code, n_seqs, 0, m, src, &mut p)?;
+        }
+        let lens = room.section(len_code, n_lens, PAST, m, src, &mut p)?;
+        let mut offs = Offsets {
+            near: &[],
+            syms: &[],
+            bits: &[],
+            n_bits: 0,
+            at: 0,
+            list: &mut self.list,
+            have: 3,
+            fast_x86: self.fast_x86,
+        };
         if flags & FLAG_NEAR != 0 {
             let raw = src.get(p..p + 2 * n_offs).ok_or(Error::Corrupt)?;
             p += 2 * n_offs;
-            for (o, b) in self.offs.iter_mut().zip(raw.as_chunks::<2>().0) {
-                *o = u16::from_le_bytes(*b) as u32;
-            }
+            offs.near = raw.as_chunks().0;
         } else {
-            off_code.decode(&mut self.off_syms, n_offs, src, &mut p)?;
-            let syms = &self.off_syms[..n_offs];
-            let n = number(&mut p, 4 * n_offs)?;
-            if n > src.len() - p {
+            let syms = room.section(off_code, n_offs, 0, m, src, &mut p)?;
+            offs.syms = &syms[..n_offs];
+            let n = if small {
+                let bits = offs.syms.iter().map(|&s| s as usize >> 3).sum::<usize>();
+                bits.div_ceil(8)
+            } else {
+                number(&mut p, 4 * n_offs)?
+            };
+            if n > src.len() - p || n_offs == 0 && n > 0 {
                 return Err(Error::Corrupt);
             }
-            let offs = &mut self.offs[..n_offs];
-            offsets(self.fast_x86, offs, syms, &src[p..], n)?;
+            offs.bits = &src[p..];
+            offs.n_bits = n;
             p += n;
+        }
+        if flags & FLAG_LONGS != 0 {
+            n_longs = number(&mut p, 8 * n_seqs)?;
         }
         let longs = src.get(p..p + n_longs).ok_or(Error::Corrupt)?;
         p += n_longs;
 
         let c = Chunk {
-            cmds: &self.cmds[..n_seqs],
-            lens: &self.lens,
+            cmds: &cmds[..n_seqs],
+            lens,
             n_lens,
-            offs: &self.offs,
+            offs: &[],
             n_offs,
             longs,
             lits,
             n_lits,
         };
+        // The chunk must end before its sections do.
+        let mut part = State {
+            out: room.out,
+            op: st.op,
+            reps: st.reps,
+        };
         let used = match (self.fast_x86, delta) {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
-            (true, false) => unsafe { run_x86::<false>(st, &c) },
+            (true, false) => unsafe { run_x86::<false>(&mut part, &c, &mut offs) },
             // SAFETY: as above.
             #[cfg(target_arch = "x86_64")]
-            (true, true) => unsafe { run_x86::<true>(st, &c) },
-            (_, false) => run::<Plain, false>(st, &c),
-            (_, true) => run::<Plain, true>(st, &c),
+            (true, true) => unsafe { run_x86::<true>(&mut part, &c, &mut offs) },
+            (_, false) => run::<Plain, false>(&mut part, &c, &mut offs),
+            (_, true) => run::<Plain, true>(&mut part, &c, &mut offs),
         }?;
-        st.last_literals(&lits[used..n_lits], delta)?;
+        part.last_literals(lits.get(used..n_lits).ok_or(Error::Corrupt)?, delta)?;
+        (st.op, st.reps) = (part.op, part.reps);
         Ok(p)
     }
+}
+
+/// How many new offsets and how many length bytes some commands take.
+fn count(cmds: &[u8]) -> (usize, usize) {
+    let (mut offs, mut lens) = (0, 0);
+    for &c in cmds {
+        offs += (c >= 3 << 6) as usize;
+        lens += (c & 3 == 3) as usize + (c >> 2 & 15 == 15) as usize;
+    }
+    (offs, lens)
 }
 
 /// The literals of a chunk with [`SLACK`] more bytes that short copies may
@@ -259,26 +441,21 @@ pub(crate) fn with_slack<'a>(
     own
 }
 
-/// Joins offset symbols with their extra bits, LSB-first in the first `n`
-/// bytes of `src`.
-pub(crate) fn offsets(
-    fast_x86: bool,
-    offs: &mut [u32],
-    syms: &[u8],
-    src: &[u8],
-    n: usize,
-) -> Result<(), Error> {
+/// Joins offset symbols with their extra bits, LSB-first in `src` from bit `at`
+/// on, and moves that past them. There may be more in `src` than the bits. The
+/// caller has to check that `at` ends up where they do.
+pub(crate) fn offsets(fast_x86: bool, offs: &mut [u32], syms: &[u8], src: &[u8], at: &mut usize) {
     match fast_x86 {
         // SAFETY: `fast_x86` is set only on CPUs with these features.
         #[cfg(target_arch = "x86_64")]
-        true => unsafe { read_offsets_x86(offs, syms, src, n) },
-        _ => read_offsets(offs, syms, src, n),
+        true => unsafe { read_offsets_x86(offs, syms, src, at) },
+        _ => read_offsets(offs, syms, src, at),
     }
 }
 
 #[inline(always)]
-fn read_offsets(offs: &mut [u32], syms: &[u8], src: &[u8], n: usize) -> Result<(), Error> {
-    let mut at = 0usize;
+fn read_offsets(offs: &mut [u32], syms: &[u8], src: &[u8], bit: &mut usize) {
+    let mut at = *bit;
     // While a word can be loaded from every byte the next four offsets touch.
     let safe = (src.len() as isize - 8 - 3 * 8) * 8;
     let mut i = 0;
@@ -311,10 +488,7 @@ fn read_offsets(offs: &mut [u32], syms: &[u8], src: &[u8], n: usize) -> Result<(
     }
     // A symbol that does not exist counts 64 bits and has a base of 0, so
     // its offset is refused when it is used, or it makes the count wrong.
-    if at.div_ceil(8) != n {
-        return Err(Error::Corrupt);
-    }
-    Ok(())
+    *bit = at;
 }
 
 /// [`read_offsets`] compiled for x86-64-v3.
@@ -323,13 +497,8 @@ fn read_offsets(offs: &mut [u32], syms: &[u8], src: &[u8], n: usize) -> Result<(
 /// The CPU must have AVX2, BMI1 and BMI2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2")]
-unsafe fn read_offsets_x86(
-    offs: &mut [u32],
-    syms: &[u8],
-    src: &[u8],
-    n: usize,
-) -> Result<(), Error> {
-    read_offsets(offs, syms, src, n)
+unsafe fn read_offsets_x86(offs: &mut [u32], syms: &[u8], src: &[u8], at: &mut usize) {
+    read_offsets(offs, syms, src, at)
 }
 
 impl State<'_> {
@@ -385,6 +554,14 @@ pub(crate) fn repeat(out: &mut [u8], mut at: usize, end: usize, off: usize) {
         let n = (at - from).min(end - at);
         out.copy_within(from..from + n, at);
         at += n;
+    }
+}
+
+/// Turns the delta literals in `out[from..to]` into what they stand for, against
+/// the bytes `off` back.
+fn undo_delta(out: &mut [u8], from: usize, to: usize, off: usize) {
+    for i in from.max(off)..to {
+        out[i] = out[i].wrapping_add(out[i - off]);
     }
 }
 
@@ -447,11 +624,14 @@ fn unpack_from<const MIN: u32>(
     b: &mut Batch,
     n_big: &mut usize,
 ) -> Result<(), Error> {
+    // One is read even if there are no more. Taking more than there are makes
+    // the count wrong.
+    let byte = |at: usize| c.lens.get(at).copied().unwrap_or(0);
     for (i, &cmd) in cmds.iter().enumerate().skip(from) {
         let t = COMMANDS[cmd as usize];
-        let x = c.lens[at.lens_at] & (t >> 16) as u8;
+        let x = byte(at.lens_at) & (t >> 16) as u8;
         at.lens_at += (t >> 32) as usize & 1;
-        let y = c.lens[at.lens_at] & (t >> 24) as u8;
+        let y = byte(at.lens_at) & (t >> 24) as u8;
         at.lens_at += (t >> 40) as usize & 1;
         let ml = (t >> 8) as u8 + MIN as u8;
         b.len[i] = [(t as u8).wrapping_add(x), ml.wrapping_add(y)];
@@ -672,8 +852,12 @@ pub(crate) mod x86 {
 /// The CPU must have AVX2, BMI1 and BMI2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2")]
-unsafe fn run_x86<const DELTA: bool>(st: &mut State, c: &Chunk) -> Result<usize, Error> {
-    run::<x86::V3, DELTA>(st, c)
+unsafe fn run_x86<const DELTA: bool>(
+    st: &mut State,
+    c: &Chunk,
+    offs: &mut Offsets,
+) -> Result<usize, Error> {
+    run::<x86::V3, DELTA>(st, c, offs)
 }
 
 /// Copies 16 bytes.
@@ -768,18 +952,32 @@ pub(crate) unsafe fn copy_match<K: Kernel>(to: *mut u8, off: usize, n: usize) {
 
 /// Runs a chunk's sequences and returns how many literals they used.
 #[inline(always)]
-fn run<K: Kernel, const DELTA: bool>(st: &mut State, c: &Chunk) -> Result<usize, Error> {
-    let mut b = Batch::new();
+fn run<K: Kernel, const DELTA: bool>(
+    st: &mut State,
+    c: &Chunk,
+    offs: &mut Offsets,
+) -> Result<usize, Error> {
+    // On the stack this takes one register less.
+    let b = &mut Batch::new();
     let mut at = Cursor {
         lens_at: 0,
-        offs_at: 0,
+        offs_at: 3,
         longs: c.longs,
         reps: st.reps,
     };
     let mut lp = 0;
+    let mut n_offs = 0;
+    let lits_end = c.lits_end();
     for cmds in c.cmds.chunks(BATCH) {
         let last = at.reps[0] as usize;
-        K::unpack::<{ MIN_MATCH as u32 }>(cmds, c, &mut at, &mut b)?;
+        at.offs_at = offs.fill(at.offs_at)?;
+        n_offs -= at.offs_at as isize;
+        let part = Chunk {
+            offs: &offs.list[..],
+            ..*c
+        };
+        K::unpack::<{ MIN_MATCH as u32 }>(cmds, &part, &mut at, b)?;
+        n_offs += at.offs_at as isize;
         // Checking a whole batch at once costs next to nothing, and nearly
         // all of them pass.
         let n = cmds.len();
@@ -788,18 +986,18 @@ fn run<K: Kernel, const DELTA: bool>(st: &mut State, c: &Chunk) -> Result<usize,
         // Long lengths are in the list, not in the totals.
         let long = b.long(&sums);
         let sure = st.op + sums.total + long <= room
-            && lp + sums.lits + long <= c.n_lits
+            && lp + sums.lits + long + SLACK <= lits_end
             && sums.nearest > 0
             && sums.farthest as usize <= st.op
             && last <= st.op;
         lp = match (sure, sums.big > 0) {
-            (true, false) => copy_batch::<K, DELTA, true, false>(st, c, &b, n, lp, last),
-            (true, true) => copy_batch::<K, DELTA, true, true>(st, c, &b, n, lp, last),
-            (false, _) => copy_batch::<K, DELTA, false, true>(st, c, &b, n, lp, last),
+            (true, false) => copy_batch::<K, DELTA, true, false>(st, c, b, n, lp, last),
+            (true, true) => copy_batch::<K, DELTA, true, true>(st, c, b, n, lp, last),
+            (false, _) => copy_batch::<K, DELTA, false, true>(st, c, b, n, lp, last),
         }?;
     }
     st.reps = at.reps;
-    if at.lens_at != c.n_lens || at.offs_at != c.n_offs || !at.longs.is_empty() {
+    if at.lens_at != c.n_lens || n_offs != c.n_offs as isize || !at.longs.is_empty() {
         return Err(Error::Corrupt);
     }
     Ok(lp)
@@ -820,6 +1018,7 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
 ) -> Result<usize, Error> {
     // A sequence that ends by here may write SLACK bytes too many.
     let fast_out = st.out.len().saturating_sub(SLACK + 16);
+    let lits_end = c.lits_end();
     let mut op = st.op;
     let mut base = st.out.as_mut_ptr();
     let lits = c.lits.as_ptr();
@@ -838,7 +1037,7 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
         }
         let mid = op + ll;
         let end = mid + ml;
-        if !SURE && (end > fast_out || lp + ll > c.n_lits || (DELTA && op < last)) {
+        if !SURE && (end > fast_out || lp + ll + SLACK > lits_end || (DELTA && op < last)) {
             st.op = op;
             let rest = c.lits.get(lp..c.n_lits).ok_or(Error::Corrupt)?;
             st.careful(rest, ll, ml, off, DELTA, last)?;
@@ -854,7 +1053,7 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
         debug_assert!(lp + ll + 32 <= c.lits.len());
         // SAFETY: `end + SLACK + 16 <= out.len()`, copies below write at most
         // 32 bytes past `mid` or `end`, and `off <= mid`. Literal reads end
-        // at most 32 bytes past `n_lits`, where SLACK bytes are readable.
+        // at most 32 bytes past `lp + ll`, where SLACK bytes are readable.
         unsafe {
             let from = lits.add(lp);
             let to = base.add(op);

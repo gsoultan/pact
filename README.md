@@ -77,9 +77,8 @@ pressa -d file.pressa     # writes file
 tar c dir | pressa - | ssh host 'pressa -d - | tar x'   # streams, like gzip
 ```
 
-pressa used to be called pact. The frame format did not change, and frames still
-begin with `PACT`, so either name's tool reads the other's files, and
-`pressa -d` turns `file.pact` into `file`.
+pressa used to be called pact. Frames of that time began with `PACT`. They had
+longer headers, and this version does not read them.
 
 Levels 1 (fastest) to 8 decompress at 1.5 to 6 GB/s per core. Level 9 is for
 files that are kept: it makes the smallest files for most data, and decompresses
@@ -104,15 +103,15 @@ it holds after a program in brackets:
 
 | Level | Compressing | 64 KiB blocks, after a program | Decompressing |
 |---|---:|---:|---:|
-| 1 | 0.6 MB | 0.6 MB | 0.8 MB |
-| 2 | 2.0 MB | 2.0 MB | 0.8 MB |
-| 3 | 2.9 MB (38 MB) | 3.4 MB | 0.8 MB (9 MB) |
-| 4 | 3.3 MB (39 MB) | 3.0 MB | 0.8 MB (9 MB) |
-| 5, 6 | 6.4 MB (77 MB) | 3.0 MB | 0.8 MB (17 MB) |
-| 7 | 11 MB (152 MB) | 3.0 MB | 0.8 MB (33 MB) |
-| 8 | 256 MB (397 MB) | 11 MB | 0.8 MB (33 MB) |
-| 9 | 908 MB (1,472 MB) | 45 MB | 2.7 MB (133 MB) |
-| 10 | 311 MB (443 MB) | 6 MB | 87 MB (120 MB) |
+| 1 | 0.6 MB | 0.6 MB | 0.1 MB |
+| 2 | 1.4 MB | 1.4 MB | 0.1 MB |
+| 3 | 2.3 MB (9 MB) | 2.4 MB | 0.1 MB (3 MB) |
+| 4 | 2.7 MB (9 MB) | 2.1 MB | 0.1 MB (3 MB) |
+| 5, 6 | 5.9 MB (19 MB) | 2.1 MB | 0.1 MB (6 MB) |
+| 7 | 10 MB (35 MB) | 2.1 MB | 0.1 MB (13 MB) |
+| 8 | 256 MB (281 MB) | 10 MB | 0.1 MB (13 MB) |
+| 9 | 908 MB (1,009 MB) | 45 MB | 1.9 MB (52 MB) |
+| 10 | 311 MB (336 MB) | 6 MB | 87 MB (99 MB) |
 
 That is on top of the input and output, which the caller owns; the streaming
 types also hold one block of each. From level 4 on, smaller blocks take less.
@@ -200,9 +199,7 @@ sends 34 times fewer bytes than zstd -3 on the same frames. See its README.
 
 Planned next:
 
-1. Small messages: a smaller header, and typical statistics for the levels
-   below 9 too.
-2. A sliding window across blocks for levels 1 to 5.
+1. A sliding window across blocks for levels 1 to 5.
 
 ## Benchmark
 
@@ -316,13 +313,14 @@ lz4 about 7 and s2 at its fastest 6.5.
   and JSON. Outside JSON it decompresses at about half the speed.
 - **Level 9 pays for its size**: it decompresses at 0.4 to 0.6 times the speed
   of zstd -22, whose files are 5% to 34% larger. It also takes the most memory:
-  0.9 GB to compress, and up to 1.5 GB for programs. xz -6 compresses JSON 1.2
+  0.9 GB to compress, and up to 1.0 GB for programs. xz -6 compresses JSON 1.2
   times as fast, to files that are 8% larger.
 - **Small files**: brotli knows common words in advance. On pieces of 16 KiB its
   files at -11 are 8% to 15% smaller than those of pressa -9, and on 128 KiB of
   English text 8%. On such pieces of English text xz -9 is up to 2% smaller too,
-  and up to 64 KiB zstd -19 up to 3%. On messages of a few KB zstd -3 is smaller
-  and faster than pressa -3.
+  and up to 64 KiB zstd -19 up to 3%. On JSON and source code of 2 to 16 KB
+  zstd -3 makes files that are 1% to 2% smaller than those of pressa -3, and
+  compresses in a fifth to a quarter less time.
 - **Single files**: nine of the twelve files in Silesia come out smaller with
   pressa -9 than with either xz -9 or brotli -11. Of the others, xz's is 1.3%
   smaller for the star catalogue (`sao`) and brotli's for `xml`, and a novel

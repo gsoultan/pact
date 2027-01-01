@@ -24,13 +24,15 @@
 //! For data that arrives in pieces, such as a network transfer, the
 //! [`stream`] module wraps any [`std::io::Write`] or [`std::io::Read`].
 //!
-//! A frame is the magic `PACT`, a version byte, a flags byte, the log2 of the
-//! largest block and the u64 content size (or a flag saying it is unknown),
-//! then blocks, then an end byte `0xFF`. Each block is a type byte (0 raw, 3 bwt,
-//! 4 lz, 5 deep, and 8 more if it holds a program that was filtered first), its
-//! u32 raw length, its u32 coded length, the coded bytes and, when flag bit 0 is
-//! set, the CRC-32C of the raw bytes. Blocks are independent, so both directions
-//! can run them on many threads. See `docs/format.md` for the full layout.
+//! A frame is the magic `PAC`, a byte with the version, two flags and the size of
+//! the largest block, the content size (unless a flag says it is unknown), and
+//! then blocks. Each block is a type byte (0 raw, 3 bwt, 4 lz, 5 deep, 8 more if
+//! it holds a program that was filtered first, and 16 more if it is shorter than
+//! could be expected), its raw length in that last case, its coded length, the
+//! coded bytes and, if the other flag is set, the CRC-32C of the raw bytes. A
+//! frame that does not say its size ends with a byte `0xFF`. Blocks are
+//! independent, so both directions can run them on many threads. See
+//! `docs/format.md` for the full layout.
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
@@ -43,6 +45,7 @@ mod deepenc;
 mod deepparse;
 mod fast;
 mod filter;
+mod fixed;
 mod huff;
 mod lz;
 mod lzdec;
@@ -72,8 +75,10 @@ pub const DEFAULT_LEVEL: u32 = 3;
 /// more than ten times slower still.
 pub const MAX_LEVEL: u32 = 10;
 
-const MAGIC: &[u8; 4] = b"PACT";
-const VERSION: u8 = 2;
+const MAGIC: &[u8; 3] = b"PAC";
+/// The byte after the magic: the version at the top, the flags, and from bit 2
+/// on how much the block log is above [`MIN_BLOCK_LOG`].
+const VERSION: u8 = 3 << 6;
 const FLAG_CHECKSUM: u8 = 1;
 const FLAG_UNKNOWN_SIZE: u8 = 2;
 const BLOCK_RAW: u8 = 0;
@@ -84,6 +89,9 @@ const BLOCK_LZ: u8 = 4;
 const BLOCK_DEEP: u8 = 5;
 /// Added to the type of a coded block that went through [`filter`] first.
 const FILTERED: u8 = 8;
+/// Added to the type of a block with a raw length of its own: it is neither as
+/// long as blocks can be nor all that is left of the content.
+const SHORTER: u8 = 16;
 /// The level with a coder of its own between the LZ engine's and the last.
 const DEEP_LEVEL: u32 = 9;
 /// It does not try that coder on shorter blocks, where it hardly ever wins.
@@ -92,8 +100,11 @@ const DEEP_FROM: usize = 1 << 13;
 /// undoing the filter would take about as long as the rest of decompression.
 const FILTER_FROM: u32 = 3;
 const END_MARK: u8 = 0xFF;
-const HEADER_LEN: usize = 15;
-const BLOCK_HEADER_LEN: usize = 9;
+/// The header without the content size, and the most bytes it can take.
+const HEAD: usize = 4;
+const HEADER_LEN: usize = HEAD + 10;
+/// The most bytes a block's type and lengths can take.
+const BLOCK_HEADER_LEN: usize = 1 + 2 * 4;
 const MIN_BLOCK_LOG: u32 = 16;
 const MAX_BLOCK_LOG: u32 = 26;
 
@@ -199,58 +210,104 @@ pub fn content_size(frame: &[u8]) -> Result<u64, Error> {
     Ok(Blocks::new(frame)?.1)
 }
 
-/// The flags, block log and stored content size (`None` if not stored).
-fn parse_header(src: &[u8]) -> Result<(u8, u32, Option<u64>), Error> {
-    if src.len() < HEADER_LEN || &src[..4] != MAGIC || src[4] != VERSION {
-        return Err(Error::Corrupt);
-    }
-    let (flags, block_log) = (src[5], src[6] as u32);
-    if flags & !(FLAG_CHECKSUM | FLAG_UNKNOWN_SIZE) != 0
-        || !(MIN_BLOCK_LOG..=MAX_BLOCK_LOG).contains(&block_log)
-    {
-        return Err(Error::Corrupt);
-    }
-    let size = u64::from_le_bytes(src[7..15].try_into().unwrap());
-    if flags & FLAG_UNKNOWN_SIZE != 0 {
-        if size != 0 {
+/// What a frame header says.
+#[derive(Clone, Copy, Default)]
+struct Header {
+    checksum: bool,
+    block_log: u32,
+    /// The content size, if it is known.
+    size: Option<u64>,
+}
+
+impl Header {
+    /// Reads the part before the content size, and sets that to 0 if it
+    /// follows.
+    fn parse_head(src: &[u8; HEAD]) -> Result<Self, Error> {
+        let bits = src[3] ^ VERSION;
+        let block_log = MIN_BLOCK_LOG + (bits >> 2) as u32;
+        if src[..3] != *MAGIC || block_log > MAX_BLOCK_LOG {
             return Err(Error::Corrupt);
         }
-        return Ok((flags, block_log, None));
+        Ok(Header {
+            checksum: bits & FLAG_CHECKSUM != 0,
+            block_log,
+            size: (bits & FLAG_UNKNOWN_SIZE == 0).then_some(0),
+        })
     }
-    Ok((flags, block_log, Some(size)))
+
+    /// Reads a header and returns its length, too.
+    fn parse(src: &[u8]) -> Result<(Self, usize), Error> {
+        let (head, rest) = src.split_first_chunk().ok_or(Error::Corrupt)?;
+        let mut h = Self::parse_head(head)?;
+        let mut len = HEAD;
+        if let Some(size) = &mut h.size {
+            let k;
+            (*size, k) = varint::get(rest).ok_or(Error::Corrupt)?;
+            len += k;
+        }
+        Ok((h, len))
+    }
+
+    fn write(&self, dst: &mut Vec<u8>) {
+        let mut bits = VERSION | ((self.block_log - MIN_BLOCK_LOG) << 2) as u8;
+        if self.checksum {
+            bits |= FLAG_CHECKSUM;
+        }
+        if self.size.is_none() {
+            bits |= FLAG_UNKNOWN_SIZE;
+        }
+        dst.extend_from_slice(MAGIC);
+        dst.push(bits);
+        if let Some(size) = self.size {
+            varint::put(dst, size);
+        }
+    }
+
+    /// The raw length of a block that does not say so, after `done` bytes of
+    /// content.
+    fn block(&self, done: u64) -> usize {
+        let left = self.size.map_or(u64::MAX, |s| s - done);
+        left.min(1 << self.block_log) as usize
+    }
 }
 
-/// Writes a frame header; `size` of `None` marks the content size unknown.
-fn write_header(dst: &mut Vec<u8>, checksum: bool, block_log: u32, size: Option<u64>) {
-    let mut flags = if checksum { FLAG_CHECKSUM } else { 0 };
-    if size.is_none() {
-        flags |= FLAG_UNKNOWN_SIZE;
-    }
-    dst.extend_from_slice(MAGIC);
-    dst.extend_from_slice(&[VERSION, flags, block_log as u8]);
-    dst.extend_from_slice(&size.unwrap_or(0).to_le_bytes());
+/// How many lengths follow a block's type.
+fn lengths(typ: u8) -> usize {
+    (typ & SHORTER != 0) as usize + (typ & !SHORTER != BLOCK_RAW) as usize
 }
 
-/// Checks a block header (type, raw length, body length) and returns the
-/// type, raw length and body length. The type must not be the end mark.
-fn parse_block_header(h: &[u8], max_raw: usize) -> Result<(u8, usize, usize), Error> {
-    let typ = h[0];
+/// A block's type, raw length and body length.
+type BlockInfo = (u8, usize, usize);
+
+/// Reads the start of a block, which is as long as `expected` if it does not say
+/// otherwise and no longer in any case. Returns the bytes that takes, too. The
+/// type must not be the end mark.
+fn parse_block_header(h: &[u8], expected: usize) -> Result<(BlockInfo, usize), Error> {
+    let typ = h[0] & !SHORTER;
     if typ != BLOCK_RAW && !matches!(typ & !FILTERED, BLOCK_BWT | BLOCK_LZ | BLOCK_DEEP) {
         return Err(Error::Corrupt);
     }
-    let raw = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
-    let cl = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
-    // A coded body is always smaller than its block (the encoders store the
-    // block raw otherwise), so no body is larger than `max_raw`. Checking it
-    // here keeps a forged length from making a streaming reader allocate it.
-    let fits = match typ {
-        BLOCK_RAW => cl == raw,
-        _ => cl < raw,
+    let mut p = 1;
+    let mut number = |max: usize| {
+        let (v, k) = varint::get(&h[p..]).ok_or(Error::Corrupt)?;
+        p += k;
+        if v == 0 || v > max as u64 {
+            return Err(Error::Corrupt);
+        }
+        Ok(v as usize)
     };
-    if raw > max_raw || !fits {
-        return Err(Error::Corrupt);
+    let mut raw = expected;
+    if h[0] & SHORTER != 0 {
+        raw = number(expected)?;
     }
-    Ok((typ, raw, cl))
+    // A coded body is always smaller than its block (the encoders store the
+    // block raw otherwise), so no body is larger than a block may be. Checking
+    // it here keeps a forged length from making a streaming reader allocate it.
+    let cl = match typ {
+        BLOCK_RAW => raw,
+        _ => number(raw - 1)?,
+    };
+    Ok(((typ, raw, cl), p))
 }
 
 /// The block coder behind a level. A compressor holds one, so the unequal
@@ -374,19 +431,36 @@ fn block_size(level: u32, block_log: u32) -> usize {
     }
 }
 
-/// Appends one block for `raw` to `dst`.
-fn write_block(e: &mut Engine, raw: &[u8], dst: &mut Vec<u8>, checksum: bool) {
+/// Appends one block for `raw`, which is not empty, to `dst`. Where it goes, a
+/// block that does not say its length has `expected` bytes.
+fn write_block(e: &mut Engine, raw: &[u8], dst: &mut Vec<u8>, checksum: bool, expected: usize) {
     let at = dst.len();
     dst.push(BLOCK_RAW);
-    dst.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    dst.extend_from_slice(&[0; 4]);
-    if let Some(typ) = e.encode(dst, raw) {
-        dst[at] = typ;
-        let body = (dst.len() - at - BLOCK_HEADER_LEN) as u32;
-        dst[at + 5..at + 9].copy_from_slice(&body.to_le_bytes());
-    } else {
-        dst[at + 5..at + 9].copy_from_slice(&(raw.len() as u32).to_le_bytes());
-        dst.extend_from_slice(raw);
+    if raw.len() != expected {
+        dst[at] = SHORTER;
+        varint::put(dst, raw.len() as u64);
+    }
+    // The length of the body goes here. Most often it takes as many bytes as
+    // that of the block.
+    let head = dst.len();
+    let body = head + varint::len(raw.len() as u64);
+    dst.resize(body, 0);
+    let typ = e.encode(dst, raw);
+    let n = dst.len() - body;
+    let k = varint::len(n as u64);
+    match typ {
+        Some(typ) if n + k < raw.len() => {
+            dst[at] |= typ;
+            if head + k < body {
+                dst.copy_within(body.., head + k);
+                dst.truncate(head + k + n);
+            }
+            varint::set(dst, head, n as u64);
+        }
+        _ => {
+            dst.truncate(head);
+            dst.extend_from_slice(raw);
+        }
     }
     if checksum {
         dst.extend_from_slice(&crc32c::crc32c(raw).to_le_bytes());
@@ -433,11 +507,17 @@ impl Compressor {
 
     /// Appends the frame for `src` to `dst`.
     pub fn compress_into(&mut self, src: &[u8], dst: &mut Vec<u8>) {
-        write_header(dst, self.checksum, self.block_log, Some(src.len() as u64));
+        let h = Header {
+            checksum: self.checksum,
+            block_log: self.block_log,
+            size: Some(src.len() as u64),
+        };
+        h.write(dst);
+        let mut done = 0;
         for raw in src.chunks(block_size(self.level, self.block_log)) {
-            write_block(&mut self.enc, raw, dst, self.checksum);
+            write_block(&mut self.enc, raw, dst, self.checksum, h.block(done));
+            done += raw.len() as u64;
         }
-        dst.push(END_MARK);
     }
 }
 
@@ -457,11 +537,10 @@ struct Dec {
     filter: filter::Decoder,
 }
 
-/// A decoder for each type of block. Those of levels 9 and 10 have large
-/// tables, so they are made on first use.
+/// A decoder for each type of block, made when one comes by.
 #[derive(Default)]
 struct Coders {
-    lz: lzdec::Decoder,
+    lz: Option<Box<lzdec::Decoder>>,
     deep: Option<deepdec::Decoder>,
     bwt: Option<Box<cm::Decoder>>,
 }
@@ -474,62 +553,59 @@ struct BlockRef<'a> {
 }
 
 /// Walks the blocks of a frame, checking every length.
+#[derive(Clone, Copy)]
 struct Blocks<'a> {
     src: &'a [u8],
     p: usize,
-    max_raw: usize,
-    checksum: bool,
-    done: bool,
+    header: Header,
+    /// The raw bytes of the blocks so far.
+    done: u64,
 }
 
 impl<'a> Blocks<'a> {
     /// A walker over the blocks of `src` and the frame's content size. When
     /// the header does not store the size, the block headers are summed.
     fn new(src: &'a [u8]) -> Result<(Self, u64), Error> {
-        let (flags, block_log, size) = parse_header(src)?;
+        let (header, p) = Header::parse(src)?;
         let b = Blocks {
             src,
-            p: HEADER_LEN,
-            max_raw: 1 << block_log,
-            checksum: flags & FLAG_CHECKSUM != 0,
-            done: false,
+            p,
+            header,
+            done: 0,
         };
-        let size = match size {
+        let size = match header.size {
             Some(s) => s,
             None => {
-                let mut walk = Blocks { ..b };
-                let mut total = 0u64;
-                while let Some(blk) = walk.next_block()? {
-                    total += blk.raw as u64;
-                }
-                total
+                let mut walk = b;
+                while walk.next_block()?.is_some() {}
+                walk.done
             }
         };
         Ok((b, size))
     }
 
+    /// The next block, or None after the last one.
     fn next_block(&mut self) -> Result<Option<BlockRef<'a>>, Error> {
-        let src = self.src;
-        let typ = *src.get(self.p).ok_or(Error::Corrupt)?;
-        if typ == END_MARK {
-            self.p += 1;
-            self.done = true;
+        if self.header.size == Some(self.done) {
             return Ok(None);
         }
-        let h = src
-            .get(self.p..self.p + BLOCK_HEADER_LEN)
-            .ok_or(Error::Corrupt)?;
-        let (typ, raw, cl) = parse_block_header(h, self.max_raw)?;
-        self.p += BLOCK_HEADER_LEN;
-        let body = src.get(self.p..self.p + cl).ok_or(Error::Corrupt)?;
-        self.p += cl;
-        let crc = if self.checksum {
-            let c = src.get(self.p..self.p + 4).ok_or(Error::Corrupt)?;
+        let h = self.src.get(self.p..).unwrap_or(&[]);
+        if *h.first().ok_or(Error::Corrupt)? == END_MARK && self.header.size.is_none() {
+            self.p += 1;
+            return Ok(None);
+        }
+        let expected = self.header.block(self.done);
+        let ((typ, raw, cl), k) = parse_block_header(h, expected)?;
+        let body = h.get(k..k + cl).ok_or(Error::Corrupt)?;
+        self.p += k + cl;
+        let crc = if self.header.checksum {
+            let c = h.get(k + cl..k + cl + 4).ok_or(Error::Corrupt)?;
             self.p += 4;
             Some(u32::from_le_bytes(c.try_into().unwrap()))
         } else {
             None
         };
+        self.done += raw as u64;
         Ok(Some(BlockRef {
             typ,
             raw,
@@ -543,7 +619,7 @@ impl Coders {
     /// Decodes the coded block `body` of type `typ`, filtered or not.
     fn decode(&mut self, typ: u8, body: &[u8], out: &mut [u8]) -> Result<(), Error> {
         match typ & !FILTERED {
-            BLOCK_LZ => self.lz.decode(out, body),
+            BLOCK_LZ => self.lz.get_or_insert_default().decode(out, body),
             BLOCK_DEEP => {
                 let deep = self.deep.get_or_insert_with(deepdec::Decoder::new);
                 deep.decode(out, body)
@@ -563,7 +639,8 @@ fn decode_block(d: &mut Dec, b: &BlockRef, out: &mut [u8]) -> Result<(), Error> 
         d.coders.decode(b.typ, b.body, out)?;
     } else {
         let at = d.filter.begin(b.body, b.raw)?;
-        d.coders.decode(b.typ, &b.body[at..], d.filter.filtered())?;
+        d.coders
+            .decode(b.typ, &b.body[at..], d.filter.filtered(out))?;
         d.filter.inverse(out)?;
     }
     match b.crc {
@@ -677,8 +754,14 @@ pub fn compress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) {
         c.compress_into(src, dst);
         return;
     }
-    write_header(dst, opt.checksum, block_log, Some(src.len() as u64));
-    let chunks: Vec<&[u8]> = src.chunks(block_size(level, block_log)).collect();
+    let h = Header {
+        checksum: opt.checksum,
+        block_log,
+        size: Some(src.len() as u64),
+    };
+    h.write(dst);
+    let size = block_size(level, block_log);
+    let chunks: Vec<&[u8]> = src.chunks(size).collect();
     let outs: Vec<Mutex<Vec<u8>>> = chunks.iter().map(|_| Mutex::new(Vec::new())).collect();
     parallel(
         chunks.len(),
@@ -686,14 +769,14 @@ pub fn compress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) {
         || Engine::new(level),
         |e, i| {
             let mut out = Vec::with_capacity(chunks[i].len() / 2);
-            write_block(e, chunks[i], &mut out, opt.checksum);
+            let expected = h.block((i * size) as u64);
+            write_block(e, chunks[i], &mut out, opt.checksum, expected);
             *outs[i].lock().unwrap() = out;
         },
     );
     for o in outs {
         dst.extend_from_slice(&o.into_inner().unwrap());
     }
-    dst.push(END_MARK);
 }
 
 /// Decompresses a frame into a new vector, on several threads if `opt`
@@ -851,12 +934,15 @@ mod tests {
             let long = (1u32 << 28) - shortest;
             body.extend([long; 16].iter().flat_map(|n| n.to_le_bytes()));
             let mut frame = Vec::new();
-            write_header(&mut frame, false, 16, Some(1 << 16));
+            let h = Header {
+                checksum: false,
+                block_log: 16,
+                size: Some(1 << 16),
+            };
+            h.write(&mut frame);
             frame.push(typ);
-            frame.extend((1u32 << 16).to_le_bytes());
-            frame.extend((body.len() as u32).to_le_bytes());
+            varint::put(&mut frame, body.len() as u64);
             frame.extend(body);
-            frame.push(END_MARK);
             let mut out = vec![0; 1 << 16];
             let got = Decompressor::new().decompress_to_slice(&frame, &mut out);
             assert_eq!(got, Err(Error::Corrupt));
@@ -883,12 +969,18 @@ mod tests {
 
     #[test]
     fn refuses_lz_bodies_not_smaller_than_their_block() {
-        let mut frame = compress(&b"abcd".repeat(10_000), &Options::level(1));
-        assert_eq!(frame[HEADER_LEN], BLOCK_LZ);
-        let raw = &frame[HEADER_LEN + 1..HEADER_LEN + 5];
-        let raw = u32::from_le_bytes(raw.try_into().unwrap());
-        frame[HEADER_LEN + 5..HEADER_LEN + 9].copy_from_slice(&raw.to_le_bytes());
-        assert_eq!(decompress(&frame, &Options::default()), Err(Error::Corrupt));
+        let frame = compress(&b"abcd".repeat(10_000), &Options::level(1));
+        let (_, at) = Header::parse(&frame).unwrap();
+        let ((typ, raw, cl), k) = parse_block_header(&frame[at..], 40_000).unwrap();
+        assert_eq!((typ, raw), (BLOCK_LZ, 40_000));
+        for (n, fine) in [(cl, true), (raw, false)] {
+            let mut frame = [&frame[..at], &[typ], &frame[at + k..]].concat();
+            let mut len = Vec::new();
+            varint::put(&mut len, n as u64);
+            frame.splice(at + 1..at + 1, len);
+            frame.resize(frame.len() + n - cl, 0);
+            assert_eq!(decompress(&frame, &Options::default()).is_ok(), fine);
+        }
     }
 
     #[test]
@@ -947,6 +1039,34 @@ mod tests {
         }
     }
 
+    /// What small messages take beyond what is in them.
+    #[test]
+    fn small_messages() {
+        let text = br#"{"id":1042,"name":"lamp","price":19.5,"tags":["home","light"],"stock":7}"#;
+        for level in 2..=MAX_LEVEL {
+            let opt = Options {
+                checksum: false,
+                ..Options::level(level)
+            };
+            let pack = |src: &[u8]| {
+                let frame = compress(src, &opt);
+                assert_eq!(decompress(&frame, &opt).unwrap(), src);
+                frame.len()
+            };
+            assert_eq!(pack(b""), 5);
+            assert_eq!(pack(b"x"), 7);
+            if level < 10 {
+                assert!(pack(text) < text.len(), "level {level}");
+                assert!(pack(&text.repeat(3)) < text.len() + 12, "level {level}");
+            }
+        }
+        // Frames of the first format begin with other bytes.
+        assert_eq!(
+            content_size(b"PACT\x02\0\x16\x01\0\0\0\0\0\0\0"),
+            Err(Error::Corrupt)
+        );
+    }
+
     /// The filter needs every block to start as aligned as the first, and no
     /// coder takes more than its limit.
     #[test]
@@ -974,7 +1094,7 @@ mod tests {
                 ..Options::level(level)
             };
             let frame = compress(src, &opt);
-            (frame[HEADER_LEN], frame)
+            (frame[Header::parse(&frame).unwrap().1], frame)
         };
         let filtered = |src: &&[u8]| pack(src, FILTER_FROM).0 & FILTERED != 0;
         let small = all.chunks(1 << 15).find(filtered).unwrap();
@@ -990,7 +1110,7 @@ mod tests {
                 for _ in 0..1 + r.below(3) {
                     // The numbers at the front matter most.
                     let far = if r.below(2) == 0 { 40 } else { bad.len() };
-                    let at = HEADER_LEN + r.below((far - HEADER_LEN) as u32) as usize;
+                    let at = HEAD + r.below((far - HEAD) as u32) as usize;
                     bad[at] = r.next() as u8;
                 }
                 let _ = decompress(&bad, &Options::default());
@@ -1008,10 +1128,11 @@ mod tests {
             ..Options::default()
         };
         let mut frame = compress(&src, &opt);
-        assert_eq!(frame[HEADER_LEN], BLOCK_BWT);
+        let (_, at) = Header::parse(&frame).unwrap();
+        assert_eq!(frame[at], BLOCK_BWT);
         assert!(decompress(&frame, &opt).unwrap() == src);
         for old in [1, 2] {
-            frame[HEADER_LEN] = old;
+            frame[at] = old;
             assert_eq!(decompress(&frame, &opt), Err(Error::Corrupt));
         }
     }
