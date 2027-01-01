@@ -29,7 +29,7 @@ pub(crate) const MAX_LEVEL: u32 = 8;
 #[rustfmt::skip]
 const PLANS: [(Plan, u32); (MAX_LEVEL - MIN_LEVEL + 1) as usize] = [
     (Plan::Fast, 22),
-    (Plan::Double { long: 17, short: 16 }, 22),
+    (Plan::Double { long: 17, short: 15 }, 22),
     (Plan::Lazy { ways: 4, log: 16, lazy: 1 }, 22),
     (Plan::Lazy { ways: 8, log: 17, lazy: 1 }, 23),
     (Plan::Lazy { ways: 16, log: 16, lazy: 1 }, 23),
@@ -276,8 +276,9 @@ impl Parser {
         }
     }
 
-    /// Greedy with two tables: a long match wins, else a short one unless a
-    /// long one starts a byte later.
+    /// Greedy with two tables: a long match wins, then a short one that is not
+    /// too far away for its length. Either gives way to a long match that
+    /// starts a byte later and goes on for longer.
     #[inline(always)]
     fn double(&mut self, out: &mut Sink, long: u32, short: u32) {
         let s = Bytes(out.src);
@@ -315,13 +316,12 @@ impl Parser {
                     let hj = hash::<8>(w, ll);
                     if cl.found() && s.u64(cl.pos()) == v {
                         let cl = cl.pos();
-                        break (i, 8 + s.common(cl + 8, i + 8), i - cl);
-                    }
-                    let cj = tl.get(hj);
-                    if cs.found() && s.u32(cs.pos()) == v as u32 {
-                        let cs = cs.pos();
-                        let ml = 4 + s.common(cs + 4, i + 4);
-                        // `cj` may be `i` itself: it was read after the swap.
+                        let ml = 8 + s.common(cl + 8, i + 8);
+                        // The match a byte later may go further.
+                        let j = i + 1;
+                        let w = s.u64(j);
+                        let hj = hash::<8>(w, ll);
+                        let cj = tl.get(hj);
                         if cj.found() && s.u64(cj.pos()) == w {
                             let cj = cj.pos();
                             let lj = 8 + s.common(cj + 8, j + 8);
@@ -330,7 +330,27 @@ impl Parser {
                                 break (j, lj, j - cj);
                             }
                         }
-                        break (i, ml, i - cs);
+                        break (i, ml, i - cl);
+                    }
+                    let cj = tl.get(hj);
+                    if cs.found() && s.u32(cs.pos()) == v as u32 {
+                        let cs = cs.pos();
+                        let ml = 4 + s.common(cs + 4, i + 4);
+                        // A short match from far away takes more than its
+                        // literals would.
+                        if 4 * ml as u32 > 4 + (i - cs).ilog2() {
+                            // `cj` may be `i` itself: it was read after the
+                            // swap.
+                            if cj.found() && s.u64(cj.pos()) == w {
+                                let cj = cj.pos();
+                                let lj = 8 + s.common(cj + 8, j + 8);
+                                if lj > ml {
+                                    tl.swap(hj, j);
+                                    break (j, lj, j - cj);
+                                }
+                            }
+                            break (i, ml, i - cs);
+                        }
                     }
                     if j >= next_step {
                         step += 1;
