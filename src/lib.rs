@@ -73,10 +73,10 @@ pub const MIN_LEVEL: u32 = 1;
 pub const DEFAULT_LEVEL: u32 = 3;
 /// The strongest level. Levels up to 8 use the fast LZ engine. Level 9 finds
 /// matches too, but predicts what it writes from what came before, which is
-/// smaller and decompresses at about a third of the speed. Level 10 also sorts
-/// each block (Burrows-Wheeler) and codes it with context mixing, and keeps
-/// that if it is smaller. Such blocks decompress more than ten times slower
-/// still.
+/// smaller and decompresses at about a third of the speed. Level 10 does the
+/// same except where sorting the text (Burrows-Wheeler) and coding it with
+/// context mixing makes it smaller. Such blocks decompress more than ten times
+/// slower still.
 pub const MAX_LEVEL: u32 = 10;
 
 const MAGIC: &[u8; 3] = b"PAC";
@@ -144,9 +144,8 @@ pub struct Options {
     pub threads: usize,
     /// Add a CRC-32C to every block.
     pub checksum: bool,
-    /// log2 of the block size, 16 to 26; 0 means the level's own: 4 MiB
-    /// for levels 1 to 4, 8 MiB for 5 and 6, 64 MiB for 9, and 16 MiB for 7, 8
-    /// and 10.
+    /// log2 of the block size, 16 to 26; 0 means the level's own: 4 MiB for
+    /// levels 1 to 4, 8 MiB for 5, 16 MiB for 6 and 7, and 64 MiB for 8 to 10.
     pub block_log: u32,
     /// The most bytes [`decompress`] will produce; 0 means 1 GiB.
     pub max_output: usize,

@@ -292,6 +292,9 @@ impl Decoder {
         let mut p = 0;
         while p < src.len() {
             if src[p] & FLAG_NEAR != 0 {
+                if src[p] & !(FLAG_NEAR | FLAG_SMALL) != 0 {
+                    return Err(Error::Corrupt);
+                }
                 (st.op, p) = neardec::chunk(self.fast_x86, st.out, st.op, src, p)?;
             } else {
                 p = self.chunk(&mut st, src, p)?;

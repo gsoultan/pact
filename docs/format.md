@@ -48,9 +48,9 @@ last sequence, the literals left in the chunk are copied. A match may reach
 back to the start of the block and may overlap what it writes.
 
 ```
-u8       flags: bit 0 literals are deltas, bit 1 offsets are plain u16,
-         bit 2 small chunk, bit 3 long length bytes in a small chunk; other
-         bits must be 0
+u8       flags: bit 0 literals are deltas, bit 1 near chunk, bit 2 small chunk,
+         bit 3 long length bytes in a small chunk, bit 4 split length bytes,
+         bit 5 high offset symbols; other bits must be 0
 varint   literals, at most 2^18
 varint   sequences, at most 2^16; not 0 when there are no literals either
 section  literals
@@ -58,20 +58,61 @@ if sequences > 0:
     varint   new offsets, at most one a sequence
     varint   length bytes, at most two a sequence
     varint   long length bytes, at most eight a sequence
+    if flag bit 4:
+        varint   those of the length bytes that are for literals, at most one a
+                 sequence
     section  commands, one byte a sequence
-    section  length bytes
+    if flag bit 4:
+        section  length bytes for literals
+    section  length bytes, all or the others
     offsets  see below
     bytes    long length bytes
 ```
+
+Near chunks and small ones have another layout, see below. With flag bit 1, no
+other flag but bit 2 may be set.
 
 The encoder ends a chunk after about 256 KiB of raw data; a decoder must not
 rely on that.
 
 A chunk with sequences takes memory to decode: one byte for each symbol of those
-of its sections that are not raw, and 32 or 8 more for literals and length bytes.
+of its sections that are not raw, and 32 or 8 more for literals and for each
+section of length bytes.
 If those are more than 32,768 symbols, the block must go on behind the chunk for
 as many bytes and 64 more. A decoder can then unpack them in the part of its
 output that is still to be written, and needs no large buffers.
+
+### Near chunks
+
+With flag bit 1 nothing is coded, and a chunk has this layout:
+
+```
+u8       flags
+u32      literals
+u24      length bytes, at most 2^24 as the next three
+u24      new offsets
+u24      long length bytes
+u24      sequences; not 0 when there are no literals either
+bytes    literals
+bytes    length bytes
+u16 x n  new offsets, less 1
+bytes    long length bytes
+bytes    commands, one a sequence
+```
+
+With flag bit 2 the five numbers are a varint each, at most 2^24. That is also
+the limit of the number of literals then. The first sequence of a chunk must
+take a new offset. Near chunks neither use nor change the recent offsets of the
+others.
+
+| Bits | Field        | Meaning                                              |
+|------|--------------|------------------------------------------------------|
+| 0-2  | literals     | 0 to 6: the count; 7: 7 plus a length byte           |
+| 3-6  | match length | 0 to 14: the length less 4; 15: 19 plus a length byte |
+| 7    | offset       | 0: that of the sequence before; 1: the next new offset |
+
+Length bytes work as described [below](#commands-and-lengths). All parts must
+be used up exactly.
 
 ### Small chunks
 
@@ -82,10 +123,10 @@ u8       flags
 varint   literals, at most 2^18
 varint   sequences
 u8       modes: bits 0-1 literals, 2-3 commands, 4-5 length bytes, 6-7 offset
-         symbols (0 if offsets are plain)
-bytes    literals, then commands, then length bytes: sections without modes
-offsets  the same: plain, or a section of symbols without its mode, then the
-         extra bits
+         symbols
+bytes    literals, commands, length bytes and offset symbols: sections without
+         their modes
+bytes    extra bits of the offsets
 if flag bit 3:
     varint   long length bytes, at most eight a sequence
     bytes    long length bytes
@@ -94,7 +135,7 @@ if flag bit 3:
 The modes are those of sections, except that 3 here stands for mode 4. How many
 length bytes and new offsets there are follows from the commands, and how many
 bytes of extra bits from the offset symbols. Flag bit 3 must be 0 in other
-chunks.
+chunks, and flag bit 4 in small ones.
 
 ### Commands and lengths
 
@@ -108,8 +149,8 @@ The offset a sequence uses moves to the front of the recent list and the ones
 that were ahead of it move back by one; a new offset pushes the third out. The
 list starts as 1, 4, 8 in each block and carries over from chunk to chunk.
 
-A sequence takes its literal length byte first, then its match length byte. A
-length byte below 224 is the value. A larger one takes more bytes, little
+A sequence takes its literal length byte first, then its match length byte, from
+the same section or, with flag bit 4, each from its own. A length byte below 224 is the value. A larger one takes more bytes, little
 endian, from the long length bytes:
 
 | Length byte `b` | Long bytes `x` | Value                              |
@@ -121,13 +162,12 @@ endian, from the long length bytes:
 
 ### Offsets
 
-With flag bit 1 set, each new offset is a u16.
-
-Otherwise the offsets are a section of symbols, one a new offset, then a varint
+The new offsets are a section of symbols, one a new offset, then a varint
 `n` and `n` bytes of extra bits. An offset is sent as `v = off + 7`. With `t`
 the position of the top bit of `v`, the symbol is `(t - 3) * 8 + (v & 7)`, and
 the `t - 3` bits of `v` between its top bit and its low three bits are the
-extra bits. Symbols above 191 are not valid. The extra bits are packed LSB
+extra bits. With flag bit 5, the symbol is `(t - 3) * 8` plus the three bits below
+the top one, and the `t - 3` bits below those are the extra bits. Symbols above 191 are not valid. The extra bits are packed LSB
 first, from the first byte on, and must need exactly `n` bytes.
 
 An offset of 0, or one that reaches before the block, is not valid. The
@@ -153,10 +193,12 @@ A section holds a known number of bytes `n`, called symbols here.
 | 2    | code lengths, then streams                                        |
 | 3    | streams, coded with the code of the last mode 2 section of the same kind in this block |
 | 4    | streams, coded with the fixed code of the kind; not in a deep body |
+| 5    | a map, the lengths of up to four codes, then streams coded with those |
 
 The mode is one byte. The kinds are literals, commands, length bytes and offset
-symbols, and in a deep body the shares count as literals. Modes 2 and 3 need at
-least 32 symbols, mode 4 at least 8, and mode 3 needs an earlier mode 2
+symbols, and length bytes for literals where those have a section of their own.
+In a deep body the shares count as literals. Modes 2 and 3 need at
+least 32 symbols, mode 4 at least 8, mode 5 at least 1024, and mode 3 needs an earlier mode 2
 section. A section of 0
 symbols still has its mode byte, and in mode 1 the byte after it.
 
@@ -177,6 +219,12 @@ code. Codes are canonical, with the longer codes at the low values: sort the
 symbols by length, longest first, ties by symbol value, and give each the next
 free value, counted in units of its own length.
 
+**Codes by the symbol before.** In mode 5 the code of a symbol depends on the one
+before it in the same stream, or 0 for the first of a stream. The map is a u16
+with two bits for each value of the top three bits of that symbol, lowest first:
+the number of the code. After it come the code lengths of codes 0 up to the
+highest number in the map. Mode 3 does not refer to these.
+
 **Code lengths.** One byte `max`, the highest symbol present, one byte with the
 number of bytes that follow, then a forward bit stream, LSB first. It starts
 with 14 lengths of 3 bits for a small code of up to 7 bits, built the same way
@@ -186,7 +234,7 @@ lengths of symbols 0 to `max` in that code: 0 to 11 are a length, 12 means 2 to
 They must end exactly at `max`.
 
 **Fixed codes.** There is one for each of the kinds literals, commands, length
-bytes and offset symbols. Their code lengths are in `src/fixed.rs`.
+bytes and offset symbols, but none for length bytes of literals. Their code lengths are in `src/fixed.rs`.
 
 ## deep body
 
