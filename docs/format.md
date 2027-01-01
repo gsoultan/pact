@@ -123,7 +123,8 @@ A section holds a known number of bytes `n`, called symbols here.
 
 The mode is one byte. The kinds are literals, commands, length bytes and offset
 symbols, and in a deep body the shares count as literals. Modes 2 and 3 need at
-least 32 symbols, and mode 3 needs an earlier mode 2 section.
+least 32 symbols, and mode 3 needs an earlier mode 2 section. A section of 0
+symbols still has its mode byte, and in mode 1 the byte after it.
 
 **Streams.** There are `s = 8` streams when `n` is 1024 or more, and otherwise
 2. First come the lengths of all but the last stream, a u16 each, then the
@@ -223,10 +224,10 @@ the first row changes by `(t[i] - q[i]) >> 5`, and each of the second by
 The low halves of literals have rows without the `i`: they learn from
 `t[i] = 32752` for `i > h` and 0 for the others. How much the two count depends
 on a weight `k` from 0 to 31: with `w = floor(k * 65535 / 31)`, `f[i]` is
-`(a[i] * w >> 16) + (b[i] * (65535 - w) >> 16) + i`. There are 32 weights, one
-for each high half of a literal, and 16 later ones for the first literal of a
-run. All are 16 at the start of a block, and stay as they are until a chunk
-brings new ones.
+`(a[i] * w >> 16) + (b[i] * (65535 - w) >> 16) + i`. There are 32 weights:
+number `high` is for literals that are not the first of their run, and number
+`16 + high` for those that are. All are 16 at the start of a block, and stay as
+they are until a chunk brings new ones.
 
 ### Starts
 
@@ -474,7 +475,8 @@ byte follows in maps 2, 5 and 6, and an imm8, too, in map 3. In other maps, the
 instruction ends before the opcode.
 
 66 right before an opcode that has an imm32 belongs to that instruction and
-makes the immediate one of 16 bits, which stays.
+makes the immediate one of 16 bits, which stays. Before any other opcode, which
+includes F7 without an immediate, it is an instruction of one byte.
 
 ModRM is followed by a SIB byte if mod is not 3 and r/m is 4, then by a
 displacement: 8 bits if mod is 1, which stay, or 32 bits if mod is 2, if mod is
@@ -521,5 +523,8 @@ All places count from the start of the first entry.
 | 12    | 4 if an address follows, in entries with a size above 16 | stays |
 | 13-16 | in that case, the way from here to the function's exception table | the way to it from the last such table |
 
-`t` is 1 more than the way from the last shared entry to here. So most entries
-have the same number there, and 0 still means the same.
+`t` is 1 more than the way to here from the entry that the last changed entry
+pointed to with its `b`, or from the start of the first entry if none came
+before. That entry may be in front of the run, so its place may be below 0. An
+entry that did not change has no part in this. Most entries have the same
+number there as the one before, and 0 still means the same.
