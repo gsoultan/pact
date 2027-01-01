@@ -904,9 +904,13 @@ impl Path {
             let far = self.far.as_mut_ptr().add(to * WAYS);
             far.add(place as usize).write([len as u32, off]);
             let mut step = Match::new(0, place).0 as i32;
+            // Ways after the new one move on even if two cost the same: another
+            // than the last would go otherwise, whose place may not be free.
+            let mut placed = false;
             for w in 0..W {
                 let (k, m) = (keys.add(w * LIST), steps.add(w * LIST));
-                if k.read() > key {
+                placed |= k.read() > key;
+                if placed {
                     (key, step) = (k.replace(key), m.replace(step));
                 }
             }
@@ -1487,6 +1491,45 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many ways cost the same, each one that stays must keep its own
+    /// length and offset.
+    #[test]
+    fn long_matches_keep_their_places() {
+        let mut path = Parser::new().path;
+        let to = 1000;
+        let mut x = 1u32;
+        for _ in 0..1000 {
+            for w in 0..WAYS {
+                path.slots[w * LIST + to] = NONE;
+            }
+            let mut offered = Vec::new();
+            for off in 1..20 {
+                x = x.wrapping_mul(0x9E37_79B1).wrapping_add(0x7F4A_7C15);
+                let (key, len) = ((x >> 30) as i32 - 10, LONGEST as u32 + 1 + (x >> 20 & 63));
+                path.far::<WAYS>(to - len as usize, key, len as usize, off);
+                offered.push((key, [len, off]));
+
+                let ways: Vec<_> = (0..WAYS)
+                    .map(|w| (path.slots[w * LIST + to], w))
+                    .filter(|&(key, _)| key != NONE)
+                    .map(|(key, w)| {
+                        let m = Match(path.slots[(WAYS + w) * LIST + to] as u32);
+                        assert_eq!(m.len(), 0);
+                        (key, path.far[to * WAYS + m.off() as usize])
+                    })
+                    .collect();
+                // The best of them, each once.
+                let mut keys: Vec<_> = offered.iter().map(|o| o.0).collect();
+                keys.sort_unstable();
+                keys.truncate(WAYS);
+                assert!(ways.iter().map(|w| w.0).eq(keys));
+                for (i, way) in ways.iter().enumerate() {
+                    assert!(offered.contains(way) && !ways[..i].contains(way));
+                }
+            }
+        }
+    }
 
     /// Rows worked out long ago must not look fresh when the number of their
     /// round comes again.

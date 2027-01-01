@@ -501,6 +501,9 @@ impl Optimal {
         let &Part { s, from, to, reps } = part;
         let n = to - from;
         let text = Bytes(s);
+        // Matches are cut at the end of the chunk. Looking past it would take
+        // time in proportion to the block for each.
+        let in_chunk = Bytes(&s[..to]);
         let (path, p) = (&mut self.path, &self.prices);
         assert!(path.cost.len() >= n + LENS + 2 * STEP && self.ends.len() >= n);
         assert!(path.last.len() == path.cost.len() && path.state.len() == path.cost.len());
@@ -556,7 +559,7 @@ impl Optimal {
                 if at < o || unsafe { text.u32(at) ^ text.u32(at - o) } << 8 != 0 {
                     continue;
                 }
-                let len = text.common(at - o, at).min(n - i);
+                let len = in_chunk.common(at - o, at);
                 let row = &rows[kind];
                 let short = len.min(MAX_LEN as usize);
                 // SAFETY: the path has room for all lengths past the chunk.
@@ -606,7 +609,7 @@ impl Optimal {
                             && (best < 8
                                 || unsafe { text.u64(far - 7) == text.u64(far - 7 - off) });
                         if better {
-                            let len = text.common(at - off, at).min(n - i);
+                            let len = in_chunk.common(at - off, at);
                             if len > best {
                                 best = len;
                                 let c = cost

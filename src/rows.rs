@@ -253,7 +253,8 @@ impl Rows {
                 }
                 let mut at = i;
                 let mut j = i;
-                while j < at + lazy {
+                // Each that is better may lead to one more, up to the last.
+                while j < at + lazy && j < limit + lazy {
                     j += 1;
                     let later = f.find(j, reps, best.score + LATER);
                     if later.len > 0 {
@@ -273,6 +274,50 @@ impl Rows {
                     let len = 4 + s.common(i + 4 - r, i + 4);
                     out.seq_second(i, len);
                     i += len;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testrng::Rng;
+    use crate::{Options, compress, decompress};
+
+    /// Each match at the end of a block gives way to a better one a little
+    /// later. However many do, none may be looked for where there is no more
+    /// room to compare, or end in the block after.
+    #[test]
+    fn better_matches_stop_before_the_end() {
+        const BLOCK: usize = 1 << 16;
+        let lens = [
+            5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32,
+        ];
+        let mut r = Rng::new(3);
+        for left in 60..72 {
+            // The last bytes of the block and one more, all of which but the
+            // first few occur before, in pieces that get longer and nearer.
+            let end: Vec<u8> = (0..left + 1).map(|_| 1 + r.below(255) as u8).collect();
+            let mut src = vec![0; BLOCK - left];
+            let mut to = src.len() - 1;
+            for (k, len) in lens.into_iter().enumerate().rev() {
+                let piece = &end[2 * k..(2 * k + len).min(left + 1)];
+                let from = (to - piece.len()).min(src.len() + 2 * k - (1 << 15 >> k.min(8)) - 40);
+                src[from..from + piece.len()].copy_from_slice(piece);
+                to = from - 1;
+            }
+            src.extend(&end);
+            for level in 4..=7 {
+                let opt = Options {
+                    level,
+                    block_log: 16,
+                    threads: 1,
+                    ..Options::default()
+                };
+                for src in [&src[..], &src[..BLOCK]] {
+                    let frame = compress(src, &opt);
+                    assert!(decompress(&frame, &opt).as_deref() == Ok(src));
                 }
             }
         }
