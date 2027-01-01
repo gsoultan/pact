@@ -72,7 +72,7 @@ impl Finder {
     /// are left out.
     pub(crate) fn start(&mut self, s: &[u8], min: u32) {
         let n = s.len();
-        debug_assert!(n <= 1 << POS_BITS);
+        assert!(n <= 1 << POS_BITS);
         self.next = 0;
         self.end = n;
         self.hints = [0; RING];

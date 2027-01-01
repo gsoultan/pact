@@ -1,8 +1,9 @@
 //! Proves that warmed-up contexts do not allocate, in either direction, at
-//! any level. Levels 8 and up sort suffixes, which takes working memory that
-//! depends on the data: those compressors are warm once they have seen the
-//! like of it. All others are warm after one block of the full size. The counting allocator is per process, so this has its own
-//! test binary with a single test.
+//! any level. From level 8 on, sorting suffixes takes working memory that
+//! depends on the data, and from level 9 on so do programs: those compressors
+//! are warm once they have seen the like of it. All others are warm after one
+//! block of the full size. The counting allocator is per process, so this has
+//! its own test binary with a single test.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -66,6 +67,28 @@ fn sample(seed: u32) -> Vec<u8> {
     s
 }
 
+/// Short messages that shrink by a few bytes, or just not.
+fn scraps() -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    for n in [40, 300, 1000, 1500, 4000, 9000, 40_000] {
+        for same in [0, 4, 8, 14, 20, 60] {
+            let mut s = noise(n as u32 + same, n);
+            let same = (same as usize).min(n / 2);
+            s.copy_within(..same, n - same);
+            all.push(s.iter().map(|b| b % 250).collect());
+            all.push(s);
+        }
+    }
+    all
+}
+
+/// A part of this program.
+fn program(n: usize) -> Vec<u8> {
+    let mut s = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    s.truncate(n);
+    s
+}
+
 #[test]
 fn warm_contexts_do_not_allocate() {
     let warm = sample(1);
@@ -75,25 +98,25 @@ fn warm_contexts_do_not_allocate() {
         noise(9, 300_000),
         vec![0; 100_000],
         b"tiny".to_vec(),
+        program(warm.len()),
     ];
     for s in &mut inputs {
         s.truncate(warm.len());
     }
-    let mut frame = Vec::with_capacity(pact::compress_bound(warm.len()));
+    let first = [warm.clone(), program(warm.len())];
+    inputs.extend(scraps());
     let mut out = vec![0u8; warm.len()];
     for level in pact::MIN_LEVEL..=pact::MAX_LEVEL {
         let mut c = pact::Compressor::new(level);
         let mut d = pact::Decompressor::new();
         let more = if level < 8 { &[] } else { &inputs[..] };
-        for s in std::iter::once(&warm).chain(more) {
-            frame.clear();
+        for s in first.iter().chain(more).chain(&first) {
+            let mut frame = Vec::with_capacity(pact::compress_bound(s.len()));
             c.compress_into(s, &mut frame);
+            d.decompress_to_slice(&frame, &mut out).unwrap();
         }
-        frame.clear();
-        c.compress_into(&warm, &mut frame);
-        d.decompress_to_slice(&frame, &mut out).unwrap();
         for (i, s) in inputs.iter().enumerate() {
-            frame.clear();
+            let mut frame = Vec::with_capacity(pact::compress_bound(s.len()));
             let before = CALLS.load(Relaxed);
             c.compress_into(s, &mut frame);
             let packed = CALLS.load(Relaxed);

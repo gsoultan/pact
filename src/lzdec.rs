@@ -6,7 +6,7 @@ use crate::lz::*;
 use crate::varint;
 
 /// Bytes past the end of a buffer that short copies may read or write.
-const SLACK: usize = 32;
+pub(crate) const SLACK: usize = 32;
 
 /// Expands blocks. Keep one per thread to reuse its buffers.
 pub(crate) struct Decoder {
@@ -34,50 +34,59 @@ impl Default for Decoder {
 }
 
 /// Everything one chunk's sequences are made from.
-struct Chunk<'a> {
-    cmds: &'a [u8],
+pub(crate) struct Chunk<'a> {
+    pub(crate) cmds: &'a [u8],
     /// Length bytes, with at least `2 * cmds.len() + 2` readable.
-    lens: &'a [u8],
-    n_lens: usize,
+    pub(crate) lens: &'a [u8],
+    pub(crate) n_lens: usize,
     /// New offsets, with at least `cmds.len() + 1` readable.
-    offs: &'a [u32],
-    n_offs: usize,
-    longs: &'a [u8],
+    pub(crate) offs: &'a [u32],
+    pub(crate) n_offs: usize,
+    pub(crate) longs: &'a [u8],
     /// Literals, with [`SLACK`] more bytes readable for short copies.
-    lits: &'a [u8],
-    n_lits: usize,
+    pub(crate) lits: &'a [u8],
+    pub(crate) n_lits: usize,
 }
 
 /// Sequences unpacked at a time.
-const BATCH: usize = 256;
+pub(crate) const BATCH: usize = 256;
 /// Stands for a length that is in `Batch::big` instead.
-const BIG: u8 = 255;
+pub(crate) const BIG: u8 = 255;
 
 /// Unpacked sequences. Unpacking has no hard branches and copying has nothing
 /// but branches, so splitting them keeps the processor busy in both.
-struct Batch {
+pub(crate) struct Batch {
     /// Literal count and match length.
-    len: [[u8; 2]; BATCH],
-    off: [u32; BATCH],
+    pub(crate) len: [[u8; 2]; BATCH],
+    pub(crate) off: [u32; BATCH],
     /// Lengths that do not fit a byte, in order.
-    big: [u32; 2 * BATCH],
+    pub(crate) big: [u32; 2 * BATCH],
 }
 
 /// Totals and extremes of a batch.
-struct Sums {
+pub(crate) struct Sums {
     /// How many lengths are [`BIG`]. They count as that in the totals.
-    big: usize,
-    lits: usize,
+    pub(crate) big: usize,
+    pub(crate) lits: usize,
     /// Literals and matches.
-    total: usize,
-    nearest: u32,
-    farthest: u32,
+    pub(crate) total: usize,
+    pub(crate) nearest: u32,
+    pub(crate) farthest: u32,
 }
 
 impl Batch {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Batch {
+            len: [[0; 2]; BATCH],
+            off: [0; BATCH],
+            big: [0; 2 * BATCH],
+        }
+    }
+
     /// Sums up the first `n` sequences.
     #[inline(always)]
-    fn sums(&self, n: usize) -> Sums {
+    pub(crate) fn sums(&self, n: usize) -> Sums {
         let (mut lits, mut matches, mut big) = (0u32, 0u32, 0u32);
         for &[l, m] in &self.len[..n] {
             lits += l as u32;
@@ -100,11 +109,11 @@ impl Batch {
 }
 
 /// Where unpacking a chunk has got to.
-struct Cursor<'a> {
-    lens_at: usize,
-    offs_at: usize,
-    longs: &'a [u8],
-    reps: [u32; 3],
+pub(crate) struct Cursor<'a> {
+    pub(crate) lens_at: usize,
+    pub(crate) offs_at: usize,
+    pub(crate) longs: &'a [u8],
+    pub(crate) reps: [u32; 3],
 }
 
 /// Where decoding a block has got to.
@@ -171,18 +180,7 @@ impl Decoder {
             st.last_literals(raw.unwrap_or(&self.lits[..n_lits]), delta)?;
             return Ok(p);
         }
-        // Raw literals are used in place, unless the input ends so soon after
-        // them that short copies could read past it.
-        let lits = match raw {
-            None => &self.lits[..],
-            Some(raw) => match src.get(p - n_lits..p + SLACK) {
-                Some(lits) => lits,
-                None => {
-                    self.lits[..n_lits].copy_from_slice(raw);
-                    &self.lits
-                }
-            },
-        };
+        let lits = with_slack(raw, &mut self.lits, src, p);
 
         let n_offs = number(&mut p, n_seqs)?;
         let n_lens = number(&mut p, 2 * n_seqs)?;
@@ -202,13 +200,8 @@ impl Decoder {
             if n > src.len() - p {
                 return Err(Error::Corrupt);
             }
-            let (offs, src) = (&mut self.offs[..n_offs], &src[p..]);
-            match self.fast_x86 {
-                // SAFETY: `fast_x86` is set only on CPUs with these features.
-                #[cfg(target_arch = "x86_64")]
-                true => unsafe { read_offsets_x86(offs, syms, src, n) },
-                _ => read_offsets(offs, syms, src, n),
-            }?;
+            let offs = &mut self.offs[..n_offs];
+            offsets(self.fast_x86, offs, syms, &src[p..], n)?;
             p += n;
         }
         let longs = src.get(p..p + n_longs).ok_or(Error::Corrupt)?;
@@ -239,8 +232,41 @@ impl Decoder {
     }
 }
 
+/// The literals of a chunk with [`SLACK`] more bytes that short copies may
+/// read: `raw`, which ends at `src[p]`, or else those in `own`. Raw ones are
+/// used in place, unless the input ends too soon after them.
+pub(crate) fn with_slack<'a>(
+    raw: Option<&[u8]>,
+    own: &'a mut [u8],
+    src: &'a [u8],
+    p: usize,
+) -> &'a [u8] {
+    if let Some(raw) = raw {
+        if let Some(lits) = src.get(p - raw.len()..p + SLACK) {
+            return lits;
+        }
+        own[..raw.len()].copy_from_slice(raw);
+    }
+    own
+}
+
 /// Joins offset symbols with their extra bits, LSB-first in the first `n`
 /// bytes of `src`.
+pub(crate) fn offsets(
+    fast_x86: bool,
+    offs: &mut [u32],
+    syms: &[u8],
+    src: &[u8],
+    n: usize,
+) -> Result<(), Error> {
+    match fast_x86 {
+        // SAFETY: `fast_x86` is set only on CPUs with these features.
+        #[cfg(target_arch = "x86_64")]
+        true => unsafe { read_offsets_x86(offs, syms, src, n) },
+        _ => read_offsets(offs, syms, src, n),
+    }
+}
+
 #[inline(always)]
 fn read_offsets(offs: &mut [u32], syms: &[u8], src: &[u8], n: usize) -> Result<(), Error> {
     let mut at = 0usize;
@@ -335,17 +361,21 @@ impl State<'_> {
         } else {
             self.out[self.op..mid].copy_from_slice(lits);
         }
-        // What is there from `from` on repeats, so each copy can take all of it
-        // and doubles it. A run may go on for the whole block.
-        let from = mid - off;
-        let mut at = mid;
-        while at < end {
-            let n = (at - from).min(end - at);
-            self.out.copy_within(from..from + n, at);
-            at += n;
-        }
+        repeat(self.out, mid, end, off);
         self.op = end;
         Ok(())
+    }
+}
+
+/// Fills `out[at..end]` with what is `off` bytes back.
+pub(crate) fn repeat(out: &mut [u8], mut at: usize, end: usize, off: usize) {
+    // What is there from `from` on repeats, so each copy can take all of it
+    // and doubles it. A run may go on for the whole block.
+    let from = at - off;
+    while at < end {
+        let n = (at - from).min(end - at);
+        out.copy_within(from..from + n, at);
+        at += n;
     }
 }
 
@@ -358,9 +388,15 @@ fn copy_delta(out: &mut [u8], op: usize, off: usize, lits: &[u8]) {
 }
 
 /// The parts of the decoder that have a version for newer CPUs.
-trait Kernel {
-    /// Unpacks `cmds`, at most [`BATCH`], into `b`.
-    fn unpack(cmds: &[u8], c: &Chunk, at: &mut Cursor, b: &mut Batch) -> Result<(), Error>;
+pub(crate) trait Kernel {
+    /// Unpacks `cmds`, at most [`BATCH`], into `b`. `MIN` is the shortest
+    /// match there is.
+    fn unpack<const MIN: u32>(
+        cmds: &[u8],
+        c: &Chunk,
+        at: &mut Cursor,
+        b: &mut Batch,
+    ) -> Result<(), Error>;
 
     /// Repeats the `off`-byte pattern before `dst`, for `off` below 16, until
     /// `n` bytes are written; up to 15 more may be.
@@ -394,7 +430,7 @@ fn unpack_long(
 
 /// Unpacks sequences `from..` of a batch one at a time.
 #[inline(always)]
-fn unpack_from(
+fn unpack_from<const MIN: u32>(
     cmds: &[u8],
     from: usize,
     c: &Chunk,
@@ -408,13 +444,14 @@ fn unpack_from(
         at.lens_at += (t >> 32) as usize & 1;
         let y = c.lens[at.lens_at] & (t >> 24) as u8;
         at.lens_at += (t >> 40) as usize & 1;
-        b.len[i] = [(t as u8).wrapping_add(x), ((t >> 8) as u8).wrapping_add(y)];
+        let ml = (t >> 8) as u8 + MIN as u8;
+        b.len[i] = [(t as u8).wrapping_add(x), ml.wrapping_add(y)];
         if x as u32 >= LONG {
             unpack_long(x as u32, LL_MORE, &mut at.longs, &mut b.big, n_big)?;
             b.len[i][0] = BIG;
         }
         if y as u32 >= LONG {
-            let base = ML_MORE + MIN_MATCH as u32;
+            let base = ML_MORE + MIN;
             unpack_long(y as u32, base, &mut at.longs, &mut b.big, n_big)?;
             b.len[i][1] = BIG;
         }
@@ -432,11 +469,16 @@ fn unpack_from(
     Ok(())
 }
 
-struct Plain;
+pub(crate) struct Plain;
 
 impl Kernel for Plain {
-    fn unpack(cmds: &[u8], c: &Chunk, at: &mut Cursor, b: &mut Batch) -> Result<(), Error> {
-        unpack_from(cmds, 0, c, at, b, &mut 0)
+    fn unpack<const MIN: u32>(
+        cmds: &[u8],
+        c: &Chunk,
+        at: &mut Cursor,
+        b: &mut Batch,
+    ) -> Result<(), Error> {
+        unpack_from::<MIN>(cmds, 0, c, at, b, &mut 0)
     }
 
     #[inline(always)]
@@ -451,12 +493,12 @@ impl Kernel for Plain {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod x86 {
+pub(crate) mod x86 {
     use super::*;
     use std::arch::x86_64::*;
 
     /// Kernel for x86-64-v3. Its methods are only for code compiled for that.
-    pub(super) struct V3;
+    pub(crate) struct V3;
 
     /// Byte shuffles that repeat the first `off` bytes, and how far to step to
     /// keep the pattern in phase.
@@ -513,7 +555,12 @@ mod x86 {
         /// the places that take one, and one table lookup and shuffle update
         /// the recent offsets.
         #[inline(always)]
-        fn unpack(cmds: &[u8], c: &Chunk, at: &mut Cursor, b: &mut Batch) -> Result<(), Error> {
+        fn unpack<const MIN: u32>(
+            cmds: &[u8],
+            c: &Chunk,
+            at: &mut Cursor,
+            b: &mut Batch,
+        ) -> Result<(), Error> {
             /// Multiplies a 16-bit pattern into all four lanes.
             const LANES: u64 = 0x0001_0001_0001_0001;
             const LOW3: i32 = 0b111;
@@ -528,7 +575,7 @@ mod x86 {
             // The vector code looks three offsets back: get past the start.
             while i < n && at.offs_at < 3 {
                 let to = (i + 1).min(n);
-                unpack_from(&cmds[..to], i, c, at, b, &mut n_big)?;
+                unpack_from::<MIN>(&cmds[..to], i, c, at, b, &mut n_big)?;
                 i = to;
             }
             // SAFETY: only used in code compiled for x86-64-v3. `i + 4 <= n`
@@ -554,7 +601,7 @@ mod x86 {
                     at.lens_at += more.count_ones() as usize;
                     let long = x & x << 1 & x << 2 & (0x8080 * LANES);
                     x &= !((long >> 7) * 255);
-                    let mut len = len + 0x0300 * LANES + x;
+                    let mut len = len + ((MIN as u64) << 8) * LANES + x;
                     if long != 0 {
                         // The bytes were consumed in this order.
                         let start = at.lens_at - more.count_ones() as usize;
@@ -562,11 +609,7 @@ mod x86 {
                         while left != 0 {
                             let j = left.trailing_zeros() / 8;
                             let nth = (more & ((1 << (8 * j)) - 1)).count_ones() as usize;
-                            let base = if j & 1 == 0 {
-                                LL_MORE
-                            } else {
-                                ML_MORE + MIN_MATCH as u32
-                            };
+                            let base = if j & 1 == 0 { LL_MORE } else { ML_MORE + MIN };
                             let byte = c.lens[start + nth] as u32;
                             unpack_long(byte, base, &mut at.longs, &mut b.big, &mut n_big)?;
                             len |= (BIG as u64) << (8 * j);
@@ -593,7 +636,7 @@ mod x86 {
                     _mm_extract_epi32::<2>(r) as u32,
                 ];
             }
-            unpack_from(cmds, i, c, at, b, &mut n_big)
+            unpack_from::<MIN>(cmds, i, c, at, b, &mut n_big)
         }
 
         #[inline(always)]
@@ -629,7 +672,7 @@ unsafe fn run_x86<const DELTA: bool>(st: &mut State, c: &Chunk) -> Result<usize,
 /// # Safety
 /// Both ranges must be valid.
 #[inline(always)]
-unsafe fn copy16(from: *const u8, to: *mut u8) {
+pub(crate) unsafe fn copy16(from: *const u8, to: *mut u8) {
     // SAFETY: the caller vouches for both; a u128 is read whole, then
     // written, so overlap is fine.
     unsafe {
@@ -656,14 +699,68 @@ unsafe fn add16(from: *const u8, base: *const u8, to: *mut u8) {
     }
 }
 
+/// Writes `n` delta literals to `to`, against the bytes `off` back. Up to 15
+/// more may be read and written, and at least 16 are.
+///
+/// # Safety
+/// `from` must be valid for `n + 15` bytes and `to` for as many, with `off`
+/// before it.
+#[inline(always)]
+pub(crate) unsafe fn copy_deltas(from: *const u8, to: *mut u8, n: usize, off: usize) {
+    // SAFETY: the caller vouches for the ranges.
+    unsafe {
+        let back = to.sub(off);
+        if off >= 16 {
+            let mut i = 0;
+            loop {
+                add16(from.add(i), back.add(i), to.add(i));
+                i += 16;
+                if i >= n {
+                    break;
+                }
+            }
+        } else {
+            for i in 0..n {
+                *to.add(i) = (*from.add(i)).wrapping_add(*back.add(i));
+            }
+        }
+    }
+}
+
+/// Copies `n` bytes to `to` from `off` back. Up to 31 more may be written, and
+/// at least 32 are if `off` is 16 or more.
+///
+/// # Safety
+/// `to - off` to `to + n + 31` must be valid and `off` not 0.
+#[inline(always)]
+pub(crate) unsafe fn copy_match<K: Kernel>(to: *mut u8, off: usize, n: usize) {
+    // SAFETY: the caller vouches for the range.
+    unsafe {
+        if off >= 16 {
+            let from = to.sub(off).cast_const();
+            copy16(from, to);
+            copy16(from.add(16), to.add(16));
+            if n > 32 {
+                let mut i = 32;
+                loop {
+                    copy16(from.add(i), to.add(i));
+                    copy16(from.add(i + 16), to.add(i + 16));
+                    i += 32;
+                    if i >= n {
+                        break;
+                    }
+                }
+            }
+        } else {
+            K::repeat(to, off, n);
+        }
+    }
+}
+
 /// Runs a chunk's sequences and returns how many literals they used.
 #[inline(always)]
 fn run<K: Kernel, const DELTA: bool>(st: &mut State, c: &Chunk) -> Result<usize, Error> {
-    let mut b = Batch {
-        len: [[0; 2]; BATCH],
-        off: [0; BATCH],
-        big: [0; 2 * BATCH],
-    };
+    let mut b = Batch::new();
     let mut at = Cursor {
         lens_at: 0,
         offs_at: 0,
@@ -673,7 +770,7 @@ fn run<K: Kernel, const DELTA: bool>(st: &mut State, c: &Chunk) -> Result<usize,
     let mut lp = 0;
     for cmds in c.cmds.chunks(BATCH) {
         let last = at.reps[0] as usize;
-        K::unpack(cmds, c, &mut at, &mut b)?;
+        K::unpack::<{ MIN_MATCH as u32 }>(cmds, c, &mut at, &mut b)?;
         // Checking a whole batch at once costs next to nothing, and nearly
         // all of them pass.
         let n = cmds.len();
@@ -755,21 +852,7 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
             let from = lits.add(lp);
             let to = base.add(op);
             if DELTA {
-                let back = to.sub(last);
-                if last >= 16 {
-                    let mut i = 0;
-                    loop {
-                        add16(from.add(i), back.add(i), to.add(i));
-                        i += 16;
-                        if i >= ll {
-                            break;
-                        }
-                    }
-                } else {
-                    for i in 0..ll {
-                        *to.add(i) = (*from.add(i)).wrapping_add(*back.add(i));
-                    }
-                }
+                copy_deltas(from, to, ll, last);
             } else {
                 // More than 16 are common enough to be hard to foresee.
                 copy32(from, to);
@@ -784,25 +867,7 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
                     }
                 }
             }
-            let to = base.add(mid);
-            if off >= 16 {
-                let from = to.sub(off).cast_const();
-                copy16(from, to);
-                copy16(from.add(16), to.add(16));
-                if ml > 32 {
-                    let mut i = 32;
-                    loop {
-                        copy16(from.add(i), to.add(i));
-                        copy16(from.add(i + 16), to.add(i + 16));
-                        i += 32;
-                        if i >= ml {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                K::repeat(to, off, ml);
-            }
+            copy_match::<K>(base.add(mid), off, ml);
         }
         op = end;
         lp += ll;

@@ -337,8 +337,8 @@ mod tests {
         /// coded size.
         fn check(&mut self, src: &[u8], what: &str) -> usize {
             let (mut a, mut b) = (Vec::new(), Vec::new());
-            let shrank = self.0.encode(&mut a, src);
-            assert_eq!(self.1.encode(&mut b, src), shrank, "{what}");
+            let shrank = self.0.encode(&mut a, src, src.len());
+            assert_eq!(self.1.encode(&mut b, src, src.len()), shrank, "{what}");
             assert!(a == b, "{what}");
             if !shrank {
                 return src.len();

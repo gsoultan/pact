@@ -34,13 +34,14 @@ impl Encoder {
     }
 
     /// Appends the coded block for `src` to `dst`. Returns false, leaving
-    /// `dst` as it was, if the block does not shrink.
-    pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+    /// `dst` as it was, if the block would take `max` bytes or more. Asks for
+    /// room for no more than that.
+    pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {
         match self.fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
-            true => unsafe { self.encode_x86(dst, src) },
-            _ => self.encode_any(dst, src),
+            true => unsafe { self.encode_x86(dst, src, max) },
+            _ => self.encode_any(dst, src, max),
         }
     }
 
@@ -50,14 +51,14 @@ impl Encoder {
     /// The CPU must have AVX2, BMI1, BMI2 and LZCNT.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-    unsafe fn encode_x86(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
-        self.encode_any(dst, src)
+    unsafe fn encode_x86(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {
+        self.encode_any(dst, src, max)
     }
 
     #[inline(always)]
-    fn encode_any(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+    fn encode_any(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {
         let start = dst.len();
-        self.chunks.begin();
+        self.chunks.begin(start + max);
         let mut out = Sink {
             c: &mut self.chunks,
             src,
@@ -65,7 +66,7 @@ impl Encoder {
         };
         self.parser.run(&mut out);
         out.finish();
-        if dst.len() - start >= src.len() {
+        if self.chunks.full || dst.len() >= start + max {
             dst.truncate(start);
             return false;
         }
@@ -104,6 +105,11 @@ pub(crate) struct Chunks {
     longs: Vec<u8>,
     off_syms: Vec<u8>,
     bits: Vec<u8>,
+    /// For a chunk that is not sure to have room in the output.
+    aside: Vec<u8>,
+    /// What the length of the output must stay below, and whether it cannot.
+    end: usize,
+    full: bool,
     reps: [u32; 3],
     /// Input position after the last sequence, and where the chunk began.
     at: usize,
@@ -112,6 +118,9 @@ pub(crate) struct Chunks {
 }
 
 const SLACK: usize = 32;
+/// The most long length bytes a chunk can have: a length that takes some, up
+/// to four, needs 224 raw bytes, except in the last sequence.
+const LONGS: usize = 4 * (CHUNK / LONG as usize + 2);
 
 impl Chunks {
     fn new(style: Style) -> Self {
@@ -127,11 +136,12 @@ impl Chunks {
             n_lens: 0,
             offs: vec![0; MAX_SEQS].into(),
             n_offs: 0,
-            // A long length needs 224 raw bytes, except in the last sequence
-            // of a chunk, so few can be in one.
-            longs: Vec::with_capacity(8 * (CHUNK / LONG as usize + 2)),
+            longs: Vec::with_capacity(LONGS),
             off_syms: Vec::with_capacity(MAX_SEQS),
             bits: Vec::with_capacity(3 * MAX_SEQS + 16),
+            aside: Vec::with_capacity(room([MAX_LITS, MAX_SEQS, 2 * MAX_SEQS, MAX_SEQS], LONGS)),
+            end: 0,
+            full: false,
             reps: FIRST_REPS,
             at: 0,
             from: 0,
@@ -139,11 +149,13 @@ impl Chunks {
         }
     }
 
-    fn begin(&mut self) {
+    /// Starts a block. The output must stay shorter than `end`.
+    fn begin(&mut self, end: usize) {
         for c in &mut self.codes {
             c.reset();
         }
         self.clear();
+        (self.end, self.full) = (end, false);
         self.reps = FIRST_REPS;
         self.at = 0;
         self.from = 0;
@@ -179,8 +191,28 @@ impl Chunks {
         b
     }
 
+    /// Ends the chunk and appends it to `dst`, unless that is `full`.
     #[inline(never)]
     fn write(&mut self, dst: &mut Vec<u8>) {
+        if self.full {
+            return self.clear();
+        }
+        let counts = [self.n_lits, self.n_seqs, self.n_lens, self.n_offs];
+        if dst.capacity() - dst.len() >= room(counts, self.longs.len()) {
+            return self.write_to(dst);
+        }
+        // Writing takes more room than what is written.
+        let mut aside = std::mem::take(&mut self.aside);
+        aside.clear();
+        self.write_to(&mut aside);
+        self.full = dst.len() + aside.len() >= self.end;
+        if !self.full {
+            dst.extend_from_slice(&aside);
+        }
+        self.aside = aside;
+    }
+
+    fn write_to(&mut self, dst: &mut Vec<u8>) {
         match self.fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
@@ -261,13 +293,25 @@ impl Chunks {
     }
 }
 
+/// More than the room it can take to write a chunk with so many literals,
+/// commands, length bytes and new offsets, and that many long length bytes.
+fn room(counts: [usize; 4], longs: usize) -> usize {
+    let sections = counts.map(huff::section_room).iter().sum::<usize>();
+    // An offset has up to 23 extra bits.
+    sections + 3 * counts[3] + longs + 64
+}
+
 /// Splits offsets into symbols and extra bits; see `lz`. With `V3`, for CPUs
 /// with AVX2.
 ///
 /// # Safety
 /// The CPU must have what `V3` says.
 #[inline(always)]
-unsafe fn split_offsets<const V3: bool>(offs: &[u32], syms: &mut Vec<u8>, bits: &mut Vec<u8>) {
+pub(crate) unsafe fn split_offsets<const V3: bool>(
+    offs: &[u32],
+    syms: &mut Vec<u8>,
+    bits: &mut Vec<u8>,
+) {
     let n = offs.len();
     syms.clear();
     syms.reserve(n);

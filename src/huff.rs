@@ -517,6 +517,17 @@ pub(crate) fn estimate(syms: &[u8]) -> u64 {
     (n * n.log2() - sum) as u64
 }
 
+/// About how many bits symbols with these counts take as a section.
+pub(crate) fn cost(counts: &[u32; 256]) -> u64 {
+    let n = counts.iter().map(|&c| c as u64).sum::<u64>();
+    if counts.iter().filter(|&&c| c > 0).count() < 2 {
+        return 16;
+    }
+    // A new code takes about 60 bytes.
+    let bits = code_lengths::<256, { MAX_LEN as usize }>(counts, &mut [0; 256]);
+    (bits + 60 * 8).min(n * 8 + 8)
+}
+
 /// Whether a sample of `syms` is so close to uniform that coding them would
 /// save next to nothing, as with data that is compressed already. Says no to
 /// short sections, which cost little to count in full.
@@ -544,6 +555,13 @@ pub(crate) fn looks_random(syms: &[u8]) -> bool {
 pub(crate) fn raw(dst: &mut Vec<u8>, syms: &[u8]) {
     dst.push(MODE_RAW);
     dst.extend_from_slice(syms);
+}
+
+/// More than the room that writing a section of `n` symbols can take, which is
+/// more than what it takes in the end: 11 bits a symbol and a few words for
+/// streams, and up to 255 bytes before those.
+pub(crate) fn section_room(n: usize) -> usize {
+    n * MAX_LEN as usize / 8 + 450
 }
 
 /// Encodes the sections of one kind. Keep one per kind.

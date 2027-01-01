@@ -235,7 +235,8 @@ trait Coder {
     fn answer(&mut self, p: u32, want: bool) -> bool;
     /// `n` plain bits, at most `F_BITS`.
     fn bits(&mut self, n: u32, want: u32) -> u32;
-    /// Starts a chunk of runs. False means the input is broken.
+    /// Starts a chunk of runs. False means the input is broken, or the output
+    /// too long.
     fn chunk(&mut self) -> bool;
 }
 
@@ -244,6 +245,8 @@ struct RansEnc<'a> {
     spans: &'a mut Vec<u32>,
     words: &'a mut Vec<u32>,
     dst: &'a mut Vec<u8>,
+    /// What the length of `dst` must stay below.
+    end: usize,
 }
 
 impl RansEnc<'_> {
@@ -252,10 +255,11 @@ impl RansEnc<'_> {
         self.spans.push(start << 16 | width);
     }
 
-    /// Writes the spans collected so far as one chunk.
-    fn finish(&mut self) {
+    /// Writes the spans collected so far as one chunk. Returns false if that
+    /// takes too much.
+    fn finish(&mut self) -> bool {
         if self.spans.is_empty() {
-            return;
+            return true;
         }
         let mut x = LOW;
         self.words.clear();
@@ -268,10 +272,14 @@ impl RansEnc<'_> {
             x = ((x / width) << F_BITS) + x % width + start;
         }
         self.spans.clear();
+        if self.dst.len() + 8 + 4 * self.words.len() >= self.end {
+            return false;
+        }
         self.dst.extend_from_slice(&x.to_le_bytes());
         for w in self.words.iter().rev() {
             self.dst.extend_from_slice(&w.to_le_bytes());
         }
+        true
     }
 }
 
@@ -303,8 +311,7 @@ impl Coder for RansEnc<'_> {
     }
 
     fn chunk(&mut self) -> bool {
-        self.finish();
-        true
+        self.finish()
     }
 }
 
@@ -555,7 +562,8 @@ fn run_length(b: &[u8]) -> usize {
 }
 
 /// Codes `buf`. The encoder reads it; the decoder writes it. Both follow the
-/// same path through the model. Returns false if the input is broken.
+/// same path through the model. Returns false if the input is broken, or the
+/// output too long.
 #[inline(always)]
 fn code<C: Coder>(m: &mut Model, coder: &mut C, buf: &mut [u8]) -> bool {
     m.reset();
@@ -648,8 +656,8 @@ impl Encoder {
 
     /// Appends the coded block for `src` to `dst`: the u32 row of each
     /// piece, then the coded transform. Returns false, leaving `dst` as it
-    /// was, if the block does not shrink.
-    pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+    /// was, if the block would take `max` bytes or more.
+    pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {
         if src.is_empty() || src.len() > bwt::MAX_BLOCK {
             return false;
         }
@@ -658,21 +666,24 @@ impl Encoder {
         let rows = &mut rows[..bwt::pieces(src.len()).0];
         self.fwd.run(src, &mut self.bwt, rows);
         let at = dst.len();
+        if 4 * rows.len() >= max {
+            return false;
+        }
         for r in rows.iter() {
             dst.extend_from_slice(&r.to_le_bytes());
         }
+        self.spans.clear();
         let mut c = RansEnc {
             spans: &mut self.spans,
             words: &mut self.words,
             dst,
+            end: at + max,
         };
-        code(&mut self.model, &mut c, &mut self.bwt);
-        c.finish();
-        if dst.len() - at >= src.len() {
+        let fits = code(&mut self.model, &mut c, &mut self.bwt) && c.finish();
+        if !fits {
             dst.truncate(at);
-            return false;
         }
-        true
+        fits
     }
 }
 
@@ -829,7 +840,7 @@ mod tests {
         cases.push(runs);
         for s in &cases {
             let mut enc = Vec::new();
-            if !e.encode(&mut enc, s) {
+            if !e.encode(&mut enc, s, s.len()) {
                 continue;
             }
             let mut out = vec![0; s.len()];
@@ -837,7 +848,7 @@ mod tests {
             assert!(&out == s);
             // A fresh pair must agree with the reused one.
             let mut again = Vec::new();
-            assert!(Encoder::new().encode(&mut again, s));
+            assert!(Encoder::new().encode(&mut again, s, s.len()));
             assert!(again == enc);
         }
     }
@@ -861,9 +872,9 @@ mod tests {
                 spans: &mut spans,
                 words: &mut words,
                 dst: &mut dst,
+                end: usize::MAX,
             };
-            assert!(code(&mut m, &mut c, &mut s));
-            c.finish();
+            assert!(code(&mut m, &mut c, &mut s) && c.finish());
             let mut out = vec![0; s.len()];
             let mut c = RansDec {
                 x: LOW,
@@ -880,7 +891,7 @@ mod tests {
         // The most compressible input must still pass the size check.
         let s = vec![0u8; 3 << 20];
         let mut enc = Vec::new();
-        assert!(Encoder::new().encode(&mut enc, &s));
+        assert!(Encoder::new().encode(&mut enc, &s, s.len()));
         let mut out = vec![1; s.len()];
         assert!(Decoder::new().decode(&mut out, &enc));
         assert!(out == s);
@@ -892,7 +903,7 @@ mod tests {
     fn cut_or_padded_blocks_are_refused() {
         let s = b"one two three four five six ".repeat(300);
         let mut enc = Vec::new();
-        assert!(Encoder::new().encode(&mut enc, &s));
+        assert!(Encoder::new().encode(&mut enc, &s, s.len()));
         let mut d = Decoder::new();
         let mut out = vec![0; s.len()];
         for n in 0..enc.len() {
@@ -912,7 +923,7 @@ mod tests {
             (b"hello hello hello world ".repeat(4000), 60),
         ] {
             let mut seed = Vec::new();
-            assert!(e.encode(&mut seed, &text));
+            assert!(e.encode(&mut seed, &text, text.len()));
             for _ in 0..rounds {
                 let mut src = seed.clone();
                 for _ in 0..1 + r.below(4) {

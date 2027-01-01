@@ -13,6 +13,10 @@ categories = ["compression"]
 [dependencies]
 crc32c = "0.6"
 
+# Tests keep their checks and take a fifth of the time.
+[profile.dev]
+opt-level = 1
+
 [profile.release]
 codegen-units = 1
 lto = "fat"

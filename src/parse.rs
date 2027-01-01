@@ -1,4 +1,4 @@
-//! Match finders and parsers for the LZ engine, one style per level from 2 on.
+//! Match finders and parsers for the LZ engine, one style per level from 2 to 8.
 
 use crate::fast::Fast;
 use crate::lz::CHUNK;
@@ -16,14 +16,14 @@ enum Plan {
     Double { long: u32, short: u32 },
     /// Lazy, a table of `1 << log` rows of 4, 8, 16 or 32 positions.
     Lazy { ways: u32, log: u32, lazy: usize },
-    /// Optimal, with every match there is.
-    Optimal { passes: u32, thorough: bool },
+    /// Optimal, with every match there is; see `optimal`.
+    Optimal,
 }
 
 /// The weakest and strongest level planned here. Level 1 has an encoder of
 /// its own, `near`.
 const MIN_LEVEL: u32 = 2;
-pub(crate) const MAX_LEVEL: u32 = 9;
+pub(crate) const MAX_LEVEL: u32 = 8;
 
 /// Each level's plan and default block size, as a power of two.
 #[rustfmt::skip]
@@ -34,8 +34,7 @@ const PLANS: [(Plan, u32); (MAX_LEVEL - MIN_LEVEL + 1) as usize] = [
     (Plan::Lazy { ways: 8, log: 17, lazy: 1 }, 23),
     (Plan::Lazy { ways: 16, log: 16, lazy: 1 }, 23),
     (Plan::Lazy { ways: 32, log: 16, lazy: 2 }, 24),
-    (Plan::Optimal { passes: 1, thorough: false }, 24),
-    (Plan::Optimal { passes: 2, thorough: true }, 25),
+    (Plan::Optimal, 24),
 ];
 
 fn plan(level: u32) -> (Plan, u32) {
@@ -273,7 +272,7 @@ impl Parser {
                 16 => self.rows.run::<16>(out, log, lazy),
                 _ => self.rows.run::<32>(out, log, lazy),
             },
-            Plan::Optimal { passes, thorough } => self.optimal.run(out, passes, thorough),
+            Plan::Optimal => self.optimal.run(out),
         }
     }
 

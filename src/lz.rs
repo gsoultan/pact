@@ -1,5 +1,5 @@
 //! The format shared by the encoders (`near` for level 1, `lzenc` for the
-//! others) and the decoder (`lzdec`) of pact's LZ engine, levels 1 to 9.
+//! others) and the decoder (`lzdec`) of pact's LZ engine, levels 1 to 8.
 //!
 //! A block is a list of chunks of about 256 KiB. Matches may reach back to the
 //! start of the block. A chunk is a list of sequences: copy `ll` literals,
@@ -119,9 +119,9 @@ pub(crate) static OFFSETS: [u64; 256] = {
 };
 
 /// What the decoder needs to know about a command, packed for few loads:
-/// byte 0 literal count, byte 1 match length, bytes 2 and 3 masks for their
-/// length bytes, then one bit each, 8 apart, for "takes a length byte" (twice)
-/// and "takes a new offset".
+/// byte 0 literal count, byte 1 match length less the shortest, bytes 2 and 3
+/// masks for their length bytes, then one bit each, 8 apart, for "takes a
+/// length byte" (twice) and "takes a new offset".
 pub(crate) static COMMANDS: [u64; 256] = {
     let mut t = [0; 256];
     let mut c = 0;
@@ -130,7 +130,7 @@ pub(crate) static COMMANDS: [u64; 256] = {
         let ml = c as u64 >> 2 & 15;
         let (lx, mx) = (ll == LL_MORE as u64, ml == ML_MORE as u64);
         t[c] = ll
-            | (ml + MIN_MATCH as u64) << 8
+            | ml << 8
             | (lx as u64 * 255) << 16
             | (mx as u64 * 255) << 24
             | (lx as u64) << 32
@@ -160,7 +160,7 @@ pub(crate) unsafe fn copy32(from: *const u8, to: *mut u8) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Coder;
     use crate::huff;
@@ -168,12 +168,12 @@ mod tests {
     use crate::parse::MAX_LEVEL;
     use crate::testrng::Rng;
 
-    fn noise(r: &mut Rng, n: usize) -> Vec<u8> {
+    pub(crate) fn noise(r: &mut Rng, n: usize) -> Vec<u8> {
         (0..n).map(|_| r.next() as u8).collect()
     }
 
     /// Inputs that between them reach every part of the format.
-    fn corpus() -> Vec<Vec<u8>> {
+    pub(crate) fn corpus() -> Vec<Vec<u8>> {
         let mut r = Rng::new(5);
         let words: [&[u8]; 10] = [
             b"alpha", b"beta", b"gamma", b"delta", b"pact", b"zstd", b" ", b"\n", b"{", b"}",
@@ -234,10 +234,15 @@ mod tests {
             let mut e = Coder::new(level);
             let mut plain = Coder::new(level).plain();
             for (i, src) in corpus().iter().enumerate() {
-                let (mut enc, mut same) = (b"x".to_vec(), Vec::new());
-                let shrank = e.encode(&mut enc, src).is_some();
-                assert_eq!(plain.encode(&mut same, src).is_some(), shrank);
+                // No more room than raw bytes take: nobody may ask for it.
+                let mut enc = Vec::with_capacity(src.len() + 1);
+                enc.push(b'x');
+                let (at, mut same) = (enc.as_ptr(), Vec::new());
+                let shrank = e.encode(&mut enc, src, src.len()).is_some();
+                let typ = plain.encode(&mut same, src, src.len());
+                assert_eq!(typ.is_some(), shrank);
                 assert_eq!(enc[1..], same, "level {level} case {i}");
+                assert_eq!(enc.as_ptr(), at, "level {level} case {i}");
                 assert_eq!(enc.len() > 1, shrank);
                 if !shrank {
                     continue;
@@ -272,7 +277,7 @@ mod tests {
             }
             let mut enc = Vec::new();
             let e = &mut encoders[case % MAX_LEVEL as usize];
-            if e.encode(&mut enc, &src).is_none() {
+            if e.encode(&mut enc, &src, n).is_none() {
                 continue;
             }
             let mut out = vec![0; n];
@@ -298,7 +303,7 @@ mod tests {
                     src.resize(src.len() + 60 + r.below(60) as usize, b);
                 }
                 let mut enc = Vec::new();
-                assert!(e.encode(&mut enc, &src).is_some());
+                assert!(e.encode(&mut enc, &src, src.len()).is_some());
                 let enc = enc.into_boxed_slice();
                 for d in &mut decoders {
                     let mut out = vec![0; src.len()];
@@ -321,7 +326,7 @@ mod tests {
             for src in &corpus()[3..] {
                 let src = &src[..src.len().min(20_000)];
                 let mut enc = Vec::new();
-                if e.encode(&mut enc, src).is_some() {
+                if e.encode(&mut enc, src, src.len()).is_some() {
                     seeds.push((enc, src.len()));
                 }
             }
