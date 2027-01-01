@@ -784,6 +784,16 @@ impl Encoder {
         }
     }
 
+    /// Puts `bytes` away in the memory of the sort, until the next block.
+    pub(crate) fn keep(&mut self, bytes: &[u8]) {
+        self.fwd.bytes(bytes.len()).copy_from_slice(bytes);
+    }
+
+    /// The `n` bytes that [`keep`](Self::keep) has put away.
+    pub(crate) fn kept(&mut self, n: usize) -> &[u8] {
+        self.fwd.bytes(n)
+    }
+
     /// Appends the coded block for `src` to `dst`. Returns false, leaving
     /// `dst` as it was, if the block would take `max` bytes or more.
     pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {

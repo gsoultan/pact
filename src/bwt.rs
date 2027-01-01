@@ -735,9 +735,15 @@ impl Forward {
             }
             sa[q] = u32::from_ne_bytes(word);
         }
-        // SAFETY: `sa` is at least `n` entries of four initialized bytes each,
-        // any byte is a valid u8, which needs no alignment, and `sa` is not
-        // used while the result borrows `self`.
+        self.bytes(n)
+    }
+
+    /// The first `n` bytes of the memory that [`run`](Self::run) sorts in.
+    pub(crate) fn bytes(&mut self, n: usize) -> &mut [u8] {
+        let sa = scratch(&mut self.sa, n.div_ceil(4));
+        // SAFETY: `sa` has at least `n` initialized bytes, any byte is a valid
+        // u8, which needs no alignment, and `sa` is not used while the result
+        // borrows `self`.
         unsafe { std::slice::from_raw_parts_mut(sa.as_mut_ptr().cast::<u8>(), n) }
     }
 }

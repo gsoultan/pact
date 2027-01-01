@@ -33,8 +33,8 @@ use std::io::{self, Read, Write};
 
 use crate::{
     BLOCK_HEADER_LEN, BlockInfo, BlockRef, Dec, END_MARK, Engine, Error, HEAD, HEADER_LEN, Header,
-    MAX_BLOCK_LOG, block_log_for, block_size, decode_block, lengths, level_or_default,
-    parse_block_header, write_block,
+    MAX_BLOCK_LOG, block_log_for, decode_block, lengths, level_or_default, parse_block_header,
+    write_blocks,
 };
 
 fn invalid(e: Error) -> io::Error {
@@ -164,8 +164,10 @@ impl<W: Write> Encoder<W> {
     /// and writes it.
     fn emit(&mut self, raw: &[u8], done: u64) -> io::Result<()> {
         self.out.clear();
-        let expected = self.header().block(done);
-        write_block(&mut self.enc, raw, &mut self.out, self.checksum, expected);
+        let h = self.header();
+        write_blocks(&mut self.enc, raw, &mut self.out, self.checksum, |p| {
+            h.block(done + p as u64)
+        });
         self.send()
     }
 
@@ -226,7 +228,7 @@ impl<W: Write> Write for Encoder<W> {
                 "pressa: more bytes written than pledged",
             ));
         }
-        let block = block_size(self.level, self.block_log);
+        let block = 1 << self.block_log;
         if self.buf.is_empty() && data.len() >= block {
             // A whole block is at hand: compress it without copying.
             self.emit(&data[..block], self.consumed)?;
