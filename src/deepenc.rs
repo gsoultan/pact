@@ -162,6 +162,13 @@ const LIMITS: [usize; 5] = [1, 8, 16, 32, 64];
 /// What a literal that is not plain counts extra for the time it takes the
 /// decoder, in 1/256 of a bit.
 const DEAR: u64 = 144;
+/// How many literals the model may see before that counts. What it has not seen
+/// it predicts badly, so otherwise it might never get to learn what it could
+/// use in the rest of the block. More than this makes files a little smaller
+/// still, but decoding clearly slower.
+const LEARN: u64 = 1 << 15;
+/// How much of the block must still be to come for that.
+const LATER: usize = 1 << 20;
 
 /// The last of the [`LIMITS`] that a run of `n` literals reaches.
 #[inline(always)]
@@ -214,6 +221,8 @@ struct Writer {
     saved: Vec<Row>,
     /// Whether those are as they were at the start of the block.
     fresh: bool,
+    /// How many literals the model has seen in this block.
+    learnt: u64,
     /// What the literals start from in this chunk, coded.
     start_list: Vec<u8>,
     weights: Weights,
@@ -260,6 +269,7 @@ impl Writer {
             rows,
             saved,
             fresh: true,
+            learnt: 0,
             start_list: Vec::with_capacity(huff::section_room(START_LEN)),
             weights: EVEN,
             cmds: Vec::with_capacity(lz::MAX_SEQS),
@@ -293,6 +303,7 @@ impl Writer {
         self.rows.reset();
         self.rows.reset_literals(&NO_START);
         self.fresh = true;
+        self.learnt = 0;
         self.weights = EVEN;
         self.code.reset();
     }
@@ -482,9 +493,11 @@ impl Writer {
                 self.rows.reset_literals(&start_for(LIMITS.len()));
             }
             let costs = self.model(c, usize::MAX);
+            let learns = self.learnt < LEARN && c.src.len() - c.end >= LATER;
+            let dear = if learns { 0 } else { DEAR };
             let mut others = 0;
             for k in 1..=LIMITS.len() {
-                others += costs[k - 1] + sizes[k - 1] * DEAR / 256;
+                others += costs[k - 1] + sizes[k - 1] * dear / 256;
                 let more = plain.get(k).map_or(0, |p| p.0);
                 if others + more < best.0 {
                     best = (others + more, k);
@@ -504,6 +517,7 @@ impl Writer {
             }
         }
         self.fresh &= k == 0;
+        self.learnt += sizes[..k].iter().sum::<u64>();
         if k < LIMITS.len() {
             let list = &mut self.plain;
             let delta = plain[k].1;
