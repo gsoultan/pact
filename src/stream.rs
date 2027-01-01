@@ -48,6 +48,9 @@ fn invalid(e: Error) -> io::Error {
 /// partial block too. Call [`finish`](Self::finish) at the end: it writes the
 /// last block and the frame's end mark. Dropping an encoder without calling
 /// it leaves the frame unterminated, and decoders will report it as cut off.
+///
+/// After an error from the writer, all further calls fail: what was written may
+/// have a hole in it.
 pub struct Encoder<W: Write> {
     w: W,
     enc: Engine,
@@ -56,6 +59,8 @@ pub struct Encoder<W: Write> {
     block_log: u32,
     pledged: Option<u64>,
     started: bool,
+    /// The writer failed, so there is no going on.
+    broken: bool,
     consumed: u64,
     buf: Vec<u8>,
     out: Vec<u8>,
@@ -75,6 +80,7 @@ impl<W: Write> Encoder<W> {
             block_log: block_log_for(level, 0),
             pledged: None,
             started: false,
+            broken: false,
             consumed: 0,
             buf: Vec::new(),
             out: Vec::new(),
@@ -84,7 +90,9 @@ impl<W: Write> Encoder<W> {
     /// Turns per-block checksums on or off. Takes effect only before the
     /// first write.
     pub fn checksum(mut self, on: bool) -> Self {
-        self.checksum = on;
+        if !self.started {
+            self.checksum = on;
+        }
         self
     }
 
@@ -92,7 +100,9 @@ impl<W: Write> Encoder<W> {
     /// less memory on both ends and reach the receiver sooner, at some cost
     /// in ratio. Takes effect only before the first write.
     pub fn block_log(mut self, log: u32) -> Self {
-        self.block_log = block_log_for(self.level, log);
+        if !self.started {
+            self.block_log = block_log_for(self.level, log);
+        }
         self
     }
 
@@ -101,7 +111,9 @@ impl<W: Write> Encoder<W> {
     /// or finishing with fewer, is an error. Takes effect only before the
     /// first write.
     pub fn pledged_size(mut self, n: u64) -> Self {
-        self.pledged = Some(n);
+        if !self.started {
+            self.pledged = Some(n);
+        }
         self
     }
 
@@ -121,20 +133,30 @@ impl<W: Write> Encoder<W> {
     }
 
     fn start(&mut self) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other("pressa: the writer failed before"));
+        }
         if !self.started {
             self.started = true;
             self.out.clear();
             write_header(&mut self.out, self.checksum, self.block_log, self.pledged);
-            self.w.write_all(&self.out)?;
+            self.send()?;
         }
         Ok(())
+    }
+
+    /// Writes what is in `out`.
+    fn send(&mut self) -> io::Result<()> {
+        let res = self.w.write_all(&self.out);
+        self.broken = res.is_err();
+        res
     }
 
     /// Compresses `raw` as one block and writes it.
     fn emit(&mut self, raw: &[u8]) -> io::Result<()> {
         self.out.clear();
         write_block(&mut self.enc, raw, &mut self.out, self.checksum);
-        self.w.write_all(&self.out)
+        self.send()
     }
 
     fn emit_buffered(&mut self) -> io::Result<()> {
@@ -163,7 +185,7 @@ impl<W: Write> Encoder<W> {
     pub fn end_frame(&mut self) -> io::Result<()> {
         self.start()?;
         self.emit_buffered()?;
-        if let Some(n) = self.pledged.take()
+        if let Some(n) = self.pledged
             && n != self.consumed
         {
             return Err(io::Error::new(
@@ -171,7 +193,10 @@ impl<W: Write> Encoder<W> {
                 "pressa: fewer bytes written than pledged",
             ));
         }
-        self.w.write_all(&[END_MARK])?;
+        self.out.clear();
+        self.out.push(END_MARK);
+        self.send()?;
+        self.pledged = None;
         self.started = false;
         self.consumed = 0;
         self.w.flush()
@@ -528,6 +553,76 @@ mod tests {
         let mut e = Encoder::new(Vec::new(), 3).pledged_size(10);
         e.write_all(&src[..9]).unwrap();
         assert!(e.finish().is_err());
+    }
+
+    /// The header is out after the first write, so what it says must hold.
+    #[test]
+    fn settings_stay_once_a_frame_has_begun() {
+        let src = sample(200_000);
+        let mut e = Encoder::new(Vec::new(), 3)
+            .block_log(16)
+            .pledged_size(200_000);
+        e.write_all(&src[..10]).unwrap();
+        let mut e = e.block_log(20).checksum(false).pledged_size(10);
+        e.write_all(&src[10..]).unwrap();
+        assert!(decode(&e.finish().unwrap(), 1000).unwrap() == src);
+
+        // The next frame can have others.
+        let mut e = Encoder::new(Vec::new(), 3);
+        e.end_frame().unwrap();
+        let start = e.get_ref().len();
+        let mut e = e.checksum(false).pledged_size(5);
+        e.write_all(b"hello").unwrap();
+        let out = e.finish().unwrap();
+        assert_eq!(content_size(&out[start..]), Ok(5));
+        assert_eq!(decode(&out[start..], 9).unwrap(), b"hello");
+    }
+
+    /// A frame with a hole in it must not be finished as if all were well.
+    #[test]
+    fn encoder_stays_broken() {
+        /// Fails once, when it has taken `left` bytes.
+        struct Fails {
+            left: usize,
+            failed: bool,
+        }
+        impl Write for Fails {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.left == 0 && !self.failed {
+                    self.failed = true;
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let n = match self.failed {
+                    true => data.len(),
+                    false => data.len().min(self.left),
+                };
+                self.left -= n.min(self.left);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let src = sample(100);
+        let frame = encode(&src, 100, 3);
+        for left in 0..frame.len() {
+            let failed = false;
+            let mut e = Encoder::new(Fails { left, failed }, 3).block_log(16);
+            let first = e.write_all(&src).and_then(|_| e.end_frame());
+            assert_eq!(first.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(e.write(&src).is_err());
+            assert!(e.flush().is_err());
+            assert!(e.end_frame().is_err());
+            assert!(e.finish().is_err());
+        }
+
+        // Too few bytes stay too few, but the rest can still come.
+        let mut e = Encoder::new(Vec::new(), 3).pledged_size(100);
+        e.write_all(&src[..60]).unwrap();
+        assert!(e.end_frame().is_err());
+        assert!(e.end_frame().is_err());
+        e.write_all(&src[60..]).unwrap();
+        assert!(decode(&e.finish().unwrap(), 100).unwrap() == src);
     }
 
     #[test]
