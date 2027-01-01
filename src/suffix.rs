@@ -9,14 +9,14 @@
 //! the nearest match of each length. The method is that of the "lcpit" match
 //! finder of wimlib by Eric Biggers.
 
-use crate::bwt::{Sorter, ask, half_len, prefetch};
-use crate::parse::Bytes;
+use crate::bwt::{DEPTH, Sorter, ask, prefetch};
 
 /// Lengths are kept in the bits above those of positions; longer matches are
 /// measured when they are found.
 const POS_BITS: u32 = 26;
 const POS: u32 = (1 << POS_BITS) - 1;
 pub(crate) const MAX_LEN: u32 = u32::MAX >> POS_BITS;
+const _: () = assert!(MAX_LEN as usize <= DEPTH);
 
 /// A match: how far back it starts, and above that its length.
 #[derive(Clone, Copy, Default)]
@@ -78,14 +78,12 @@ impl Finder {
         self.hints = [0; RING];
         if self.intervals.len() < n {
             self.intervals.resize(n, 0);
-            self.leaves.resize(half_len(n), 0);
+            self.leaves.resize(n, 0);
             self.alike.resize(n, 0);
         }
         let sa = &mut self.intervals[..n];
-        self.sorter.run(s, sa, &mut self.leaves, &mut self.alike);
-        let shared = &mut self.leaves[..n];
-        lengths(s, sa, shared);
-        tree(sa, shared, min);
+        self.sorter.run(s, sa, &mut self.leaves);
+        tree(s, sa, &mut self.leaves[..n], min);
     }
 
     /// Visits the next position and writes its matches to `out`, longest
@@ -172,56 +170,58 @@ impl Finder {
     }
 }
 
-/// Fills `shared[p]` with how many bytes the suffix at `p` has in common with
-/// the one sorted before it, up to [`MAX_LEN`].
-fn lengths(s: &[u8], sa: &[u32], shared: &mut [u32]) {
-    // First, which suffix that is.
-    let mut before = sa[0];
-    for (r, &p) in sa.iter().enumerate() {
-        if let Some(&q) = sa.get(r + 2 * AHEAD) {
-            prefetch(shared, q as usize);
+/// The first 64 bytes of a suffix, with zeros after its end.
+#[inline(always)]
+fn front(s: &[u8], p: usize) -> [[u8; 32]; 2] {
+    let mut end = [0; 64];
+    let b: &[u8; 64] = match s.get(p..p + 64) {
+        Some(b) => b.try_into().unwrap(),
+        None => {
+            end[..s.len() - p].copy_from_slice(&s[p..]);
+            &end
         }
-        shared[p as usize] = before;
-        before = p;
-    }
-    // Then in text order: a suffix shares at most one byte less than the one
-    // that starts a byte earlier.
-    let text = Bytes(s);
-    let mut n = 0usize;
-    for i in 0..s.len() {
-        if let Some(&q) = shared.get(i + 2 * AHEAD) {
-            prefetch(s, q as usize + n);
-        }
-        let j = shared[i] as usize;
-        if j == i {
-            // The first in the sorted list.
-            n = 0;
-            shared[i] = 0;
-            continue;
-        }
-        let (a, b) = (i.min(j), i.max(j));
-        n = n.min(s.len() - b);
-        n += text.common(a + n, b + n);
-        shared[i] = (n as u32).min(MAX_LEN);
-        n = n.saturating_sub(1);
-    }
+    };
+    [b[..32].try_into().unwrap(), b[32..].try_into().unwrap()]
 }
 
-/// Turns the sorted suffixes in `iv` and the lengths in `lv` into the tree.
-fn tree(iv: &mut [u32], lv: &mut [u32], min: u32) {
+/// How many bytes two of those have in common.
+#[inline(always)]
+fn shared(a: &[[u8; 32]; 2], b: &[[u8; 32]; 2]) -> u32 {
+    let same = |a: &[u8; 32], b: &[u8; 32]| {
+        let mut same = 0u32;
+        for i in 0..32 {
+            same |= ((a[i] == b[i]) as u32) << i;
+        }
+        same as u64
+    };
+    (same(&a[0], &b[0]) | same(&a[1], &b[1]) << 32).trailing_ones()
+}
+
+/// Turns the sorted suffixes in `iv` into the tree.
+#[inline(always)]
+fn tree(s: &[u8], iv: &mut [u32], lv: &mut [u32], min: u32) {
     let n = iv.len();
     let mut open = [0u32; MAX_LEN as usize + 2];
     let mut top = 0;
     let mut before = iv[0] as usize;
+    let mut text = front(s, before);
     iv[0] = 0;
     let mut count = 1;
     for r in 1..n {
         if let Some(&q) = iv.get(r + 2 * AHEAD) {
-            prefetch(lv, q as usize);
+            let q = q as usize;
+            prefetch(s, q);
+            prefetch(s, q + 63);
+            prefetch(lv, q);
         }
         let p = iv[r] as usize;
+        let now = front(s, p);
+        let len = shared(&text, &now)
+            .min(MAX_LEN)
+            .min((n - p.max(before)) as u32);
+        text = now;
         // Matches too short to use would only make the tree taller.
-        let len = if lv[p] < min { 0 } else { lv[p] << POS_BITS };
+        let len = if len < min { 0 } else { len << POS_BITS };
         if len > open[top] & !POS {
             top += 1;
             open[top] = len | count;

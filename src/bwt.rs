@@ -373,7 +373,7 @@ impl<T: Sym> Namer<'_, T> {
 }
 
 /// The length of [`Level::halves`] for a text of `n` symbols.
-pub(crate) fn half_len(n: usize) -> usize {
+fn half_len(n: usize) -> usize {
     2 * (n / 2 + 1)
 }
 
@@ -387,6 +387,124 @@ fn scratch(v: &mut Vec<u32>, n: usize) -> &mut [u32] {
         v.resize(n, 0);
     }
     &mut v[..n]
+}
+
+/// Counts the symbols of `s` in `next`, sets `start` to the first slot of
+/// each and lists the LMS positions at the end of `lms`. Returns those.
+#[inline(always)]
+fn list<'a, T: Sym>(s: &[T], lms: &'a mut [u32], next: &mut [u32], start: &mut [u32]) -> &'a [u32] {
+    let n = s.len();
+    let mut m = lms.len();
+    next.fill(0);
+    let mut later = s[n - 1];
+    next[later.idx()] += 1;
+    let mut rising = false;
+    for (i, &c) in s[..n - 1].iter().enumerate().rev() {
+        next[c.idx()] += 1;
+        let r = c < later || (c == later && rising);
+        lms[m - 1] = i as u32 + 1;
+        m -= (rising && !r) as usize;
+        rising = r;
+        later = c;
+    }
+    let mut sum = 0;
+    for (start, count) in start.iter_mut().zip(&*next) {
+        *start = sum;
+        sum += count;
+    }
+    start[next.len()] = sum;
+    &lms[m..]
+}
+
+/// Puts LMS suffixes in buckets by their first symbols. Leaves in `buckets`
+/// where each ends.
+#[inline(always)]
+fn distribute<T: Sym>(s: &[T], lms: &[u32], buckets: &mut [u32], sorted: &mut [u32]) {
+    buckets.fill(0);
+    for &p in lms {
+        buckets[T::bucket(s, p as usize)] += 1;
+    }
+    let mut sum = 0;
+    for b in buckets.iter_mut() {
+        sum += std::mem::replace(b, sum);
+    }
+    for &p in lms {
+        let b = &mut buckets[T::bucket(s, p as usize)];
+        sorted[*b as usize] = p;
+        *b += 1;
+    }
+}
+
+/// Moves the sorted LMS suffixes from the front of `sa` to the ends of their
+/// symbols' slots and clears the rest.
+#[inline(always)]
+fn place<T: Sym>(s: &[T], lms: &[u32], next: &mut [u32], start: &[u32], sa: &mut [u32]) {
+    next.fill(0);
+    for &p in lms {
+        next[s[p as usize].idx()] += 1;
+    }
+    let (mut left, mut clear) = (lms.len(), s.len());
+    for c in (0..next.len()).rev() {
+        let k = next[c] as usize;
+        if k > 0 {
+            let end = start[c + 1] as usize;
+            sa.copy_within(left - k..left, end - k);
+            sa[end..clear].fill(0);
+            left -= k;
+            clear = end - k;
+        }
+    }
+    sa[..clear].fill(0);
+}
+
+/// How many bytes a [`Sorter`] looks at.
+pub(crate) const DEPTH: usize = 64;
+
+/// Orders suffixes that share their first `known` bytes by the next up to
+/// [`DEPTH`], given the word after those, and writes them to `out`.
+fn order_near(s: &[u8], mut group: &mut [Entry], mut out: &mut [u32], known: usize) {
+    group.sort_unstable_by_key(|e| e.0);
+    while let Some(&(key, p)) = group.first() {
+        let len = group.iter().take_while(|e| e.0 == key).count();
+        let (tied, rest) = group.split_at_mut(len);
+        let (o, more) = out.split_at_mut(len);
+        if len == 1 {
+            o[0] = p;
+        } else {
+            order_tied(s, tied, o, known + 8);
+        }
+        (group, out) = (rest, more);
+    }
+}
+
+/// The same for suffixes with no word loaded.
+fn order_tied(s: &[u8], mut group: &mut [Entry], mut out: &mut [u32], mut known: usize) {
+    loop {
+        if group.iter().any(|e| e.1 as usize + known > s.len()) {
+            // Where the text ends within what is known, the shorter suffix
+            // is the smaller one, and smaller than any that go on.
+            group.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            while let Some(&(_, p)) = group.first()
+                && p as usize + known > s.len()
+            {
+                out[0] = p;
+                (group, out) = (&mut group[1..], &mut out[1..]);
+            }
+        }
+        if known >= DEPTH {
+            break;
+        }
+        for e in group.iter_mut() {
+            e.0 = u8::word(s, e.1 as usize + known);
+        }
+        if group.iter().any(|e| e.0 != group[0].0) {
+            return order_near(s, group, out, known);
+        }
+        known += 8;
+    }
+    for (o, e) in out.iter_mut().zip(group) {
+        *o = e.1;
+    }
 }
 
 /// Sorts the suffixes of `s`, whose symbols are below `symbols`, and leaves
@@ -409,29 +527,9 @@ fn sort<T: Sym, G: Goal>(
     let start = scratch(&mut level.start, symbols + 1);
     let next = scratch(&mut level.next, symbols);
 
-    // Count the symbols and list the LMS positions, from the end.
     let (lms, names) = scratch(&mut level.halves, half_len(n)).split_at_mut(n / 2 + 1);
-    let mut m = lms.len();
-    next.fill(0);
-    let mut later = s[n - 1];
-    next[later.idx()] += 1;
-    let mut rising = false;
-    for (i, &c) in s[..n - 1].iter().enumerate().rev() {
-        next[c.idx()] += 1;
-        let r = c < later || (c == later && rising);
-        lms[m - 1] = i as u32 + 1;
-        m -= (rising && !r) as usize;
-        rising = r;
-        later = c;
-    }
-    let lms = &lms[m..];
+    let lms = list(s, lms, next, start);
     let m = lms.len();
-    let mut sum = 0;
-    for (start, count) in start.iter_mut().zip(&*next) {
-        *start = sum;
-        sum += count;
-    }
-    start[symbols] = sum;
 
     if m == 0 {
         sa.fill(0);
@@ -444,20 +542,8 @@ fn sort<T: Sym, G: Goal>(
             }
             names[lms[m - 1] as usize / 2] = n as u32 - lms[m - 1];
             let buckets = scratch(&mut level.buckets, T::buckets(symbols));
-            buckets.fill(0);
-            for &p in lms {
-                buckets[T::bucket(s, p as usize)] += 1;
-            }
-            let mut sum = 0;
-            for b in buckets.iter_mut() {
-                sum += std::mem::replace(b, sum);
-            }
             let sorted = &mut sa[n - m..];
-            for &p in lms {
-                let b = &mut buckets[T::bucket(s, p as usize)];
-                sorted[*b as usize] = p;
-                *b += 1;
-            }
+            distribute(s, lms, buckets, sorted);
             let mut namer = Namer { s, names, name: 0 };
             let group = &mut level.group;
             let mut from = 0;
@@ -518,23 +604,7 @@ fn sort<T: Sym, G: Goal>(
             sa[0] = lms[0];
         }
 
-        // Move them from the front to the ends of their symbols' slots.
-        next.fill(0);
-        for &p in lms {
-            next[s[p as usize].idx()] += 1;
-        }
-        let (mut left, mut clear) = (m, n);
-        for c in (0..symbols).rev() {
-            let k = next[c] as usize;
-            if k > 0 {
-                let end = start[c + 1] as usize;
-                sa.copy_within(left - k..left, end - k);
-                sa[end..clear].fill(0);
-                left -= k;
-                clear = end - k;
-            }
-        }
-        sa[..clear].fill(0);
+        place(s, lms, next, start, sa);
     }
 
     next.copy_from_slice(&start[..symbols]);
@@ -544,26 +614,50 @@ fn sort<T: Sym, G: Goal>(
     levels[depth] = level;
 }
 
-/// Sorts the suffixes of blocks, keeping its working memory between them.
+/// Sorts the suffixes of blocks by their first [`DEPTH`] bytes, keeping its
+/// working memory between them.
 #[derive(Default)]
-pub(crate) struct Sorter(Vec<Level>);
+pub(crate) struct Sorter(Level);
 
 impl Sorter {
     /// Writes the positions of the suffixes of `s` to `sa`, smallest suffix
-    /// first. A suffix sorts before the longer ones it prefixes. Works in the
-    /// memory of `a` and `b` and leaves anything there; it does not grow them
-    /// if they hold [`half_len`] of the length of `s`, and that length.
-    pub(crate) fn run(&mut self, s: &[u8], sa: &mut [u32], a: &mut Vec<u32>, b: &mut Vec<u32>) {
-        if self.0.is_empty() {
-            self.0.push(Level::default());
+    /// first. A suffix sorts before the longer ones it prefixes, and those that
+    /// share their first [`DEPTH`] bytes may come in any order. `lms` gets
+    /// `s.len() / 2 + 1` items to work with.
+    pub(crate) fn run(&mut self, s: &[u8], sa: &mut [u32], lms: &mut [u32]) {
+        let n = s.len();
+        assert!(n >= 1 && sa.len() == n && n < SKIP as usize);
+        let level = &mut self.0;
+        let start = scratch(&mut level.start, 257);
+        let next = scratch(&mut level.next, 256);
+        let lms = list(s, &mut lms[..n / 2 + 1], next, start);
+        let m = lms.len();
+        let buckets = scratch(&mut level.buckets, 1 << 16);
+        let (front, sorted) = sa.split_at_mut(n - m);
+        distribute(s, lms, buckets, sorted);
+        let group = &mut level.group;
+        let mut from = 0;
+        for &to in buckets.iter() {
+            let to = to as usize;
+            if to > from {
+                group.clear();
+                for i in from..to {
+                    if let Some(&q) = sorted.get(i + AHEAD) {
+                        prefetch(s, q as usize);
+                    }
+                    let p = sorted[i];
+                    group.push((u8::word(s, p as usize + 2), p));
+                }
+                order_near(s, group, &mut sorted[from..to], 2);
+                from = to;
+            }
         }
-        let mut lend = |levels: &mut Vec<Level>| {
-            std::mem::swap(&mut levels[0].halves, a);
-            std::mem::swap(&mut levels[0].kept, b);
-        };
-        lend(&mut self.0);
-        sort(s, 256, sa, &mut self.0, 0, &mut Suffixes);
-        lend(&mut self.0);
+        front[..m].copy_from_slice(sorted);
+        place(s, lms, next, start, sa);
+        next.copy_from_slice(&start[..256]);
+        sweep_l(s, sa, next, &mut Suffixes);
+        next.copy_from_slice(&start[1..]);
+        sweep_s(s, sa, next, &mut Suffixes);
     }
 }
 
@@ -831,34 +925,67 @@ mod tests {
 
     /// Runs of every length, so that equal stretches of text disagree on
     /// where the next LMS position is, and repeats that end with the text.
+    fn runs_and_repeats(r: &mut Rng, round: u32) -> Vec<u8> {
+        let mut s = Vec::new();
+        let longest = 1 + r.below(40);
+        for _ in 0..1 + r.below(60) {
+            let c = r.below(3) as u8;
+            s.resize(s.len() + 1 + r.below(longest) as usize, c);
+        }
+        if round.is_multiple_of(4) {
+            // The same start, then a run that rises or falls at its end.
+            s.clear();
+            for _ in 0..2 + r.below(30) {
+                s.extend_from_slice(&[0, 2]);
+                s.resize(s.len() + 1 + r.below(longest) as usize, 1);
+                s.resize(s.len() + 1 + r.below(2) as usize, r.below(2) as u8 * 2);
+            }
+        }
+        if round.is_multiple_of(3) {
+            let from = r.below(s.len() as u32) as usize;
+            s.extend_from_within(from..);
+            s.extend_from_within(from..);
+        }
+        s
+    }
+
     #[test]
     fn runs_and_repeats_sort_right() {
         let mut r = Rng::new(24);
         let mut levels = Vec::new();
         for round in 0..4000 {
-            let mut s = Vec::new();
-            let longest = 1 + r.below(40);
-            for _ in 0..1 + r.below(60) {
-                let c = r.below(3) as u8;
-                s.resize(s.len() + 1 + r.below(longest) as usize, c);
-            }
-            if round % 4 == 0 {
-                // The same start, then a run that rises or falls at its end.
-                s.clear();
-                for _ in 0..2 + r.below(30) {
-                    s.extend_from_slice(&[0, 2]);
-                    s.resize(s.len() + 1 + r.below(longest) as usize, 1);
-                    s.resize(s.len() + 1 + r.below(2) as usize, r.below(2) as u8 * 2);
-                }
-            }
-            if round % 3 == 0 {
-                let from = r.below(s.len() as u32) as usize;
-                s.extend_from_within(from..);
-                s.extend_from_within(from..);
-            }
+            let s = runs_and_repeats(&mut r, round);
             let mut sa = vec![7; s.len()];
             sort(&s, 256, &mut sa, &mut levels, 0, &mut Suffixes);
             assert_eq!(sa, naive_sa(&s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn sorter_looks_at_the_front() {
+        let mut r = Rng::new(26);
+        let mut sorter = Sorter::default();
+        for round in 0..4000 {
+            let mut s = runs_and_repeats(&mut r, round);
+            match round % 16 {
+                5 => s.truncate(1 + r.below(4) as usize),
+                6 => s.fill(7),
+                // Repeats with a period, the last of them cut short.
+                7 => {
+                    let period = 1 + r.below(s.len().min(90) as u32) as usize;
+                    for i in period..s.len() {
+                        s[i] = s[i - period];
+                    }
+                }
+                _ => {}
+            }
+            let n = s.len();
+            let (mut sa, mut lms) = (vec![7; n], vec![7; n / 2 + 1]);
+            sorter.run(&s, &mut sa, &mut lms);
+            let front = |p: u32| &s[p as usize..n.min(p as usize + DEPTH)];
+            assert!(sa.is_sorted_by_key(|&p| front(p)), "{s:?}");
+            sa.sort_unstable();
+            assert!(sa.iter().copied().eq(0..n as u32), "{s:?}");
         }
     }
 
