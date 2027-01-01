@@ -102,27 +102,9 @@ const RING: usize = 32;
 const ALIKE: usize = 1 << 22;
 
 impl Finder {
-    /// Prepares for the positions of `s`, from 0. Matches shorter than `min`
-    /// are left out.
-    pub(crate) fn start(&mut self, s: &[u8], min: u32) {
-        self.prepare(s, min, 1 << POS_BITS);
-        self.forget(s.len() / 8);
-    }
-
-    /// The same with a window of so many positions, for [`matches`](Self::matches).
-    pub(crate) fn start_window(&mut self, s: &[u8], min: u32, window: usize) {
-        self.prepare(s, min, window);
-        self.forget(window.min(s.len()) / 16);
-    }
-
-    /// Empties `alike` and gives it about `slots` slots.
-    fn forget(&mut self, slots: usize) {
-        self.alike.clear();
-        self.alike
-            .resize(slots.next_power_of_two().min(ALIKE), [0; 2]);
-    }
-
-    fn prepare(&mut self, s: &[u8], min: u32, window: usize) {
+    /// Prepares for the positions of `s`, from 0, with a window of at most
+    /// `window` positions. Matches shorter than `min` are left out.
+    pub(crate) fn start(&mut self, s: &[u8], min: u32, window: usize) {
         assert!(s.len() <= 1 << POS_BITS);
         self.window = window;
         let window = window.min(s.len());
@@ -133,10 +115,14 @@ impl Finder {
         }
         self.far.clear();
         if s.len() > window {
-            self.far_log = (window.ilog2() - 1).max(4);
+            self.far_log = (window.ilog2() - 1).clamp(4, 22);
             self.found = [0; FAR_STEP];
             self.far.resize(1 << self.far_log, 0);
         }
+        // Programs need about one slot for 16 positions.
+        self.alike.clear();
+        self.alike
+            .resize((window / 16).next_power_of_two().min(ALIKE), [0; 2]);
         self.load(s, 0, 0, min);
     }
 
@@ -478,7 +464,7 @@ mod tests {
             let mut s: Vec<u8> = (0..n).map(|_| r.below(alpha) as u8).collect();
             let k = r.below(n as u32 / 2) as usize;
             s.copy_within(..k, n - k);
-            f.start(&s, 3);
+            f.start(&s, 3, 1 << POS_BITS);
             let mut out = [Match::default(); MAX_LEN as usize + 1];
             for i in 0..n {
                 // SAFETY: one visit a position, and room for every length.
@@ -503,7 +489,7 @@ mod tests {
             let k = r.below(n as u32 / 2) as usize;
             s.copy_within(..k, n - k);
             let window = 2 * (1 + r.below(150) as usize);
-            f.start_window(&s, 3, window);
+            f.start(&s, 3, window);
             let mut out = [Match::default(); MAX_LEN as usize + 1];
             for i in 0..n {
                 // SAFETY: one visit a position, and room for every length.

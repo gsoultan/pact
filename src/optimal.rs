@@ -524,7 +524,7 @@ impl Optimal {
     #[inline(always)]
     pub(crate) fn run(&mut self, out: &mut Sink) {
         let s = out.src;
-        self.finder.start_window(s, MIN_MATCH as u32, WINDOW);
+        self.finder.start(s, MIN_MATCH as u32, WINDOW);
         let longest = s.len().min(CHUNK);
         let most = longest * 5 + MOST;
         if self.ends.len() < longest {

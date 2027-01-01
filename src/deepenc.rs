@@ -164,7 +164,7 @@ const LIMITS: [usize; 5] = [1, 8, 16, 32, 64];
 const DEAR: u64 = 144;
 /// What one of the other bytes counts extra if it is predicted. They take the
 /// decoder less time.
-const DEAR_OTHER: u64 = 96;
+const DEAR_OTHER: u64 = 64;
 /// For literals, chunks do without that until the model has seen this many literals. What it
 /// has not seen it predicts badly, so otherwise it might never get to learn what
 /// it could use in the rest of the block. More than this makes files a little

@@ -27,6 +27,9 @@ pub(crate) struct Seq {
     pub(crate) off: u32,
 }
 
+/// Positions searched for matches of every length. Before those, only the last
+/// place with the same few bytes is known.
+const WINDOW: usize = (24 << 20) >> (2 * lz::SMALLER);
 /// How much text is parsed at a time. No match goes past the end of its part.
 pub(crate) const PART: usize = 1 << (17 - lz::SMALLER);
 /// Ways to a position that are kept the second time.
@@ -995,7 +998,7 @@ impl Parser {
         s: &[u8],
         mut out: impl FnMut(&[Seq], usize) -> bool,
     ) {
-        self.finder.start(s, MIN_NEW as u32);
+        self.finder.start(s, MIN_NEW as u32, WINDOW);
         let mut state = State::new(lz::FIRST_REPS, 0, 0);
         let mut from = 0;
         while from < s.len() {
@@ -1036,7 +1039,10 @@ impl Parser {
             }
             // SAFETY: `p` is in the block; there is room for the most
             // matches one position can have.
-            let more = unsafe { self.finder.visit(&mut self.matches[n..]) };
+            let more = unsafe {
+                self.finder
+                    .matches(s, &mut self.matches[n..], MIN_NEW as u32)
+            };
             self.finder.note(&self.matches[n..n + more]);
             n += more;
             self.starts[p - from + 1] = n as u32;
