@@ -360,11 +360,13 @@ cargo +nightly fuzz run decompress     # needs cargo-fuzz, run from fuzz/
 cargo run --release --bin pressabench -- -levels 1,3,5 /path/to/silesia.tar
 ```
 
-To release, set `version` in `Cargo.toml`, merge to `main`, then push a matching
-tag. The `release` workflow tests that commit and publishes it to crates.io:
+To release a crate, set `version` in its `Cargo.toml`, merge to `main`, then push
+a matching tag. The `release` workflow tests that commit and publishes the crate
+to crates.io:
 
 ```sh
-git tag v0.3.0 && git push origin v0.3.0
+git tag v0.1.0 && git push origin v0.1.0                              # pressa
+git tag pressa-screen-v0.1.0 && git push origin pressa-screen-v0.1.0  # pressa-screen
 ```
 
 ## License
