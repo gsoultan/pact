@@ -748,21 +748,46 @@ mod tests {
         assert_eq!(flags, FLAG_WEIGHTS | FLAG_START);
     }
 
+    /// Digits, each with a letter that depends on it: few matches, and literals
+    /// that are easy to predict.
+    fn digits(r: &mut Rng, pairs: usize) -> Vec<u8> {
+        let mut pair = || {
+            let digit = r.below(10) as u8;
+            [b'0' + digit, b'a' + 2 * digit + r.below(3) as u8]
+        };
+        (0..pairs).flat_map(|_| pair()).collect()
+    }
+
     /// A start for literals has to earn what it takes.
     #[test]
     fn few_literals_have_no_start() {
         let mut r = Rng::new(29);
         let (mut e, mut d) = (encoders(), decoders());
         for (pairs, flag) in [(100, 0), (1000, FLAG_START)] {
-            let src: Vec<u8> = (0..pairs)
-                .flat_map(|_| {
-                    let digit = r.below(10) as u8;
-                    [b'0' + digit, b'a' + 2 * digit + r.below(3) as u8]
-                })
-                .collect();
+            let src = digits(&mut r, pairs);
             let enc = check(&mut e, &mut d, &src, &format!("{pairs} pairs")).unwrap();
             assert_eq!(enc[1], 0, "no literals are plain");
             assert_eq!(enc[0] & FLAG_START, flag, "{pairs} pairs");
+        }
+    }
+
+    /// A chunk without literals does not use up the start: the next one that
+    /// predicts some may still bring it.
+    #[test]
+    fn chunks_without_literals_keep_the_start() {
+        let mut r = Rng::new(31);
+        let (mut e, mut d) = (encoders(), decoders());
+        for copy in [false, true] {
+            // Noise, then one match from before the end of its chunk until
+            // after the end of the next.
+            let n = lz::CHUNK - 1000;
+            let mut src = noise(&mut r, n);
+            while src.len() < 2 * lz::CHUNK + 10 {
+                src.push(if copy { src[src.len() - n] } else { 0 });
+            }
+            src.extend(digits(&mut r, 50_000));
+            let enc = check(&mut e, &mut d, &src, &format!("copy: {copy}")).unwrap();
+            assert_eq!(enc[..2], [0, 1], "all of the noise is plain");
         }
     }
 

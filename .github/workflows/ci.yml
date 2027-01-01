@@ -17,6 +17,10 @@ jobs:
       # Sums that fit 64 bits may not fit 32.
       - run: rustup target add i686-unknown-linux-musl
       - run: cargo test -p pressa --release --target i686-unknown-linux-musl
+      # Many more mixed blocks, in the small chunks that the fuzzers get.
+      - run: cargo test -p pressa --release --test mixed
+        env:
+          RUSTFLAGS: --cfg fuzzing
   fuzz:
     runs-on: ubuntu-latest
     steps:

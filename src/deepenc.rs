@@ -162,13 +162,13 @@ const LIMITS: [usize; 5] = [1, 8, 16, 32, 64];
 /// What a literal that is not plain counts extra for the time it takes the
 /// decoder, in 1/256 of a bit.
 const DEAR: u64 = 144;
-/// How many literals the model may see before that counts. What it has not seen
-/// it predicts badly, so otherwise it might never get to learn what it could
-/// use in the rest of the block. More than this makes files a little smaller
-/// still, but decoding clearly slower.
-const LEARN: u64 = 1 << 15;
-/// How much of the block must still be to come for that.
-const LATER: usize = 1 << 20;
+/// Chunks do without that until the model has seen this many literals. What it
+/// has not seen it predicts badly, so otherwise it might never get to learn what
+/// it could use in the rest of the block. More than this makes files a little
+/// smaller still, but decoding clearly slower.
+const LEARN: u64 = 1 << (15 - lz::SMALLER);
+/// But only if at least this much of the block comes after the chunk.
+const LATER: usize = 1 << (20 - lz::SMALLER);
 
 /// The last of the [`LIMITS`] that a run of `n` literals reaches.
 #[inline(always)]
@@ -444,7 +444,8 @@ impl Writer {
     }
 
     /// Decides which literals are plain, lists those and models the others.
-    /// Returns how long a run must be to be plain, or 0 if none are.
+    /// Returns how long a run must be to be plain, or 0 if none are. The first
+    /// chunk that returns anything but 1 is the one that may bring a start.
     fn literals(&mut self, c: &Chunk, flags: &mut u8) -> u8 {
         self.plain.clear();
         // How often each byte comes, as it is and as a delta.
@@ -460,7 +461,8 @@ impl Writer {
         });
         let all = sizes.iter().sum::<u64>();
         if all == 0 {
-            return 0;
+            // Not 0: that would use up the start, see `fresh`.
+            return 1;
         }
         // The cost of plain literals from each limit on, and whether deltas
         // are cheaper. Those have to earn the time they take.

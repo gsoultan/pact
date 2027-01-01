@@ -48,6 +48,8 @@ fn main() {
     }
     let src = std::fs::read(&input).unwrap_or_else(|e| fail(&e));
     let (res, name) = if decompress {
+        // The library stops at 1 GiB unless told otherwise.
+        opt.max_output = usize::MAX;
         let res = pressa::decompress(&src, &opt).unwrap_or_else(|e| fail(&e));
         let name = out.unwrap_or_else(|| {
             // `.pact` is what the tool wrote before it was renamed.
