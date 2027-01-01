@@ -88,9 +88,9 @@ const FILTERED: u8 = 8;
 const DEEP_LEVEL: u32 = 9;
 /// It does not try that coder on shorter blocks, where it hardly ever wins.
 const DEEP_FROM: usize = 1 << 13;
-/// The first level that looks for programs to filter. Below it, undoing the
-/// filter would take longer than the rest of decompression.
-const FILTER_FROM: u32 = DEEP_LEVEL;
+/// The first level that looks for programs to filter. At the levels below,
+/// undoing the filter would take about as long as the rest of decompression.
+const FILTER_FROM: u32 = 3;
 const END_MARK: u8 = 0xFF;
 const HEADER_LEN: usize = 15;
 const BLOCK_HEADER_LEN: usize = 9;
@@ -363,13 +363,14 @@ fn block_log_for(level: u32, block_log: u32) -> u32 {
     }
 }
 
-/// How many raw bytes go in each block. Level 10 stops just short of
-/// 16 MiB, the most its transform can index.
+/// How many raw bytes go in each block. Level 10 stops just short of 16 MiB,
+/// the most its transform can index, at a multiple of 4 KiB: the filter only
+/// finds tables that are aligned in their block.
 fn block_size(level: u32, block_log: u32) -> usize {
     if level < MAX_LEVEL {
         1 << block_log
     } else {
-        (1usize << block_log).min(bwt::MAX_BLOCK)
+        (1usize << block_log).min(bwt::MAX_BLOCK & !0xFFF)
     }
 }
 
@@ -913,6 +914,59 @@ mod tests {
                 assert_eq!(enc.len() == 1, typ.is_none());
             }
         }
+    }
+
+    /// The filter needs every block to start as aligned as the first, and no
+    /// coder takes more than its limit.
+    #[test]
+    fn blocks_start_aligned() {
+        for level in MIN_LEVEL..=MAX_LEVEL {
+            for log in MIN_BLOCK_LOG..=MAX_BLOCK_LOG {
+                let log = block_log_for(level, log);
+                let n = block_size(level, log);
+                assert!(n.is_multiple_of(4096) && n <= 1 << log);
+                assert!(level < MAX_LEVEL || n <= bwt::MAX_BLOCK);
+            }
+        }
+    }
+
+    /// Programs go through the filter before any of the coders.
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn programs_are_filtered() {
+        let mut r = Rng::new(29);
+        let all = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let src = &all[..all.len().min(1 << 20)];
+        let pack = |src: &[u8], level| {
+            let opt = Options {
+                checksum: false,
+                ..Options::level(level)
+            };
+            let frame = compress(src, &opt);
+            (frame[HEADER_LEN], frame)
+        };
+        let filtered = |src: &&[u8]| pack(src, FILTER_FROM).0 & FILTERED != 0;
+        let small = all.chunks(1 << 15).find(filtered).unwrap();
+        for (level, coder) in [(3, BLOCK_LZ), (9, BLOCK_DEEP), (10, BLOCK_BWT)] {
+            let (typ, frame) = pack(src, level);
+            assert_eq!(typ, coder | FILTERED);
+            assert!(decompress(&frame, &Options::default()).unwrap() == src);
+            // Damage must not panic.
+            let (typ, seed) = pack(small, level);
+            assert!(typ & FILTERED != 0);
+            for _ in 0..if level < MAX_LEVEL { 300 } else { 30 } {
+                let mut bad = seed.clone();
+                for _ in 0..1 + r.below(3) {
+                    // The numbers at the front matter most.
+                    let far = if r.below(2) == 0 { 40 } else { bad.len() };
+                    let at = HEADER_LEN + r.below((far - HEADER_LEN) as u32) as usize;
+                    bad[at] = r.next() as u8;
+                }
+                let _ = decompress(&bad, &Options::default());
+            }
+        }
+        // It would take the lower levels too long.
+        assert_eq!(pack(src, FILTER_FROM - 1).0, BLOCK_LZ);
     }
 
     #[test]

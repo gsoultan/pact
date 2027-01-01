@@ -635,6 +635,18 @@ fn is_arm64(unit: &[u8], begun: bool) -> bool {
     open == 0 && seen >= if begun { 1 } else { 2 }
 }
 
+/// Whether a unit is plain text, going by the first bytes of each quarter.
+/// That is quick to tell, and code and tables never look like it.
+fn is_text(unit: &[u8]) -> bool {
+    unit.chunks(UNIT / 4).all(|quarter| {
+        let Some(bytes) = quarter.first_chunk::<32>() else {
+            return false;
+        };
+        // The compiler makes a vector of this.
+        (bytes.iter()).fold(true, |all, b| all & (b'\t'..0x80).contains(b))
+    })
+}
+
 /// If a unit is part of a table of numbers that grow, says of which kind and
 /// how far into the unit the first record is.
 fn numbers(unit: &[u8]) -> Option<(Kind, usize)> {
@@ -738,6 +750,9 @@ fn holds(
     if on == Some(Kind::Arm64) && is_arm64(unit, true) {
         return Some((Kind::Arm64, from, to));
     }
+    if is_text(unit) {
+        return None;
+    }
     if let Some((kind, skip)) = numbers(unit) {
         return Some((kind, from + skip, to));
     }
@@ -760,14 +775,23 @@ fn find(raw: &[u8], runs: &mut Vec<Run>) {
     let mut sum = Look::default();
     // Where the last code ends, and where its program begins.
     let (mut last, mut base) = (0, 0);
-    let mut from = 0;
+    // In a large block, only every other unit is looked at until one holds
+    // something. All units before `next` have been looked at.
+    let stride = if raw.len() < 1 << 20 { UNIT } else { 2 * UNIT };
+    let (mut from, mut next, mut sure) = (0, 0, 0);
     while from < raw.len() {
         let run = runs.last_mut().filter(|r| r.to == from);
         let on = run.as_ref().map(|r| r.kind);
         let Some((kind, first, to)) = holds(raw, from, on, &mut sum) else {
-            from += UNIT;
+            next = from + UNIT;
+            from += if from < sure { UNIT } else { stride };
             continue;
         };
+        if next < from {
+            // It may have started in a unit that was left out.
+            (from, sure) = (next, from);
+            continue;
+        }
         let same = |r: &Run| match kind.first() {
             None => r.kind == kind || r.kind.is_x86() && kind.is_x86(),
             // The records of unwind entries have been followed to their end.
@@ -795,7 +819,7 @@ fn find(raw: &[u8], runs: &mut Vec<Run>) {
         if kind.first().is_none() {
             last = to;
         }
-        from = to;
+        (from, next) = (to, to);
     }
 }
 
@@ -2588,6 +2612,14 @@ mod tests {
         }
     }
 
+    /// The size at the default level without the filter.
+    fn packed(b: &[u8]) -> usize {
+        let mut out = Vec::new();
+        let mut coder = crate::Coder::new(crate::DEFAULT_LEVEL);
+        coder.encode(&mut out, b, b.len()).expect("shrinks");
+        out.len()
+    }
+
     /// Runs `forward` and checks that the decoder agrees.
     fn forward(raw: &[u8]) -> Option<(Vec<Run>, Vec<u8>)> {
         let mut e = Encoder::new();
@@ -2626,6 +2658,27 @@ mod tests {
         }
     }
 
+    /// The search leaves out units of large blocks, but not the one where a
+    /// program starts.
+    #[test]
+    fn finds_code_in_large_blocks() {
+        let mut r = Rng::new(9);
+        let part = code(&mut r, 9 * UNIT, Kind::X64);
+        for lead in 256..260 {
+            let mut raw = bytes(&mut r, lead * UNIT, true);
+            raw.extend_from_slice(&part);
+            raw.extend_from_slice(&bytes(&mut r, lead * UNIT, true));
+            let (runs, _) = forward(&raw).unwrap();
+            let run = Run {
+                from: lead * UNIT,
+                to: (lead + 9) * UNIT,
+                kind: Kind::X64,
+                base: 0,
+            };
+            assert_eq!(runs, [run]);
+        }
+    }
+
     #[test]
     fn finds_arm64_code() {
         let mut r = Rng::new(8);
@@ -2642,7 +2695,6 @@ mod tests {
             base: 3 * UNIT,
         };
         assert_eq!(runs, [run]);
-        let packed = |b: &[u8]| crate::compress(b, &crate::Options::level(3)).len();
         assert!(packed(&x) < packed(&raw));
         // Before linking there is nothing to gain.
         assert!(forward(&arm_code(&mut r, 20 * UNIT, false)).is_none());
@@ -2664,7 +2716,6 @@ mod tests {
                 let first = if kind == Kind::Pairs { 0 } else { skip };
                 assert_eq!(runs[0].base, UNIT + first);
                 assert!(runs[0].to > end - UNIT && runs[0].to < end + UNIT);
-                let packed = |b: &[u8]| crate::compress(b, &crate::Options::level(3)).len();
                 let (before, after) = (packed(&raw), packed(&x));
                 assert!(5 * after < 4 * before, "{kind:?} {before} to {after}");
             }
@@ -2705,7 +2756,6 @@ mod tests {
         let (runs, x) = forward(raw).unwrap();
         assert!(runs.iter().any(|r| r.kind == Kind::X64), "{runs:?}");
         assert!(!runs.iter().any(|r| r.kind == Kind::X86), "{runs:?}");
-        let packed = |b: &[u8]| crate::compress(b, &crate::Options::level(3)).len();
         let (before, after) = (packed(raw), packed(&x));
         assert!(after < before - before / 20, "{before} to {after}");
     }

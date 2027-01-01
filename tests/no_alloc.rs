@@ -1,9 +1,9 @@
 //! Proves that warmed-up contexts do not allocate, in either direction, at
-//! any level. From level 8 on, sorting suffixes takes working memory that
-//! depends on the data, and from level 9 on so do programs: those compressors
-//! are warm once they have seen the like of it. All others are warm after one
-//! block of the full size. The counting allocator is per process, so this has
-//! its own test binary with a single test.
+//! any level. From level 3 on, programs take memory of their own, and from
+//! level 8 on so does sorting suffixes, which depends on the data: those
+//! compressors are warm once they have seen the like of it. All others are
+//! warm after one block of the full size. The counting allocator is per
+//! process, so this has its own test binary with a single test.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
