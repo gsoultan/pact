@@ -14,6 +14,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo test --workspace --release
+      # What release.yml will upload to crates.io must build on its own.
+      - run: cargo package -p pressa --locked
       # Sums that fit 64 bits may not fit 32.
       - run: rustup target add i686-unknown-linux-musl
       - run: cargo test -p pressa --release --target i686-unknown-linux-musl

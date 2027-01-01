@@ -61,7 +61,7 @@ receiver use. Streamed frames are ordinary frames, so `pressa::decompress`
 reads them too.
 
 ```sh
-cargo install --git https://github.com/gsoultan/pressa
+cargo install pressa
 pressa -l 3 file          # writes file.pressa
 pressa -d file.pressa     # writes file
 tar c dir | pressa - | ssh host 'pressa -d - | tar x'   # streams, like gzip
@@ -299,6 +299,13 @@ screens.
 cargo test
 cargo +nightly fuzz run decompress     # needs cargo-fuzz, run from fuzz/
 cargo run --release --bin pressabench -- -levels 1,3,5 /path/to/silesia.tar
+```
+
+To release, set `version` in `Cargo.toml`, merge to `main`, then push a matching
+tag. The `release` workflow tests that commit and publishes it to crates.io:
+
+```sh
+git tag v0.3.0 && git push origin v0.3.0
 ```
 
 ## License

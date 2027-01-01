@@ -1,0 +1,29 @@
+# Pushing a tag such as v0.3.0 publishes that version of pressa to crates.io.
+# Needs the repository secret CARGO_REGISTRY_TOKEN.
+name: release
+on:
+  push:
+    tags: ["v[0-9]*"]
+permissions:
+  contents: read
+jobs:
+  crates-io:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # A published version can never be replaced, so stop on a mistyped tag.
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "pressa") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+      - run: cargo test -p pressa --release --locked
+      - run: cargo package -p pressa --locked
+      # Already built above. --no-verify keeps the token away from build scripts.
+      - run: cargo publish -p pressa --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
