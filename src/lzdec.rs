@@ -43,10 +43,9 @@ struct Chunk<'a> {
     offs: &'a [u32],
     n_offs: usize,
     longs: &'a [u8],
+    /// Literals, with [`SLACK`] more bytes readable for short copies.
     lits: &'a [u8],
-    /// Literals that end by here can be taken with short copies: [`SLACK`]
-    /// more bytes are readable.
-    fast_lits: usize,
+    n_lits: usize,
 }
 
 /// Sequences unpacked at a time.
@@ -167,22 +166,23 @@ impl Decoder {
         }
         let [lit_code, cmd_code, len_code, off_code] = &mut self.codes;
         let raw = lit_code.decode_or_borrow(&mut self.lits, n_lits, src, &mut p)?;
-        let (lits, after) = match raw {
-            // Raw literals are used in place.
-            Some(raw) if n_lits + src.len() - p >= SLACK => (raw, src.len() - p),
-            // Even a copy of none would read past the end of the input.
-            Some(raw) => {
-                self.lits[..n_lits].copy_from_slice(raw);
-                (&self.lits[..n_lits], SLACK)
-            }
-            None => (&self.lits[..n_lits], SLACK),
-        };
         let delta = flags & FLAG_DELTA != 0;
         if n_seqs == 0 {
-            st.last_literals(lits, delta)?;
+            st.last_literals(raw.unwrap_or(&self.lits[..n_lits]), delta)?;
             return Ok(p);
         }
-        let fast_lits = n_lits.min(n_lits + after - SLACK);
+        // Raw literals are used in place, unless the input ends so soon after
+        // them that short copies could read past it.
+        let lits = match raw {
+            None => &self.lits[..],
+            Some(raw) => match src.get(p - n_lits..p + SLACK) {
+                Some(lits) => lits,
+                None => {
+                    self.lits[..n_lits].copy_from_slice(raw);
+                    &self.lits
+                }
+            },
+        };
 
         let n_offs = number(&mut p, n_seqs)?;
         let n_lens = number(&mut p, 2 * n_seqs)?;
@@ -222,7 +222,7 @@ impl Decoder {
             n_offs,
             longs,
             lits,
-            fast_lits,
+            n_lits,
         };
         let used = match (self.fast_x86, delta) {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
@@ -234,7 +234,7 @@ impl Decoder {
             (_, false) => run::<Plain, false>(st, &c),
             (_, true) => run::<Plain, true>(st, &c),
         }?;
-        st.last_literals(&lits[used..], delta)?;
+        st.last_literals(&lits[used..n_lits], delta)?;
         Ok(p)
     }
 }
@@ -684,7 +684,7 @@ fn run<K: Kernel, const DELTA: bool>(st: &mut State, c: &Chunk) -> Result<usize,
         let long = b.big[..sums.big].iter().map(|&v| v as usize).max();
         let long = long.unwrap_or(0) * sums.big;
         let sure = st.op + sums.total + long <= room
-            && lp + sums.lits + long <= c.fast_lits
+            && lp + sums.lits + long <= c.n_lits
             && sums.nearest > 0
             && sums.farthest as usize <= st.op
             && last <= st.op;
@@ -716,7 +716,6 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
 ) -> Result<usize, Error> {
     // A sequence that ends by here may write SLACK bytes too many.
     let fast_out = st.out.len().saturating_sub(SLACK + 16);
-    let fast_lits = c.fast_lits;
     let mut op = st.op;
     let mut base = st.out.as_mut_ptr();
     let lits = c.lits.as_ptr();
@@ -735,9 +734,9 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
         }
         let mid = op + ll;
         let end = mid + ml;
-        if !SURE && (end > fast_out || lp + ll > fast_lits || (DELTA && op < last)) {
+        if !SURE && (end > fast_out || lp + ll > c.n_lits || (DELTA && op < last)) {
             st.op = op;
-            let rest = c.lits.get(lp..).ok_or(Error::Corrupt)?;
+            let rest = c.lits.get(lp..c.n_lits).ok_or(Error::Corrupt)?;
             st.careful(rest, ll, ml, off, DELTA, last)?;
             base = st.out.as_mut_ptr();
             op = end;
@@ -748,9 +747,10 @@ fn copy_batch<K: Kernel, const DELTA: bool, const SURE: bool, const LONG: bool>(
         if !SURE && off.wrapping_sub(1) >= mid {
             return Err(Error::Corrupt);
         }
+        debug_assert!(lp + ll + 32 <= c.lits.len());
         // SAFETY: `end + SLACK + 16 <= out.len()`, copies below write at most
         // 32 bytes past `mid` or `end`, and `off <= mid`. Literal reads end
-        // at most SLACK bytes past `fast_lits`, and those are readable.
+        // at most 32 bytes past `n_lits`, where SLACK bytes are readable.
         unsafe {
             let from = lits.add(lp);
             let to = base.add(op);

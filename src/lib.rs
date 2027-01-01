@@ -33,10 +33,10 @@
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
-mod bitio;
 mod bwt;
 mod cm;
 mod cpu;
+mod fast;
 mod huff;
 mod lz;
 mod lzdec;

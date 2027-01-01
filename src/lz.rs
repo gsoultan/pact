@@ -281,6 +281,35 @@ mod tests {
         }
     }
 
+    /// A last chunk of a few bytes: short copies of its literals must not go
+    /// past the end of the input.
+    #[test]
+    fn tiny_last_chunks() {
+        let mut r = Rng::new(17);
+        let mut decoders = [Decoder::default(), Decoder::default().plain()];
+        for level in 1..=7 {
+            let mut e = Engine::new(level);
+            for case in 0..40 {
+                // Repeats until just after a chunk ends, then two short runs.
+                let part = noise(&mut r, 1000);
+                let n = CHUNK + r.below(64) as usize;
+                let mut src: Vec<u8> = part.iter().cycle().take(n).copied().collect();
+                for b in [7, 9] {
+                    src.resize(src.len() + 60 + r.below(60) as usize, b);
+                }
+                let mut enc = Vec::new();
+                assert!(e.encode(&mut enc, &src).is_some());
+                let enc = enc.into_boxed_slice();
+                for d in &mut decoders {
+                    let mut out = vec![0; src.len()];
+                    d.decode(&mut out, &enc)
+                        .unwrap_or_else(|_| panic!("level {level} case {case}"));
+                    assert!(out == src, "level {level} case {case}");
+                }
+            }
+        }
+    }
+
     /// Damaged blocks must not panic, and both decoders must agree on them.
     #[test]
     fn damage_is_harmless() {
