@@ -27,9 +27,10 @@
 //! A frame is the magic `PACT`, a version byte, a flags byte, the log2 of the
 //! largest block and the u64 content size (or a flag saying it is unknown),
 //! then blocks, then an end byte `0xFF`. Each block is a type byte (0 raw, 3 bwt,
-//! 4 lz), its u32 raw length, its u32 coded length, the coded bytes and, when
-//! flag bit 0 is set, the CRC-32C of the raw bytes. Blocks are independent, so both directions can run them
-//! on many threads. See `docs/format.md` for the full layout.
+//! 4 lz, and 8 more if it holds a program that was filtered first), its u32 raw
+//! length, its u32 coded length, the coded bytes and, when flag bit 0 is set, the
+//! CRC-32C of the raw bytes. Blocks are independent, so both directions can run
+//! them on many threads. See `docs/format.md` for the full layout.
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
@@ -37,6 +38,7 @@ mod bwt;
 mod cm;
 mod cpu;
 mod fast;
+mod filter;
 mod huff;
 mod lz;
 mod lzdec;
@@ -73,6 +75,11 @@ const BLOCK_RAW: u8 = 0;
 /// refused.
 const BLOCK_LZ: u8 = 4;
 const BLOCK_BWT: u8 = 3;
+/// Added to the type of a coded block that went through [`filter`] first.
+const FILTERED: u8 = 8;
+/// The first level that looks for programs to filter. Below it, undoing the
+/// filter would take longer than the rest of decompression.
+const FILTER_FROM: u32 = 9;
 const END_MARK: u8 = 0xFF;
 const HEADER_LEN: usize = 15;
 const BLOCK_HEADER_LEN: usize = 9;
@@ -218,7 +225,7 @@ fn write_header(dst: &mut Vec<u8>, checksum: bool, block_log: u32, size: Option<
 /// type, raw length and body length. The type must not be the end mark.
 fn parse_block_header(h: &[u8], max_raw: usize) -> Result<(u8, usize, usize), Error> {
     let typ = h[0];
-    if typ != BLOCK_RAW && typ != BLOCK_LZ && typ != BLOCK_BWT {
+    if typ != BLOCK_RAW && !matches!(typ & !FILTERED, BLOCK_LZ | BLOCK_BWT) {
         return Err(Error::Corrupt);
     }
     let raw = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
@@ -236,21 +243,21 @@ fn parse_block_header(h: &[u8], max_raw: usize) -> Result<(u8, usize, usize), Er
     Ok((typ, raw, cl))
 }
 
-/// The block engine behind a level. A compressor holds one, so the unequal
+/// The block coder behind a level. A compressor holds one, so the unequal
 /// sizes cost nothing.
 #[allow(clippy::large_enum_variant)]
-enum Engine {
+enum Coder {
     Near(near::Encoder),
     Lz(lzenc::Encoder),
     Bwt(cm::Encoder),
 }
 
-impl Engine {
+impl Coder {
     fn new(level: u32) -> Self {
         match level {
-            ..=1 => Engine::Near(near::Encoder::new()),
-            2..MAX_LEVEL => Engine::Lz(lzenc::Encoder::new(level)),
-            _ => Engine::Bwt(cm::Encoder::new()),
+            ..=1 => Coder::Near(near::Encoder::new()),
+            2..MAX_LEVEL => Coder::Lz(lzenc::Encoder::new(level)),
+            _ => Coder::Bwt(cm::Encoder::new()),
         }
     }
 
@@ -258,8 +265,8 @@ impl Engine {
     #[cfg(test)]
     fn plain(self) -> Self {
         match self {
-            Engine::Near(e) => Engine::Near(e.plain()),
-            Engine::Lz(e) => Engine::Lz(e.plain()),
+            Coder::Near(e) => Coder::Near(e.plain()),
+            Coder::Lz(e) => Coder::Lz(e.plain()),
             bwt => bwt,
         }
     }
@@ -268,10 +275,41 @@ impl Engine {
     /// if it would not shrink.
     fn encode(&mut self, dst: &mut Vec<u8>, raw: &[u8]) -> Option<u8> {
         match self {
-            Engine::Near(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
-            Engine::Lz(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
-            Engine::Bwt(e) => e.encode(dst, raw).then_some(BLOCK_BWT),
+            Coder::Near(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
+            Coder::Lz(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
+            Coder::Bwt(e) => e.encode(dst, raw).then_some(BLOCK_BWT),
         }
+    }
+}
+
+/// Everything a level does to a block.
+struct Engine {
+    filter: Option<filter::Encoder>,
+    coder: Coder,
+}
+
+impl Engine {
+    fn new(level: u32) -> Self {
+        Engine {
+            filter: (level >= FILTER_FROM).then(filter::Encoder::new),
+            coder: Coder::new(level),
+        }
+    }
+
+    /// As [`Coder::encode`], but filters programs first.
+    fn encode(&mut self, dst: &mut Vec<u8>, raw: &[u8]) -> Option<u8> {
+        let at = dst.len();
+        if let Some(f) = &mut self.filter
+            && let Some(filtered) = f.forward(raw, dst)
+        {
+            let typ = self.coder.encode(dst, filtered);
+            // The filtered block can be a bit larger than `raw`.
+            if typ.is_some() && dst.len() - at < raw.len() {
+                return typ.map(|t| t | FILTERED);
+            }
+            dst.truncate(at);
+        }
+        self.coder.encode(dst, raw)
     }
 }
 
@@ -375,10 +413,17 @@ pub struct Decompressor {
     dec: Dec,
 }
 
-/// Per-thread decoding state. The level-10 decoder is large, so it is made
-/// on first use.
+/// Per-thread decoding state.
 #[derive(Default)]
 struct Dec {
+    coders: Coders,
+    filter: filter::Decoder,
+}
+
+/// A decoder for each type of block. The level-10 decoder is large, so it is
+/// made on first use.
+#[derive(Default)]
+struct Coders {
     lz: lzdec::Decoder,
     bwt: Option<Box<cm::Decoder>>,
 }
@@ -456,16 +501,26 @@ impl<'a> Blocks<'a> {
     }
 }
 
-fn decode_block(d: &mut Dec, b: &BlockRef, out: &mut [u8]) -> Result<(), Error> {
-    match b.typ {
-        BLOCK_RAW => out.copy_from_slice(b.body),
-        BLOCK_LZ => d.lz.decode(out, b.body)?,
-        _ => {
-            let dec = d.bwt.get_or_insert_with(|| Box::new(cm::Decoder::new()));
-            if !dec.decode(out, b.body) {
-                return Err(Error::Corrupt);
-            }
+impl Coders {
+    /// Decodes the coded block `body` of type `typ`, filtered or not.
+    fn decode(&mut self, typ: u8, body: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        if typ & !FILTERED == BLOCK_LZ {
+            return self.lz.decode(out, body);
         }
+        let bwt = (self.bwt).get_or_insert_with(|| Box::new(cm::Decoder::new()));
+        bwt.decode(out, body).then_some(()).ok_or(Error::Corrupt)
+    }
+}
+
+fn decode_block(d: &mut Dec, b: &BlockRef, out: &mut [u8]) -> Result<(), Error> {
+    if b.typ == BLOCK_RAW {
+        out.copy_from_slice(b.body);
+    } else if b.typ & FILTERED == 0 {
+        d.coders.decode(b.typ, b.body, out)?;
+    } else {
+        let at = d.filter.begin(b.body, b.raw)?;
+        d.coders.decode(b.typ, &b.body[at..], d.filter.filtered())?;
+        d.filter.inverse(out)?;
     }
     match b.crc {
         Some(c) if crc32c::crc32c(out) != c => Err(Error::Checksum),

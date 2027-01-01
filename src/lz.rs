@@ -162,7 +162,7 @@ pub(crate) unsafe fn copy32(from: *const u8, to: *mut u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Engine;
+    use crate::Coder;
     use crate::huff;
     use crate::lzdec::Decoder;
     use crate::parse::MAX_LEVEL;
@@ -231,8 +231,8 @@ mod tests {
     fn round_trips_every_level() {
         let mut decoders = [Decoder::default(), Decoder::default().plain()];
         for level in 1..=MAX_LEVEL {
-            let mut e = Engine::new(level);
-            let mut plain = Engine::new(level).plain();
+            let mut e = Coder::new(level);
+            let mut plain = Coder::new(level).plain();
             for (i, src) in corpus().iter().enumerate() {
                 let (mut enc, mut same) = (b"x".to_vec(), Vec::new());
                 let shrank = e.encode(&mut enc, src).is_some();
@@ -261,7 +261,7 @@ mod tests {
     fn random_round_trips() {
         let mut r = Rng::new(13);
         let mut d = Decoder::default();
-        let mut encoders: Vec<_> = (1..=MAX_LEVEL).map(Engine::new).collect();
+        let mut encoders: Vec<_> = (1..=MAX_LEVEL).map(Coder::new).collect();
         for case in 0..3000 {
             let n = r.below(5000) as usize;
             let alpha = 1 + r.below(8);
@@ -288,7 +288,7 @@ mod tests {
         let mut r = Rng::new(17);
         let mut decoders = [Decoder::default(), Decoder::default().plain()];
         for level in 1..=7 {
-            let mut e = Engine::new(level);
+            let mut e = Coder::new(level);
             for case in 0..40 {
                 // Repeats until just after a chunk ends, then two short runs.
                 let part = noise(&mut r, 1000);
@@ -317,7 +317,7 @@ mod tests {
         let (mut d, mut plain) = (Decoder::default(), Decoder::default().plain());
         let mut seeds = Vec::new();
         for level in [1, 2, 3, 5, 8] {
-            let mut e = Engine::new(level);
+            let mut e = Coder::new(level);
             for src in &corpus()[3..] {
                 let src = &src[..src.len().min(20_000)];
                 let mut enc = Vec::new();
