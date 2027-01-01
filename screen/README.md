@@ -1,4 +1,4 @@
-# pact-screen
+# pressa-screen
 
 Compression for screen sharing, made for Argus. Each captured frame
 becomes one packet at once, with no lookahead and no buffering, and the
@@ -17,10 +17,10 @@ core on average. Once warmed up it allocates nothing, and it has no `unsafe`
 code.
 
 ```rust
-use pact_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat};
+use pressa_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat};
 
 let mut enc = Encoder::new(EncoderConfig::default());
-let mut packet = Vec::with_capacity(pact_screen::max_packet_len(w, h));
+let mut packet = Vec::with_capacity(pressa_screen::max_packet_len(w, h));
 // For each capture (BGRX, as DXGI, X11 and ScreenCaptureKit give it):
 let frame = Frame::new(&pixels, w, h, stride, PixelFormat::Bgrx);
 enc.encode(&frame, &mut packet)?; // send `packet`
@@ -111,19 +111,19 @@ less the time to read the PNG frames).
 
 | codec | typing | scroll | terminal | switching | dashboard | all | quality | encode ms/frame |
 |---|---:|---:|---:|---:|---:|---:|---|---:|
-| **pact-screen** | 9,558x | 2,859x | 3,181x | 623x | 445x | 1,273x | lossless | 4.8 |
-| pact-screen fast | 6,803x | 2,239x | 3,607x | 968x | 320x | 1,185x | lossless | 1.5 |
-| pact-screen no cache | 9,549x | 2,867x | 2,505x | 242x | 439x | 808x | lossless | 6.7 |
-| pact-screen pictures q85 | 9,558x | 2,859x | 3,181x | 623x | 626x | 1,454x | lossy pictures (51.1 dB), rest exact | 5.2 |
-| pact-screen pictures q70 | 9,558x | 2,859x | 3,181x | 623x | 639x | 1,464x | lossy pictures (48.5 dB), rest exact | 5.3 |
-| pact-screen pictures q85 then exact after 10 still frames | 9,558x | 2,859x | 3,181x | 623x | 428x | 1,252x | lossy pictures (57.1 dB), rest exact | 5.4 |
+| **pressa-screen** | 9,558x | 2,859x | 3,181x | 623x | 445x | 1,273x | lossless | 4.8 |
+| pressa-screen fast | 6,803x | 2,239x | 3,607x | 968x | 320x | 1,185x | lossless | 1.5 |
+| pressa-screen no cache | 9,549x | 2,867x | 2,505x | 242x | 439x | 808x | lossless | 6.7 |
+| pressa-screen pictures q85 | 9,558x | 2,859x | 3,181x | 623x | 626x | 1,454x | lossy pictures (51.1 dB), rest exact | 5.2 |
+| pressa-screen pictures q70 | 9,558x | 2,859x | 3,181x | 623x | 639x | 1,464x | lossy pictures (48.5 dB), rest exact | 5.3 |
+| pressa-screen pictures q85 then exact after 10 still frames | 9,558x | 2,859x | 3,181x | 623x | 428x | 1,252x | lossy pictures (57.1 dB), rest exact | 5.4 |
 | argus today (tiles + RLE + moves) | 1,061x | 251x | 29x | 15x | 107x | 46x | lossless | 16.2 |
 | argus today + zstd-3 | 1,870x | 486x | 192x | 74x | 162x | 200x | lossless | 17.0 |
 | zstd-1 per frame | 61x | 41x | 40x | 45x | 9x | 28x | lossless | 3.2 |
 | zstd-3 per frame | 77x | 51x | 96x | 70x | 10x | 37x | lossless | 3.8 |
 | zstd-19 per frame | 104x | 71x | 142x | 98x | 13x | 49x | lossless | 325.0 |
 | lz4 per frame | 31x | 20x | 12x | 18x | 7x | 15x | lossless | 3.7 |
-| pact-3 per frame | 73x | 49x | 84x | 66x | 10x | 36x | lossless | 4.7 |
+| pressa-3 per frame | 73x | 49x | 84x | 66x | 10x | 36x | lossless | 4.7 |
 | zstd-3 on frame XOR previous | 2,846x | 21x | 50x | 25x | 127x | 42x | lossless | 4.2 |
 | png (each frame) | 43x | 26x | 16x | 24x | 10x | 20x | lossless | 41.0 |
 | qoi (each frame) | 33x | 17x | 10x | 16x | 11x | 15x | lossless | 16.6 |
@@ -139,7 +139,7 @@ less the time to read the PNG frames).
 | vp9 realtime crf32 (lossy) | 3,786x | 58x | 67x | 45x | 1,261x | 89x | lossy, 35.3 dB to 44.8 dB PSNR | 39.9 |
 | av1 svt preset10 crf35 screen tools (lossy) | 7,360x | 1,074x | 1,799x | 52x | 2,935x | 270x | lossy, 35.6 dB to 49.2 dB PSNR | 104.7 |
 
-| pact-screen is smaller than | typing | scroll | terminal | switching | dashboard | all bytes | geometric mean |
+| pressa-screen is smaller than | typing | scroll | terminal | switching | dashboard | all bytes | geometric mean |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | zstd-3 per frame | 124.2x | 55.9x | 33.2x | 8.9x | 43.9x | 34.4x | 39.0x |
 | zstd-19 per frame | 92.1x | 40.4x | 22.4x | 6.4x | 34.7x | 26.0x | 28.4x |
@@ -152,13 +152,13 @@ less the time to read the PNG frames).
 
 What the table says:
 
-- Against **general compressors** on whole frames (zstd, LZ4, pact itself),
-  pact-screen is 9 to 124 times smaller depending on the session, and 34
+- Against **general compressors** on whole frames (zstd, LZ4, pressa itself),
+  pressa-screen is 9 to 124 times smaller depending on the session, and 34
   times smaller overall than zstd level 3, at 1.3 times zstd-3's CPU time
   (less than zstd-3 on the dashboard and when typing, more where much
   new text appears at once). The win is smallest when switching windows, where zstd also finds
   the repeated lines of text, and largest when typing, where almost nothing
-  changes and pact-screen sends almost nothing.
+  changes and pressa-screen sends almost nothing.
 - The **fast mode** takes less CPU than zstd level 3 to encode on every
   session, less than half overall (1.5 ms a frame against 3.8), and is 32
   times smaller. Decoding takes half of zstd's time overall, and as long as
@@ -185,19 +185,19 @@ What the table says:
   smaller overall. The closest is x264's slowest lossless preset on the
   dashboard, 13% larger at nineteen times the CPU.
 - Against **lossy video codecs** set up for real-time screen sharing,
-  pact-screen is 7 to 14 times smaller than H.264, H.265 and VP9 overall,
+  pressa-screen is 7 to 14 times smaller than H.264, H.265 and VP9 overall,
   and 4.7 times smaller than SVT-AV1 with its screen content tools, smaller
   on four of the five sessions, while spending a fifteenth of AV1's CPU and
   losing nothing: those codecs reach 30 to 49 dB PSNR, which shows as soft
   or smeared text.
 - The one session a lossy codec sends in fewer bytes is the **dashboard**
   (a photo, a chart redrawn every frame, counters): AV1 takes 85 KB and
-  H.264 179 KB, at 38 and 37 dB. pact-screen takes 559 KB exactly, or 389 KB
+  H.264 179 KB, at 38 and 37 dB. pressa-screen takes 559 KB exactly, or 389 KB
   with lossy pictures at quality 70 (48.5 dB, text and chart exact). Those
   bytes buy the quality: SVT-AV1 stays at 38.1 dB on this session however
   many bytes it is given (339 KB at its best setting), because it carries
   colour at half resolution, and x264 with full colour needs 508 KB to
-  reach 50 dB and 762 KB to reach 53 dB, more than pact-screen needs for
+  reach 50 dB and 762 KB to reach 53 dB, more than pressa-screen needs for
   the exact pixels.
 
 Decoding takes 0.4 to 6.2 ms a frame (0.2 to 1.3 in fast mode). The worst

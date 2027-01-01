@@ -1,23 +1,23 @@
 //! Compresses and decompresses files.
 //!
 //! ```text
-//! pact [-l level] [-d] [-T threads] [-o out] file
+//! pressa [-l level] [-d] [-T threads] [-o out] file
 //! ```
 //!
 //! With `-` as the file, reads standard input and streams to standard output
 //! (or to `-o out`), holding only one block in memory, as in
-//! `tar c dir | pact - | ssh host 'pact -d - | tar x'`.
+//! `tar c dir | pressa - | ssh host 'pressa -d - | tar x'`.
 
 use std::io::{self, Read, Write};
 use std::process::exit;
 
 fn usage() -> ! {
-    eprintln!("usage: pact [-l level] [-d] [-T threads] [-o out] file");
+    eprintln!("usage: pressa [-l level] [-d] [-T threads] [-o out] file");
     exit(2)
 }
 
 fn main() {
-    let mut opt = pact::Options::default();
+    let mut opt = pressa::Options::default();
     let (mut decompress, mut out, mut input) = (false, None::<String>, None::<String>);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -50,16 +50,19 @@ fn main() {
     let (res, name) = if decompress {
         // The library stops at 1 GiB unless told otherwise.
         opt.max_output = usize::MAX;
-        let res = pact::decompress(&src, &opt).unwrap_or_else(|e| fail(&e));
-        let name = out.unwrap_or_else(|| match input.strip_suffix(".pact") {
-            Some(s) => s.to_string(),
-            None => format!("{input}.out"),
+        let res = pressa::decompress(&src, &opt).unwrap_or_else(|e| fail(&e));
+        let name = out.unwrap_or_else(|| {
+            // `.pact` is what the tool wrote before it was renamed.
+            let stem = [".pressa", ".pact"]
+                .iter()
+                .find_map(|ext| input.strip_suffix(ext));
+            stem.map_or_else(|| format!("{input}.out"), str::to_string)
         });
         (res, name)
     } else {
         (
-            pact::compress(&src, &opt),
-            out.unwrap_or_else(|| format!("{input}.pact")),
+            pressa::compress(&src, &opt),
+            out.unwrap_or_else(|| format!("{input}.pressa")),
         )
     };
     std::fs::write(&name, &res).unwrap_or_else(|e| fail(&e));
@@ -75,10 +78,10 @@ fn stream(decompress: bool, level: u32, out: Option<&str>) -> io::Result<()> {
     let mut w = io::BufWriter::with_capacity(1 << 16, w);
     let r = io::BufReader::with_capacity(1 << 16, io::stdin().lock());
     if decompress {
-        io::copy(&mut pact::stream::Decoder::new(r), &mut w)?;
+        io::copy(&mut pressa::stream::Decoder::new(r), &mut w)?;
         w.flush()
     } else {
-        let mut e = pact::stream::Encoder::new(w, level);
+        let mut e = pressa::stream::Encoder::new(w, level);
         copy_all(r, &mut e)?;
         e.finish()?.flush()
     }
@@ -98,6 +101,6 @@ fn copy_all(mut r: impl Read, w: &mut impl Write) -> io::Result<()> {
 }
 
 fn fail(e: &dyn std::fmt::Display) -> ! {
-    eprintln!("pact: {e}");
+    eprintln!("pressa: {e}");
     exit(1)
 }

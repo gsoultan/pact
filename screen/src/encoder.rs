@@ -129,7 +129,7 @@ impl Encoder {
         match Encoder::try_new(cfg) {
             Ok(e) => e,
             Err(_) => panic!(
-                "pact-screen: cache_tiles must be 0 or a power of two up to {MAX_CACHE_TILES}"
+                "pressa-screen: cache_tiles must be 0 or a power of two up to {MAX_CACHE_TILES}"
             ),
         }
     }

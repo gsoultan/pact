@@ -3,7 +3,7 @@
 // Any small screen, any few frames: what comes out is what went in, and with
 // lossy pictures on, it is exact once the screen holds still.
 use libfuzzer_sys::fuzz_target;
-use pact_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat};
+use pressa_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat};
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 4 {

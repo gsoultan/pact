@@ -8,19 +8,19 @@
 //! ```
 //! use std::io::{Read, Write};
 //!
-//! let mut enc = pact::stream::Encoder::new(Vec::new(), 3);
+//! let mut enc = pressa::stream::Encoder::new(Vec::new(), 3);
 //! enc.write_all(b"first message ")?;
 //! enc.flush()?; // everything written so far can now be decoded
 //! enc.write_all(b"second message")?;
 //! let frame = enc.finish()?;
 //!
 //! let mut out = String::new();
-//! pact::stream::Decoder::new(&frame[..]).read_to_string(&mut out)?;
+//! pressa::stream::Decoder::new(&frame[..]).read_to_string(&mut out)?;
 //! assert_eq!(out, "first message second message");
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
-//! The encoder writes an ordinary pact frame, so [`crate::decompress`] reads
+//! The encoder writes an ordinary pressa frame, so [`crate::decompress`] reads
 //! it too. Unless a size is pledged with [`Encoder::pledged_size`], the
 //! frame header marks its content size as unknown, which the format allows.
 //!
@@ -41,7 +41,7 @@ fn invalid(e: Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
-/// Compresses everything written to it into one pact frame on `W`.
+/// Compresses everything written to it into one pressa frame on `W`.
 ///
 /// Input is gathered into blocks and each full block is compressed and
 /// written as it fills. [`flush`](Write::flush) compresses and writes the
@@ -168,7 +168,7 @@ impl<W: Write> Encoder<W> {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "pact: fewer bytes written than pledged",
+                "pressa: fewer bytes written than pledged",
             ));
         }
         self.w.write_all(&[END_MARK])?;
@@ -186,7 +186,7 @@ impl<W: Write> Write for Encoder<W> {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "pact: more bytes written than pledged",
+                "pressa: more bytes written than pledged",
             ));
         }
         let block = block_size(self.level, self.block_log);
@@ -220,7 +220,7 @@ impl<W: Write> Write for Encoder<W> {
 /// A block's type, raw length, body length and checksum.
 type BlockInfo = (u8, usize, usize, Option<u32>);
 
-/// Decompresses one pact frame read from `R`, a block at a time.
+/// Decompresses one pressa frame read from `R`, a block at a time.
 ///
 /// Reads stop at the frame's end mark, and the reader is left just past it,
 /// so a frame can be followed by other data. Frame headers asking for

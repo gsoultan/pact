@@ -1,4 +1,4 @@
-# pact frame format, version 2 (draft)
+# pressa frame format, version 2 (draft)
 
 All integers are little-endian. `varint` is unsigned LEB128. This format may
 change before v1.0.

@@ -5,7 +5,7 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let mut dec = pact_screen::Decoder::new();
+    let mut dec = pressa_screen::Decoder::new();
     // The first two bytes say where to cut the input into two packets.
     if data.len() < 2 {
         return;

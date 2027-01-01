@@ -1,5 +1,5 @@
 //! The format shared by the encoders (`near` for level 1, `lzenc` for the
-//! others) and the decoder (`lzdec`) of pact's LZ engine, levels 1 to 8.
+//! others) and the decoder (`lzdec`) of pressa's LZ engine, levels 1 to 8.
 //!
 //! A block is a list of chunks of about 256 KiB. Matches may reach back to the
 //! start of the block. A chunk is a list of sequences: copy `ll` literals,

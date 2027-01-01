@@ -86,7 +86,7 @@ fn mixed_pieces_come_back() {
     } else {
         (1 << 18, 4)
     };
-    for level in 1..=pact::MAX_LEVEL {
+    for level in 1..=pressa::MAX_LEVEL {
         for case in 0..rounds {
             let mut r = Rng(case << 8 | level as u64);
             let (mut src, mut what) = (Vec::new(), String::new());
@@ -102,13 +102,13 @@ fn mixed_pieces_come_back() {
                 };
                 what += &format!("{n} {}, ", piece(&mut r, &mut src, n));
             }
-            let opt = pact::Options {
+            let opt = pressa::Options {
                 level,
                 threads: 1,
                 ..Default::default()
             };
-            let enc = pact::compress(&src, &opt);
-            let dec = pact::decompress(&enc, &opt);
+            let enc = pressa::compress(&src, &opt);
+            let dec = pressa::decompress(&enc, &opt);
             assert!(
                 dec.as_ref() == Ok(&src),
                 "level {level}, case {case}: {what}"

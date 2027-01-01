@@ -1,15 +1,15 @@
 [package]
-name = "pact-screen-bench"
+name = "pressa-screen-bench"
 version = "0.0.0"
 edition = "2024"
 publish = false
 
-# Kept out of the main workspace so its dependencies stay out of pact's lock.
+# Kept out of the main workspace so its dependencies stay out of pressa's lock.
 [workspace]
 
 [dependencies]
-pact-screen = { path = ".." }
-pact = { path = "../.." }
+pressa-screen = { path = ".." }
+pressa = { path = "../.." }
 zstd = "0.13"
 lz4_flex = "0.11"
 png = "0.17"

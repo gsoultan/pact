@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pact_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat, max_packet_len};
+use pressa_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat, max_packet_len};
 
 struct Counting;
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);

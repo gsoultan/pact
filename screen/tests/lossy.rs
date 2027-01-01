@@ -1,7 +1,7 @@
 //! Picture tiles: lossy where it is a photo, exact everywhere else, and exact
 //! everywhere once the picture holds still.
 
-use pact_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat, max_packet_len};
+use pressa_screen::{Decoder, Encoder, EncoderConfig, Frame, PixelFormat, max_packet_len};
 
 /// A photo on the right half (smooth, many colours), text-like marks on
 /// white on the left.
