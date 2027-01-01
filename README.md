@@ -82,9 +82,10 @@ longer headers, and this version does not read them.
 
 Levels 1 (fastest) to 8 decompress at 1.5 to 6 GB/s per core. Level 9 is for
 files that are kept: it makes the smallest files for most data, and decompresses
-at 0.4 to 2 GB/s. Level 10 is a different engine. On plain text its files are
-about 15% smaller still, and it compresses faster than level 9, but decompresses
-at only about 30 MB/s. Levels 3 to 10 also recognize programs and filter them
+at 0.4 to 2 GB/s. Level 10 makes each block in two ways, as level 9 does and with
+an engine that sorts it, and keeps the sorted one if that is at least 1/64
+smaller. That is so for plain text, where it can be 20% smaller; such blocks
+decompress at only about 20 MB/s, the others as fast as at level 9. Levels 3 to 10 also recognize programs and filter them
 first.
 
 Blocks are independent, so the one-off functions use every core. They are 4 MiB
@@ -171,24 +172,24 @@ sends 34 times fewer bytes than zstd -3 on the same frames. See its README.
   distances in calls and loads into addresses, and moves the operands of x86
   code into streams of their own. Decoding undoes it from the instructions
   themselves. It makes the Chromium binary about 15% smaller.
-- **Level 10** (`src/bwt.rs`, `src/cm.rs`): each block is sorted with the
-  Burrows-Wheeler transform. The sort puts a third of the suffixes in order
-  by comparing eight bytes at a time, then places the rest from those in two
-  sweeps that fetch text ahead of use (SA-IS); repeats too long for that are
-  sorted as a smaller string, so the time stays
-  in proportion on any input. Sorted text is mostly
-  runs, so it is coded a run at a time: is it the byte from before the last
-  run, if not which byte, and how long is the run. A small logistic mixer
-  predicts the first answer; the byte and the length are 16-way symbols
-  predicted by four adaptive frequency rows whose trust is learned as they
-  go. rANS writes the result. The model takes under 2 MB per block, so it
-  stays in a server core's second-level cache; that alone made the coder a
-  third faster. The decoder undoes the transform in eight interleaved
-  walks, two bytes per memory lookup. Level 10 uses about 3 MB for the
-  model plus about 18 times the block size while compressing and 5 times
-  while decompressing, per thread. Both keep
-  that memory between blocks. Smaller blocks (`block_log`) cut memory in
-  proportion: 4 MiB blocks give 23.34% on Silesia in place of 22.76%.
+- **Level 10** (`src/lzp.rs`, `src/bwt.rs`, `src/cm.rs`) tries level 9's coder
+  on each block, then sorts the block. For that, long repeats are taken out
+  first. They are found by the four bytes before them,
+  so they need no distances, and on JSON that leaves a tenth of the work. The
+  rest is sorted with the Burrows-Wheeler transform. The sort puts a third of
+  the suffixes in order by comparing eight bytes at a time, then places the rest
+  from those in two sweeps that fetch text ahead of use (SA-IS); repeats too
+  long for that are sorted as a smaller string, so the time stays in proportion
+  on any input. It works in six bytes of memory for each byte of text. Sorted
+  text is mostly runs, so it is coded a run at a time: the byte as eight yes/no
+  answers and the length as one or two more. Each answer is predicted by
+  counters in four contexts, a small logistic mixer learns which to trust, and
+  an arithmetic coder writes the result. bzip3 asks eight questions for every
+  byte of the sorted text. The decoder undoes the transform in eight interleaved
+  walks, two bytes per memory lookup. That takes about 1.5 MB for the model plus
+  8 times the block size while compressing and 6 times while decompressing, per
+  thread, and level 9's coder 16 times more while compressing. Both keep that
+  memory between blocks. Smaller blocks (`block_log`) cut memory in proportion.
 - **Entropy** (`src/huff.rs`): canonical Huffman with codes of at most 11 bits
   for all four streams of levels 2 to 8, each cut into eight interleaved parts
   (two if it is short), so the decoder has eight symbols in flight, and takes

@@ -260,16 +260,15 @@ struct Level {
     start: Vec<u32>,
     /// A slot in use by a sweep, or a count, for each symbol.
     next: Vec<u32>,
-    /// First half: LMS positions in text order. Second: at half an LMS
-    /// position, how far the next one is, then its name.
-    halves: Vec<u32>,
+    /// At half an LMS position: how far the next one is, then its name.
+    names: Vec<u32>,
     /// Where each bucket of LMS suffixes starts.
     buckets: Vec<u32>,
     /// The bucket being named.
     group: Vec<Entry>,
-    /// First half: the names that still need sorting, in text order. Second:
-    /// the LMS position of each.
-    kept: Vec<u32>,
+    /// The names that still need sorting, in text order, and then that order,
+    /// if the array has no room for them.
+    spare: Vec<u32>,
 }
 
 /// How many more times to split a group once its LMS stretches are known to
@@ -372,11 +371,6 @@ impl<T: Sym> Namer<'_, T> {
     }
 }
 
-/// The length of [`Level::halves`] for a text of `n` symbols.
-fn half_len(n: usize) -> usize {
-    2 * (n / 2 + 1)
-}
-
 /// Makes `v` at least `n` long and returns its first `n` items, whatever
 /// they hold.
 fn scratch(v: &mut Vec<u32>, n: usize) -> &mut [u32] {
@@ -435,17 +429,22 @@ fn distribute<T: Sym>(s: &[T], lms: &[u32], buckets: &mut [u32], sorted: &mut [u
     }
 }
 
-/// Moves the sorted LMS suffixes from the front of `sa` to the ends of their
-/// symbols' slots and clears the rest.
+/// Counts the first symbols of LMS suffixes.
 #[inline(always)]
-fn place<T: Sym>(s: &[T], lms: &[u32], next: &mut [u32], start: &[u32], sa: &mut [u32]) {
-    next.fill(0);
+fn count<T: Sym>(s: &[T], lms: &[u32], counts: &mut [u32]) {
+    counts.fill(0);
     for &p in lms {
-        next[s[p as usize].idx()] += 1;
+        counts[s[p as usize].idx()] += 1;
     }
-    let (mut left, mut clear) = (lms.len(), s.len());
-    for c in (0..next.len()).rev() {
-        let k = next[c] as usize;
+}
+
+/// Moves the sorted LMS suffixes, `counts` of each symbol, from the front of
+/// `sa` to the ends of their symbols' slots and clears the rest.
+#[inline(always)]
+fn place(counts: &[u32], m: usize, start: &[u32], sa: &mut [u32]) {
+    let (mut left, mut clear) = (m, sa.len());
+    for (c, &k) in counts.iter().enumerate().rev() {
+        let k = k as usize;
         if k > 0 {
             let end = start[c + 1] as usize;
             sa.copy_within(left - k..left, end - k);
@@ -527,22 +526,27 @@ fn sort<T: Sym, G: Goal>(
     let start = scratch(&mut level.start, symbols + 1);
     let next = scratch(&mut level.next, symbols);
 
-    let (lms, names) = scratch(&mut level.halves, half_len(n)).split_at_mut(n / 2 + 1);
-    let lms = list(s, lms, next, start);
-    let m = lms.len();
+    // The LMS positions in text order go to the front of the array. There are
+    // at most half as many as symbols, so once sorted they fit behind that.
+    let half = n / 2 + 1;
+    let m = list(s, &mut sa[..half], next, start).len();
+    sa.copy_within(half - m..half, 0);
 
     if m == 0 {
         sa.fill(0);
     } else {
+        count(s, &sa[..m], next);
         if m > 1 {
             // Put them in buckets by their first symbols, then order and
             // name each bucket.
+            let (front, sorted) = sa.split_at_mut(n - m);
+            let lms = &mut front[..m];
+            let names = scratch(&mut level.names, half);
             for w in lms.windows(2) {
                 names[w[0] as usize / 2] = w[1] - w[0];
             }
             names[lms[m - 1] as usize / 2] = n as u32 - lms[m - 1];
             let buckets = scratch(&mut level.buckets, T::buckets(symbols));
-            let sorted = &mut sa[n - m..];
             distribute(s, lms, buckets, sorted);
             let mut namer = Namer { s, names, name: 0 };
             let group = &mut level.group;
@@ -562,27 +566,47 @@ fn sort<T: Sym, G: Goal>(
                     from = to;
                 }
             }
-            let (names, name) = (namer.names, namer.name);
+            let (names, name) = (namer.names, namer.name as usize);
 
             // Those that share a name are told apart by the names after
             // them, up to the first that is unique. So only they and that
             // one need sorting, as a smaller string made of names.
-            let (reduced, kept) = scratch(&mut level.kept, 2 * m).split_at_mut(m);
             let (mut k, mut before) = (0, 0);
-            for &p in lms {
+            for i in 0..m {
+                let p = lms[i];
                 let name = names[p as usize / 2];
-                reduced[k] = name & !SHARED;
-                kept[k] = p | name & SHARED;
+                lms[k] = p | name & SHARED;
                 k += ((name | before) >> 31) as usize;
                 before = name;
             }
-            let (front, sorted) = sa.split_at_mut(n - m);
             if k > 0 {
-                let order = &mut front[..k];
-                let symbols = name as usize;
+                let (kept, room) = front.split_at_mut(k);
+                let room = match room.len() >= 2 * k {
+                    true => &mut room[..2 * k],
+                    false => scratch(&mut level.spare, 2 * k),
+                };
+                let (reduced, order) = room.split_at_mut(k);
+                for (r, p) in reduced.iter_mut().zip(&*kept) {
+                    *r = names[(p & !SHARED) as usize / 2] & !SHARED;
+                }
+                // Number the names in use without gaps, so that the memory
+                // this takes depends on `k`. There are fewer names than half
+                // the symbols, and what they stood for is not needed again.
+                let dense = &mut names[..name];
+                dense.fill(0);
+                for &r in &*reduced {
+                    dense[r as usize] = 1;
+                }
+                let mut symbols = 0;
+                for d in dense.iter_mut() {
+                    symbols += std::mem::replace(d, symbols);
+                }
+                for r in reduced.iter_mut() {
+                    *r = dense[*r as usize];
+                }
                 sort(
-                    &reduced[..k],
-                    symbols,
+                    reduced,
+                    symbols as usize,
                     order,
                     levels,
                     depth + 1,
@@ -599,12 +623,10 @@ fn sort<T: Sym, G: Goal>(
                     *p = shared.next().unwrap_or(0);
                 }
             }
-            front[..m].copy_from_slice(sorted);
-        } else {
-            sa[0] = lms[0];
+            sa.copy_within(n - m.., 0);
         }
 
-        place(s, lms, next, start, sa);
+        place(next, m, start, sa);
     }
 
     next.copy_from_slice(&start[..symbols]);
@@ -653,7 +675,8 @@ impl Sorter {
             }
         }
         front[..m].copy_from_slice(sorted);
-        place(s, lms, next, start, sa);
+        count(s, lms, next);
+        place(next, m, start, sa);
         next.copy_from_slice(&start[..256]);
         sweep_l(s, sa, next, &mut Suffixes);
         next.copy_from_slice(&start[1..]);
@@ -688,25 +711,34 @@ pub(crate) struct Forward {
 }
 
 impl Forward {
-    /// Writes the transform of `src` to `out` (same length) and, to `rows`,
-    /// the row at which each piece of the text starts. Rows are in
+    /// Returns the transform of `src`, in memory of its own, and writes to
+    /// `rows` the row at which each piece of the text starts. Rows are in
     /// `1..=src.len()`.
-    pub(crate) fn run(&mut self, src: &[u8], out: &mut [u8], rows: &mut [u32]) {
+    pub(crate) fn run(&mut self, src: &[u8], rows: &mut [u32]) -> &mut [u8] {
         let n = src.len();
         let (k, seg) = pieces(n);
-        assert!(n > 0 && n <= MAX_BLOCK && out.len() == n && rows.len() == k);
+        assert!(n > 0 && n <= MAX_BLOCK && rows.len() == k);
         let sa = scratch(&mut self.sa, n);
         let mut goal = Transform::new(rows, seg);
         sort(src, 256, sa, &mut self.levels, 0, &mut goal);
+        // Each entry holds one byte. Pack them four to an entry, front to
+        // back: an entry is written once it and those before it are read.
         // Row 0 is the end marker's. The row of the whole text has no byte.
         let first = rows[0] as usize;
-        out[0] = src[n - 1];
-        for (o, &c) in out[1..first].iter_mut().zip(&sa[..first - 1]) {
-            *o = c as u8;
+        let mut before = src[n - 1];
+        for q in 0..n.div_ceil(4) {
+            let mut word = [0; 4];
+            for (j, w) in (4 * q..n).zip(&mut word) {
+                let c = sa[j] as u8;
+                *w = if j < first { before } else { c };
+                before = c;
+            }
+            sa[q] = u32::from_ne_bytes(word);
         }
-        for (o, &c) in out[first..].iter_mut().zip(&sa[first..]) {
-            *o = c as u8;
-        }
+        // SAFETY: `sa` is at least `n` entries of four initialized bytes each,
+        // any byte is a valid u8, which needs no alignment, and `sa` is not
+        // used while the result borrows `self`.
+        unsafe { std::slice::from_raw_parts_mut(sa.as_mut_ptr().cast::<u8>(), n) }
     }
 }
 
@@ -1030,11 +1062,10 @@ mod tests {
             cases.push((0..n).map(|_| r.below(alpha) as u8).collect());
         }
         for s in &cases {
-            let mut t = vec![0; s.len()];
             let mut rows = vec![0; pieces(s.len()).0];
-            fwd.run(s, &mut t, &mut rows);
+            let t = fwd.run(s, &mut rows);
             let mut back = vec![0; s.len()];
-            assert!(inv.run(&t, &rows, &mut back));
+            assert!(inv.run(t, &rows, &mut back));
             assert_eq!(&back, s);
         }
     }

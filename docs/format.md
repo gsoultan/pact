@@ -344,45 +344,68 @@ or 0 at the start of a lane. `hi(x)` and `lo(x)` are the halves of `x`.
 A bwt block expands to at most 16,777,214 bytes.
 
 ```
-u32 x K  piece rows, little endian, each in 1..=raw len
-chunks   coded transform
+u32      length of the text in the low 24 bits; shortest repeat in the others
+u32 x K  piece rows, little endian, each in 1..=length of the text
+words    coded transform
 ```
 
-The transform is the Burrows-Wheeler transform of the block: the last column
-of its sorted rotations, with the suffixes ordered as if the block ended in a
-symbol smaller than every byte. The block is cut into K pieces: one below
-65,536 bytes, and otherwise 8 pieces of `2 * ceil(raw len / 16)` bytes, the
+If the shortest repeat is 0, the text is the block. Otherwise it is the block
+without its long repeats, see below, and no longer than the block.
+
+The transform is the Burrows-Wheeler transform of the text: the last column
+of its sorted rotations, with the suffixes ordered as if the text ended in a
+symbol smaller than every byte. The text is cut into K pieces: one below
+65,536 bytes, and otherwise 8 pieces of `2 * ceil(length / 16)` bytes, the
 last one shorter. Piece row `i` is the row of the rotation that starts at the
 piece's first byte, so row 0 is the primary index. A decoder may walk the
 pieces side by side.
 
 The transform is coded as a list of runs. Each run is, in order:
 
-1. a yes/no answer: is its byte the one from before the last run?
-2. if not, the byte, as two 16-way symbols, high half first;
-3. its length, as a 16-way symbol and that symbol's plain bits.
+1. its byte, as 8 yes/no answers: the bits, high one first;
+2. the class of its length, as one answer for each class from 0 on, "is it
+   this one?", up to the first yes or class 14;
+3. the plain bits of that class, high one first.
 
-| Length symbol | 0 to 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
+| Class | 0 to 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
 |---|---|---|---|---|---|---|---|---|---|
 | Shortest length | 1 to 8 | 9 | 11 | 15 | 23 | 39 | 71 | 135 | 391 |
 | Plain bits | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 15 |
 
 A run longer than 33,158 bytes is cut into several.
 
-The runs are coded in chunks of 32,768, the last one shorter. A chunk is a
-u64 rANS state followed by u32 words. The state starts in 2^31 to 2^63-1.
-Probabilities are out of 2^15. To read a span `[start, start + width)`, take
-`v`, the low 15 bits of the state, find the span that holds it, and set the
-state to `width * (state >> 15) + v - start`; if that is below 2^31, shift it
-up 32 bits and add the next word. `n` plain bits are a span of width
-`2^(15-n)`. The state is exactly 2^31 at the end of a chunk, and the last
-chunk ends at the end of the body.
+The answers are coded as one number with a binary arithmetic coder, in u32
+words, high word first. The decoder keeps a `range`, 2^64-1 at first, and
+`code`, the first two words. For an answer with the probability `p` of a yes,
+out of 2^15, it takes `part = (range >> 15) * p`. The answer is yes if `code`
+is below `part`, and then `range` is `part`; otherwise it takes `part` off both.
+If `range` is then below 2^32, it shifts both up 32 bits and adds the next word
+to `code`. A plain bit has `p` at 2^14. The body ends with the word before the
+last that the decoder asked for; that one reads as 0.
 
-The spans come from an adaptive model that the decoder mirrors exactly. Its
-tables, contexts, update rules and constants are part of the format;
-`src/cm.rs` is their definition until the format is frozen. A decoder rejects
-a body shorter than raw len / 32768, a run that passes the end of the block,
-and a chunk that breaks the rules above.
+The probabilities come from an adaptive model that the decoder mirrors exactly.
+Its tables, contexts, update rules and constants are part of the format;
+`src/cm.rs` is their definition until the format is frozen. A decoder rejects a
+body no longer than raw len / 32768, a run that passes the end of the text, and
+a body that is not as long as its answers need.
+
+### Long repeats
+
+The text starts with the first 4 bytes of the block. After that the decoder
+keeps a table of 2^17 places in the block, all 0 at first. Before each step it
+takes the 4 bytes before its place as a little-endian number, multiplies by
+0x9E3779B1 modulo 2^32, and uses the high 17 bits to find an entry. It reads
+that entry and puts its place there. Then it takes a byte from the text:
+
+- Any but F2 is the next byte of the block.
+- F2 FF stands for the byte F2.
+- F2 and a byte `b` below 80 is a copy of `b` plus the shortest repeat bytes
+  from the place the entry had.
+- F2, `b` from 80 to FE and a byte `c` is a copy of
+  `128 + 256 * (b - 128) + c` plus the shortest repeat bytes from there.
+
+A decoder rejects a copy from an entry that was 0 and one that passes the end of
+the block, and the block and the text must end together.
 
 ## Filtered blocks
 

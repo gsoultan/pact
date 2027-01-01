@@ -50,6 +50,7 @@ mod huff;
 mod lz;
 mod lzdec;
 mod lzenc;
+mod lzp;
 mod near;
 mod optimal;
 mod parse;
@@ -70,9 +71,10 @@ pub const MIN_LEVEL: u32 = 1;
 pub const DEFAULT_LEVEL: u32 = 3;
 /// The strongest level. Levels up to 8 use the fast LZ engine. Level 9 finds
 /// matches too, but predicts what it writes from what came before, which is
-/// smaller and decompresses at about a third of the speed. Level 10 sorts each
-/// block (Burrows-Wheeler) and codes it with context mixing, which decompresses
-/// more than ten times slower still.
+/// smaller and decompresses at about a third of the speed. Level 10 also sorts
+/// each block (Burrows-Wheeler) and codes it with context mixing, and keeps
+/// that if it is smaller. Such blocks decompress more than ten times slower
+/// still.
 pub const MAX_LEVEL: u32 = 10;
 
 const MAGIC: &[u8; 3] = b"PAC";
@@ -318,7 +320,32 @@ enum Coder {
     Lz(lzenc::Encoder),
     /// The second is for short blocks, where it may be better.
     Deep(deepenc::Encoder, lzenc::Encoder),
-    Bwt(cm::Encoder),
+    /// Level 9's coders, the one that sorts, and room for a coded block while
+    /// the other kind is tried.
+    Best(deepenc::Encoder, lzenc::Encoder, cm::Encoder, Vec<u8>),
+}
+
+/// What level 9 makes of a block; see [`Coder::encode`].
+fn encode_deep(
+    e: &mut deepenc::Encoder,
+    short: &mut lzenc::Encoder,
+    dst: &mut Vec<u8>,
+    raw: &[u8],
+    mut max: usize,
+) -> Option<u8> {
+    // A short block teaches the model little, and the LZ engine's fixed codes
+    // may do better. They also decompress several times as fast, so the model
+    // has to save 1/64.
+    let at = dst.len();
+    let lz = raw.len() <= deepenc::SHORT && short.encode(dst, raw, max);
+    if lz {
+        max = dst.len() - at;
+        max -= max / 64;
+    }
+    if raw.len() >= DEEP_FROM && e.encode(dst, at, raw, max) {
+        return Some(BLOCK_DEEP);
+    }
+    lz.then_some(BLOCK_LZ)
 }
 
 impl Coder {
@@ -327,7 +354,12 @@ impl Coder {
             ..=1 => Coder::Near(near::Encoder::new()),
             2..DEEP_LEVEL => Coder::Lz(lzenc::Encoder::new(level)),
             DEEP_LEVEL => Coder::Deep(deepenc::Encoder::new(), lzenc::Encoder::new(DEEP_LEVEL - 1)),
-            _ => Coder::Bwt(cm::Encoder::new()),
+            _ => Coder::Best(
+                deepenc::Encoder::new(),
+                lzenc::Encoder::new(DEEP_LEVEL - 1),
+                cm::Encoder::new(),
+                Vec::new(),
+            ),
         }
     }
 
@@ -338,7 +370,7 @@ impl Coder {
             Coder::Near(e) => Coder::Near(e.plain()),
             Coder::Lz(e) => Coder::Lz(e.plain()),
             Coder::Deep(e, short) => Coder::Deep(e.plain(), short.plain()),
-            bwt => bwt,
+            Coder::Best(e, short, bwt, kept) => Coder::Best(e.plain(), short.plain(), bwt, kept),
         }
     }
 
@@ -350,22 +382,27 @@ impl Coder {
         match self {
             Coder::Near(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
             Coder::Lz(e) => e.encode(dst, raw, max).then_some(BLOCK_LZ),
-            Coder::Deep(e, short) => {
-                // A short block teaches the model little, and the LZ engine's
-                // fixed codes may do better. They also decompress several
-                // times as fast, so the model has to save 1/64.
+            Coder::Deep(e, short) => encode_deep(e, short, dst, raw, max),
+            Coder::Best(e, short, bwt, kept) => {
                 let at = dst.len();
-                let lz = raw.len() <= deepenc::SHORT && short.encode(dst, raw, max);
-                if lz {
-                    max = dst.len() - at;
-                    max -= max / 64;
+                let typ = encode_deep(e, short, dst, raw, max);
+                if typ.is_some() {
+                    kept.clear();
+                    kept.reserve(raw.len());
+                    kept.extend_from_slice(&dst[at..]);
+                    dst.truncate(at);
+                    // The transform decompresses many times as slowly, so it
+                    // has to save 1/64.
+                    max = kept.len() - kept.len() / 64;
                 }
-                if raw.len() >= DEEP_FROM && e.encode(dst, at, raw, max) {
-                    return Some(BLOCK_DEEP);
+                if bwt.encode(dst, raw, max) {
+                    return Some(BLOCK_BWT);
                 }
-                lz.then_some(BLOCK_LZ)
+                if typ.is_some() {
+                    dst.extend_from_slice(kept);
+                }
+                typ
             }
-            Coder::Bwt(e) => e.encode(dst, raw, max).then_some(BLOCK_BWT),
         }
     }
 }
@@ -1025,14 +1062,12 @@ mod tests {
                 let mut enc = Vec::with_capacity(n + 2);
                 enc.push(b'x');
                 assert_eq!(e.encode(&mut enc, src, n + 1), typ);
-                assert!(
-                    enc == want && enc.capacity() == n + 2,
-                    "level {level} case {i}"
-                );
-                // Level 9 may have another way to do it.
+                assert!(enc == want, "level {level} case {i}");
+                assert_eq!(enc.capacity(), n + 2, "level {level} case {i}");
+                // Levels 9 and 10 may have another way to do it.
                 enc.truncate(1);
                 let typ = e.encode(&mut enc, src, n);
-                assert!(typ.is_none() || level == DEEP_LEVEL);
+                assert!(typ.is_none() || level >= DEEP_LEVEL);
                 assert!(enc.len() <= n && enc[0] == b'x', "level {level} case {i}");
                 assert_eq!(enc.len() == 1, typ.is_none());
             }
@@ -1098,7 +1133,7 @@ mod tests {
         };
         let filtered = |src: &&[u8]| pack(src, FILTER_FROM).0 & FILTERED != 0;
         let small = all.chunks(1 << 15).find(filtered).unwrap();
-        for (level, coder) in [(3, BLOCK_LZ), (9, BLOCK_DEEP), (10, BLOCK_BWT)] {
+        for (level, coder) in [(3, BLOCK_LZ), (9, BLOCK_DEEP), (10, BLOCK_DEEP)] {
             let (typ, frame) = pack(src, level);
             assert_eq!(typ, coder | FILTERED);
             assert!(decompress(&frame, &Options::default()).unwrap() == src);
