@@ -8,7 +8,7 @@ description = "A fast lossless compression library and tool"
 repository = "https://github.com/gsoultan/pressa"
 readme = "README.md"
 keywords = ["compression", "lz77", "ans", "zstd"]
-categories = ["compression"]
+categories = ["compression", "command-line-utilities"]
 
 [dependencies]
 crc32c = "0.6"

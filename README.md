@@ -357,7 +357,7 @@ screens.
 ```sh
 cargo test
 cargo +nightly fuzz run decompress     # needs cargo-fuzz, run from fuzz/
-cargo run --release --bin pressabench -- -levels 1,3,5 /path/to/silesia.tar
+cargo run --release --example pressabench -- -levels 1,3,5 /path/to/silesia.tar
 ```
 
 To release a crate, set `version` in its `Cargo.toml`, merge to `main`, then push
