@@ -508,7 +508,8 @@ impl Optimal {
         path.cost[0] = 0;
         path.state[0] = State { reps, run: 0 };
         // The nearest offset for each length, and the cost up to and with it.
-        let (mut near, mut near_cost): (ByLen, ByLen) = ([0; _], [0; _]);
+        let (mut near, mut near_cost): (ByLen, ByLen) =
+            ([0; LENS + 2 * STEP], [0; LENS + 2 * STEP]);
         let mut i = 0;
         while i < n {
             let at = from + i;
