@@ -66,6 +66,9 @@ pub(crate) struct Finder {
     /// [`FAR_MIN`] bytes, plus 1.
     far: Vec<u32>,
     far_log: u32,
+    /// How far back the last of them are that were found for the positions from
+    /// the next one on, or 0.
+    found: [usize; FAR_STEP],
     /// How many positions the window has at most. It moves on by half of that.
     window: usize,
     /// Where the window starts in the block.
@@ -82,6 +85,9 @@ pub(crate) struct Finder {
 const AFTER: usize = MAX_LEN as usize + 1;
 /// Positions before the window are found by this many bytes.
 const FAR_MIN: usize = 8;
+/// Only one in so many positions before the window is known, so that those further
+/// back have a place too. A match covers one of them soon after it starts.
+const FAR_STEP: usize = 8;
 
 /// How far ahead memory is asked for.
 const AHEAD: usize = 12;
@@ -127,7 +133,8 @@ impl Finder {
         }
         self.far.clear();
         if s.len() > window {
-            self.far_log = (window.ilog2() - 2).max(4);
+            self.far_log = (window.ilog2() - 1).max(4);
+            self.found = [0; FAR_STEP];
             self.far.resize(1 << self.far_log, 0);
         }
         self.load(s, 0, 0, min);
@@ -138,7 +145,7 @@ impl Finder {
     fn advance(&mut self, s: &[u8], min: u32) {
         let step = self.window / 2;
         let keep = self.end - step;
-        for p in self.base..self.base + step {
+        for p in (self.base..self.base + step).step_by(FAR_STEP) {
             let h = self.far_slot(s, p);
             self.far[h] = p as u32 + 1;
         }
@@ -219,19 +226,33 @@ impl Finder {
                 let h = self.far_slot(s, at + 16);
                 prefetch(&self.far, h);
             }
+            let q = at + FAR_STEP - 1;
+            let p = self.far[self.far_slot(s, q)] as usize;
+            self.found[q % FAR_STEP] = if p > 0 { q + 1 - p } else { 0 };
             let longest = if n > 0 { out[0].len() } else { 0 };
-            let p = self.far[self.far_slot(s, at)] as usize;
-            if p > 0 && longest < MAX_LEN {
-                let p = p - 1;
-                let same = s[p..].iter().zip(&s[at..]).take(MAX_LEN as usize);
-                let len = same.take_while(|(a, b)| a == b).count() as u32;
-                if len > longest && len >= FAR_MIN as u32 {
+            if longest < MAX_LEN {
+                let (mut best, mut best_off) = (longest.max(FAR_MIN as u32 - 1), 0);
+                for off in self.found {
+                    if off == 0 || off > at || off == best_off {
+                        continue;
+                    }
+                    let end = best as usize;
+                    if s[at - off + end] != s[at + end] {
+                        continue;
+                    }
+                    let same = s[at - off..].iter().zip(&s[at..]).take(MAX_LEN as usize);
+                    let len = same.take_while(|(a, b)| a == b).count() as u32;
+                    if len > best {
+                        (best, best_off) = (len, off);
+                    }
+                }
+                if best_off > 0 {
                     // SAFETY: there is room for a match of each length, and
                     // none found yet is as long as this one.
                     unsafe {
                         let o = out.as_mut_ptr();
                         std::ptr::copy(o, o.add(1), n);
-                        *o = Match::new(len, (at - p) as u32);
+                        *o = Match::new(best, best_off as u32);
                     }
                     n += 1;
                 }

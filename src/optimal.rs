@@ -30,7 +30,7 @@ const NEW_START: u32 = 30 << 8;
 /// How much dearer the second way to a position may be than the first.
 const APART: u32 = 12 << 8;
 /// How often a chunk is parsed.
-const PASSES: u32 = 1;
+const PASSES: u32 = 2;
 /// How many positions with the same [`MAX_LEN`] bytes are compared to find
 /// the longest match.
 const OLDER: usize = 4;
@@ -40,13 +40,10 @@ const MOST: usize = MAX_LEN as usize + 1;
 const LENS: usize = MAX_LEN as usize + 1;
 const STEP: usize = 8;
 
-/// Prices that come from a parse with many short matches make those cheap and
-/// the literals they stand for dear, so the next parse has many too. In text
-/// with random parts, such as hashes in JSON, that costs 5%. So every few
-/// chunks a parse that starts from much dearer offsets is tried as well, and
-/// the winner's start is used until the next trial.
-const TRIAL: usize = 8;
-/// How much dearer, in 1/256 of a bit.
+/// How much dearer new offsets are in the first pass over a chunk, in 1/256 of a
+/// bit. Prices that come from a parse with many short matches make those cheap
+/// and the literals they stand for dear, so the next parse has many too. In text
+/// with random parts, such as hashes in JSON, that costs 5%.
 const WARY: u32 = 8 << 8;
 /// What new offsets always cost extra: where a match saves next to nothing,
 /// literals are faster to decode.
@@ -70,10 +67,6 @@ pub(crate) struct Optimal {
     seqs: Vec<Seq>,
     counts: Counts,
     prices: Prices,
-    /// The other prices and parse while two are compared.
-    start: Prices,
-    best: Prices,
-    other: Vec<Seq>,
 }
 
 /// What to parse: `from..to` of `s`, after `reps`.
@@ -298,9 +291,8 @@ impl Prices {
         }
     }
 
-    /// Sets the prices to what `c` implies, and returns what all of `c` costs
-    /// at those.
-    fn update(&mut self, c: &Counts) -> u64 {
+    /// Sets the prices to what `c` implies.
+    fn update(&mut self, c: &Counts) {
         let bits = |c: &[u32; 256], p: &[u32; 256]| -> u64 {
             c.iter().zip(p).map(|(&c, &p)| c as u64 * p as u64).sum()
         };
@@ -333,12 +325,6 @@ impl Prices {
                 }
             }
         }
-        let lits = if self.delta { &c.deltas } else { &c.lits };
-        bits(lits, &self.lits)
-            + bits(&c.cmds, &self.cmds)
-            + bits(&c.lens, &self.lens)
-            + bits(&c.match_lens, &self.match_lens)
-            + bits(if self.high { &c.high_offs } else { &c.offs }, &self.offs)
     }
 }
 
@@ -554,8 +540,6 @@ impl Optimal {
             self.path.reps.resize(RING, [[0; 3]; 2]);
         }
         let mut from = 0;
-        let mut chunk = 0;
-        let mut way = 0;
         while from < s.len() {
             let mut to = (from + CHUNK).min(s.len());
             let mut n = 0;
@@ -585,27 +569,7 @@ impl Optimal {
                 to,
                 reps: out.reps(),
             };
-            let bold = PASSES + (from == 0) as u32;
-            let starts = [(SHY, bold), (WARY, bold.max(2))];
-            if chunk % TRIAL == 0 {
-                self.start.clone_from(&self.prices);
-                let mut least = u64::MAX;
-                for (k, &(first, passes)) in starts.iter().enumerate() {
-                    self.prices.clone_from(&self.start);
-                    let bits = self.passes(&part, first, passes);
-                    if bits < least {
-                        (least, way) = (bits, k);
-                        std::mem::swap(&mut self.best, &mut self.prices);
-                        std::mem::swap(&mut self.other, &mut self.seqs);
-                    }
-                }
-                std::mem::swap(&mut self.best, &mut self.prices);
-                std::mem::swap(&mut self.other, &mut self.seqs);
-            } else {
-                let (first, passes) = starts[way];
-                self.passes(&part, first, passes);
-            }
-            chunk += 1;
+            self.passes(&part);
             for q in &self.seqs {
                 out.seq(q.pos as usize, q.len as usize, q.off);
             }
@@ -614,19 +578,15 @@ impl Optimal {
         }
     }
 
-    /// Parses and prices a chunk a few times over. New offsets cost `first`
-    /// more than they should in the first pass and [`SHY`] more in the
-    /// others. Returns what the last parse costs.
+    /// Parses and prices a chunk a few times over.
     #[inline(always)]
-    fn passes(&mut self, part: &Part, first: u32, n: u32) -> u64 {
-        let mut total = 0;
-        for k in 0..n {
-            self.prices.raise_offsets(if k == 0 { first } else { SHY });
+    fn passes(&mut self, part: &Part) {
+        for k in 0..PASSES {
+            self.prices.raise_offsets(if k == 0 { WARY } else { SHY });
             self.parse(part);
             count(&self.seqs, part, &mut self.counts);
-            total = self.prices.update(&self.counts);
+            self.prices.update(&self.counts);
         }
-        total
     }
 
     /// Prices for the first pass.
