@@ -78,9 +78,10 @@ impl Encoder {
 /// How a level writes its chunks.
 #[derive(Clone, Copy)]
 pub(crate) struct Style {
-    /// Whether a chunk holds half of what the format allows. It ends early where
+    /// How many literals and sequences a chunk holds at most. It ends early where
     /// that is too little.
-    pub(crate) half: bool,
+    pub(crate) lits: usize,
+    pub(crate) seqs: usize,
     /// Sections are coded only if that saves over `len >> min_gain` bytes.
     pub(crate) min_gain: u32,
     /// Try delta literals.
@@ -88,6 +89,12 @@ pub(crate) struct Style {
     /// Fit the codes of long sections to a sample, and do without a code that
     /// saves next to nothing.
     pub(crate) quick: bool,
+    /// Put the lengths of literals in a section of their own.
+    pub(crate) split: bool,
+    /// Give literals codes by the byte before them where that pays.
+    pub(crate) after: bool,
+    /// Try offset symbols with the high bits.
+    pub(crate) high: bool,
 }
 
 /// The chunk being gathered. Its buffers never grow.
@@ -96,7 +103,11 @@ pub(crate) struct Chunks {
     /// What a chunk of this style may hold.
     max_lits: usize,
     max_seqs: usize,
-    codes: [huff::Encoder; 4],
+    /// For literals, commands, lengths, offset symbols and the lengths of literals
+    /// where those are on their own.
+    codes: [huff::Encoder; 5],
+    /// If the style has such codes.
+    after: Option<Box<huff::AfterEncoder>>,
     lits: Box<[u8]>,
     n_lits: usize,
     /// The literals as deltas, if the style tries them.
@@ -110,6 +121,11 @@ pub(crate) struct Chunks {
     longs: Vec<u8>,
     off_syms: Vec<u8>,
     bits: Vec<u8>,
+    /// The same with the high bits in the symbols, if the style tries that.
+    high_syms: Vec<u8>,
+    high_bits: Vec<u8>,
+    /// The length bytes of literals, if the style splits them off.
+    runs: Box<[u8]>,
     /// What the length of the output must stay below, and whether it cannot.
     end: usize,
     full: bool,
@@ -123,13 +139,13 @@ pub(crate) struct Chunks {
 }
 
 const SLACK: usize = 32;
+/// Fewer lengths than this stay in one section.
+const SPLIT_FROM: usize = 256;
 
 impl Chunks {
     fn new(style: Style) -> Self {
-        let (max_lits, max_seqs) = match style.half {
-            true => (MAX_LITS / 2, MAX_SEQS / 2),
-            false => (MAX_LITS, MAX_SEQS),
-        };
+        let (max_lits, max_seqs) = (style.lits, style.seqs);
+        let [a, b, c, d] = FIXED.each_ref().map(huff::Encoder::with_fixed);
         // A length byte stands for three literals and a match at least, or for
         // a match of 18. The last sequence may go on past the chunk's end. One
         // more byte is written ahead of time.
@@ -141,7 +157,8 @@ impl Chunks {
             max_lits,
             max_seqs,
             style,
-            codes: FIXED.each_ref().map(huff::Encoder::with_fixed),
+            codes: [a, b, c, d, huff::Encoder::default()],
+            after: style.after.then(Default::default),
             lits: vec![0; max_lits + SLACK].into(),
             n_lits: 0,
             deltas: vec![0; if style.delta { max_lits + SLACK } else { 0 }].into(),
@@ -154,6 +171,9 @@ impl Chunks {
             longs: Vec::with_capacity(longs),
             off_syms: Vec::with_capacity(max_seqs),
             bits: Vec::with_capacity(3 * max_seqs + 16),
+            high_syms: Vec::with_capacity(if style.high { max_seqs } else { 0 }),
+            high_bits: Vec::with_capacity(if style.high { 3 * max_seqs + 16 } else { 0 }),
+            runs: vec![0; if style.split { max_seqs + 1 } else { 0 }].into(),
             end: 0,
             full: false,
             len: 0,
@@ -328,17 +348,33 @@ impl Chunks {
         // Data that is compressed already has few matches.
         let few = lits.len() <= (to.raw - from.raw) / 4 * 3;
         let mut random = !(quick && few) && huff::looks_random(lits);
+        // What the literals take as they are, by the best code or codes.
+        let mut plain = None;
+        let mut after = None;
+        if let Some(a) = &mut self.after
+            && !random
+            && lits.len() >= huff::MANY_FROM
+        {
+            let (many, one) = a.plan(lits);
+            // Going from code to code takes the decoder longer.
+            if many + many / 64.0 < one {
+                after = Some(a);
+            }
+            plain = Some(many.min(one) as u64);
+        }
         if self.style.delta {
             let deltas = &self.deltas[from.lits..to.lits];
             random = random && huff::looks_random(deltas);
             if !random
-                && huff::estimate(deltas) + (lits.len() / 64) as u64 * 8 < huff::estimate(lits)
+                && huff::estimate(deltas) + (lits.len() / 64) as u64 * 8
+                    < plain.unwrap_or_else(|| huff::estimate(lits))
             {
                 flags |= FLAG_DELTA;
                 coded = deltas;
+                after = None;
             }
         }
-        let lens = &self.lens[from.lens..to.lens];
+        let mut lens = &self.lens[from.lens..to.lens];
         let offs = &self.offs[from.offs..to.offs];
         let longs = &self.longs[from.longs..to.longs];
         let small =
@@ -349,6 +385,29 @@ impl Chunks {
                 flags |= FLAG_LONGS;
             }
         }
+        // SAFETY: as the caller promises.
+        unsafe { split_offsets::<V3>(offs, &mut self.off_syms, &mut self.bits) };
+        if self.style.high && offs.len() >= 64 {
+            let low = huff::estimate(&self.off_syms);
+            let bits = |syms: &[u8]| syms.iter().map(|&s| s as u64 >> 3).sum::<u64>();
+            debug_assert_eq!(bits(&self.off_syms).div_ceil(8), self.bits.len() as u64);
+            split_offsets_high(offs, &mut self.high_syms, &mut self.high_bits);
+            if huff::estimate(&self.high_syms) < low {
+                flags |= FLAG_HIGH;
+                std::mem::swap(&mut self.off_syms, &mut self.high_syms);
+                std::mem::swap(&mut self.bits, &mut self.high_bits);
+            }
+        }
+        // The bytes of literal lengths, if they are on their own.
+        let mut runs = None;
+        if self.style.split && !small && lens.len() >= SPLIT_FROM {
+            flags |= FLAG_SPLIT;
+            // They are written once, so they can be moved.
+            let (r, l) =
+                split_lengths(cmds, &mut self.lens[from.lens..to.lens + 1], &mut self.runs);
+            runs = Some(&self.runs[..r]);
+            lens = &self.lens[from.lens..from.lens + l];
+        }
         let mut out = Out {
             dst,
             end: self.end,
@@ -358,14 +417,13 @@ impl Chunks {
         };
         out.bytes(&[flags]);
         out.numbers([lits.len(), cmds.len()]);
-        let [lit_code, cmd_code, len_code, off_code] = &mut self.codes;
+        let [lit_code, cmd_code, len_code, off_code, run_code] = &mut self.codes;
         if small {
             let at = out.dst.len();
             out.bytes(&[0]);
             let mut modes = 0;
             // SAFETY: as the caller promises.
             unsafe {
-                split_offsets::<V3>(offs, &mut self.off_syms, &mut self.bits);
                 let sections = [
                     (lit_code, coded),
                     (cmd_code, cmds),
@@ -392,17 +450,26 @@ impl Chunks {
         if random {
             out.bytes(&[huff::MODE_RAW]);
             out.bytes(coded);
+        } else if let Some(after) = after {
+            // SAFETY: as the caller promises.
+            unsafe { out.section_after::<V3>(after, coded) };
         } else {
             // SAFETY: as the caller promises.
             unsafe { out.section::<V3>(lit_code, coded) };
         }
         if !cmds.is_empty() {
-            out.numbers([offs.len(), lens.len(), longs.len()]);
+            let n_runs = runs.map_or(0, |r| r.len());
+            out.numbers([offs.len(), n_runs + lens.len(), longs.len()]);
+            if runs.is_some() {
+                out.numbers([n_runs]);
+            }
             // SAFETY: as the caller promises.
             unsafe {
                 out.section::<V3>(cmd_code, cmds);
+                if let Some(runs) = runs {
+                    out.section::<V3>(run_code, runs);
+                }
                 out.section::<V3>(len_code, lens);
-                split_offsets::<V3>(offs, &mut self.off_syms, &mut self.bits);
                 out.section::<V3>(off_code, &self.off_syms);
             }
             out.numbers([self.bits.len()]);
@@ -454,6 +521,32 @@ impl Out<'_> {
         }
     }
 
+    /// The same with codes by the symbol before.
+    ///
+    /// # Safety
+    /// With `V3`, the CPU must have AVX2.
+    #[inline(always)]
+    unsafe fn section_after<const V3: bool>(&mut self, code: &mut huff::AfterEncoder, syms: &[u8]) {
+        let at = self.dst.len();
+        self.bytes(&[0]);
+        if self.full {
+            return;
+        }
+        self.make_room(syms.len());
+        // SAFETY: as the caller promises.
+        match unsafe { code.encode_body::<V3>(self.dst, syms, self.end) } {
+            Some(mode) => self.dst[at] = mode,
+            None => self.full = true,
+        }
+    }
+
+    /// Writing is faster with more room than what is written takes, but the block
+    /// may never have more than it is allowed to take.
+    fn make_room(&mut self, n: usize) {
+        let most = self.end.saturating_sub(self.dst.len());
+        self.dst.reserve(huff::section_room(n).min(most));
+    }
+
     /// Writes a section without its mode, which is returned.
     ///
     /// # Safety
@@ -463,10 +556,7 @@ impl Out<'_> {
         if self.full {
             return 0;
         }
-        // Writing is faster with more room than what is written takes, but the
-        // block may never have more than this.
-        let most = self.end.saturating_sub(self.dst.len());
-        self.dst.reserve(huff::section_room(syms.len()).min(most));
+        self.make_room(syms.len());
         // SAFETY: as the caller promises.
         let mode =
             unsafe { code.encode_body::<V3>(self.dst, syms, self.gain, self.quick, self.end) };
@@ -555,6 +645,45 @@ pub(crate) unsafe fn split_offsets<const V3: bool>(
         let len = w.p.offset_from(bits.as_ptr()) as usize + (w.n > 0) as usize;
         bits.set_len(len);
     }
+}
+
+/// The same as [`FLAG_HIGH`] says.
+fn split_offsets_high(offs: &[u32], syms: &mut Vec<u8>, bits: &mut Vec<u8>) {
+    syms.clear();
+    bits.clear();
+    let (mut acc, mut n) = (0u64, 0);
+    for &off in offs {
+        let (sym, x, k) = split_offset_high(off);
+        syms.push(sym);
+        acc |= (x as u64) << n;
+        n += k;
+        while n >= 8 {
+            bits.push(acc as u8);
+            acc >>= 8;
+            n -= 8;
+        }
+    }
+    if n > 0 {
+        bits.push(acc as u8);
+    }
+}
+
+/// Takes the bytes of literal counts out of the length bytes of `cmds` and puts
+/// them in `runs`; those of matches close ranks. Returns how many there are of
+/// each. Both need room for one byte more.
+#[inline(always)]
+fn split_lengths(cmds: &[u8], lens: &mut [u8], runs: &mut [u8]) -> (usize, usize) {
+    let (mut i, mut r, mut l) = (0, 0, 0);
+    for &c in cmds {
+        // Moved always and kept only if they are there.
+        runs[r] = lens[i];
+        let more = (c as u32 & LL_MORE == LL_MORE) as usize;
+        (i, r) = (i + more, r + more);
+        lens[l] = lens[i];
+        let more = (c as u32 >> 2 & ML_MORE == ML_MORE) as usize;
+        (i, l) = (i + more, l + more);
+    }
+    (r, l)
 }
 
 /// Splits eight offsets. The symbols go to `to`. Returns the extra bits of

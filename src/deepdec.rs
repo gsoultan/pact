@@ -15,6 +15,7 @@ pub(crate) struct Decoder {
     weights: Weights,
     /// For the plain literals.
     code: huff::Decoder,
+    wide: huff::Wide,
     with: Buffers,
     len_contexts: Box<[u8]>,
     off_contexts: Box<[u8]>,
@@ -82,6 +83,7 @@ impl Decoder {
             fresh: true,
             weights: EVEN,
             code: huff::Decoder::default(),
+            wide: huff::Wide::default(),
             with: Buffers {
                 codes: Default::default(),
                 lits: vec![0; lz::MAX_LITS + SLACK].into(),
@@ -184,7 +186,8 @@ impl Decoder {
             let mut start = NO_START;
             if flags & FLAG_START != 0 {
                 let list = start.as_flattened_mut();
-                self.code.decode(list, START_LEN, src, &mut p)?;
+                self.code
+                    .decode(list, START_LEN, src, &mut p, &mut self.wide)?;
                 if list.iter().any(|&s| s > 15) {
                     return Err(Error::Corrupt);
                 }
@@ -220,7 +223,7 @@ impl Decoder {
         let cmds = &mut with.cmds[..n_seqs];
         let fixed = FLAG_FIXED.map(|f| flags & f != 0);
         if fixed[0] {
-            with.codes[3].decode(cmds, n_seqs, src, &mut p)?;
+            with.codes[3].decode(cmds, n_seqs, src, &mut p, &mut self.wide)?;
         } else {
             stream(&mut self.rows, &Commands, &mut source, cmds, self.fast_x86);
         }
@@ -244,8 +247,8 @@ impl Decoder {
                     .sum::<usize>();
             // There is room for these where the plain literals will go.
             let (a, b) = with.lits.split_at_mut(lz::MAX_LITS / 2);
-            with.codes[0].decode(a, n_lens - n, src, &mut p)?;
-            with.codes[1].decode(b, n, src, &mut p)?;
+            with.codes[0].decode(a, n_lens - n, src, &mut p, &mut self.wide)?;
+            with.codes[1].decode(b, n, src, &mut p, &mut self.wide)?;
             match self.fast_x86 {
                 // SAFETY: `fast_x86` is set only on CPUs with these features.
                 #[cfg(target_arch = "x86_64")]
@@ -258,21 +261,27 @@ impl Decoder {
         let of = Offsets(&self.off_contexts[..n_offs]);
         let syms = &mut with.off_syms[..n_offs];
         if fixed[2] {
-            with.codes[2].decode(syms, n_offs, src, &mut p)?;
+            with.codes[2].decode(syms, n_offs, src, &mut p, &mut self.wide)?;
         } else {
             stream(&mut self.rows, &of, &mut source, syms, self.fast_x86);
         }
 
         let mut lits = &with.lits[..];
         if n_plain > 0 {
-            let raw = (self.code).decode_or_borrow(&mut with.lits, n_plain, src, &mut p)?;
+            let raw = (self.code).decode_or_borrow(
+                &mut with.lits,
+                n_plain,
+                src,
+                &mut p,
+                &mut self.wide,
+            )?;
             lits = lzdec::with_slack(raw, &mut with.lits, src, p);
         }
         let extra = src.get(p..).ok_or(Error::Corrupt)?;
         take(&mut p, n_extra)?;
         let offs = &mut with.offs[..n_offs];
         let mut at = 0;
-        lzdec::offsets(self.fast_x86, offs, syms, extra, &mut at);
+        lzdec::offsets(self.fast_x86, false, offs, syms, extra, &mut at);
         if at.div_ceil(8) != n_extra {
             return Err(Error::Corrupt);
         }
@@ -282,6 +291,8 @@ impl Decoder {
             cmds: &with.cmds[..n_seqs],
             lens: &with.lens,
             n_lens,
+            runs: &[],
+            n_runs: 0,
             offs: &with.offs,
             n_offs,
             longs,
@@ -488,6 +499,7 @@ fn run<K: Kernel>(
     let mut b = Batch::new();
     let mut at = Cursor {
         lens_at: 0,
+        runs_at: 0,
         offs_at: 0,
         longs: c.longs,
         reps: st.reps,
@@ -496,7 +508,7 @@ fn run<K: Kernel>(
     source.turn = 0;
     for cmds in c.cmds.chunks(BATCH) {
         let last = at.reps[0] as usize;
-        K::unpack::<{ MIN_MATCH as u32 }>(cmds, c, &mut at, &mut b)?;
+        K::unpack::<{ MIN_MATCH as u32 }, false>(cmds, c, &mut at, &mut b)?;
         // Checking a whole batch at once costs next to nothing, and nearly
         // all of them pass.
         let n = cmds.len();

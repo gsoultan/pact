@@ -1,6 +1,7 @@
 //! Match finders and parsers for the LZ engine, one style per level from 2 to 8.
 
 use crate::fast::Fast;
+use crate::lz::{MAX_LITS, MAX_SEQS};
 use crate::lzenc::{Sink, Style};
 use crate::optimal::Optimal;
 use crate::rows::Rows;
@@ -30,9 +31,9 @@ const PLANS: [(Plan, u32); (MAX_LEVEL - MIN_LEVEL + 1) as usize] = [
     (Plan::Fast, 22),
     (Plan::Double { long: 17, short: 15 }, 22),
     (Plan::Lazy { ways: 4, log: 16, lazy: 1 }, 22),
-    (Plan::Lazy { ways: 8, log: 17, lazy: 1 }, 23),
-    (Plan::Lazy { ways: 16, log: 16, lazy: 1 }, 23),
-    (Plan::Lazy { ways: 32, log: 16, lazy: 2 }, 24),
+    (Plan::Lazy { ways: 8, log: 17, lazy: 2 }, 23),
+    (Plan::Lazy { ways: 16, log: 16, lazy: 2 }, 24),
+    (Plan::Lazy { ways: 32, log: 17, lazy: 2 }, 24),
     (Plan::Optimal, 24),
 ];
 
@@ -46,13 +47,21 @@ pub(crate) fn block_log(level: u32) -> u32 {
     plan(level).1
 }
 
+/// The most sequences in a chunk of the slower levels. Few chunks have more, and
+/// then two are as good as one.
+const SEQS: usize = MAX_SEQS / 8 * 3;
+
 /// How a level writes its chunks.
 pub(crate) fn style(level: u32) -> Style {
     Style {
-        half: level <= 3,
+        lits: if level <= 3 { MAX_LITS / 2 } else { MAX_LITS },
+        seqs: if level <= 3 { MAX_SEQS / 2 } else { SEQS },
         min_gain: 6,
         delta: level >= 3,
         quick: level == 2,
+        split: level >= 4,
+        after: level >= 6,
+        high: level == MAX_LEVEL,
     }
 }
 
