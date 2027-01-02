@@ -6,6 +6,7 @@
 //! (two for the longest rows) however many positions it considers.
 
 use crate::bwt::prefetch;
+use crate::dict;
 use crate::lz::FIRST_REPS;
 use crate::lzenc::Sink;
 use crate::parse::{Bytes, END};
@@ -21,6 +22,11 @@ pub(crate) struct Rows(Vec<u32>);
 
 /// Bytes that go into a hash.
 const HASHED: u32 = 5;
+
+/// How many positions the table has for blocks after the dictionary, and how it
+/// starts, by the length of its rows.
+const AFTER_LOG: u32 = 15;
+static AFTER: [dict::Table<u32>; 4] = [const { dict::Table::new() }; 4];
 
 /// Positions in a cache line.
 const LINE: usize = 16;
@@ -257,20 +263,47 @@ impl Rows {
         // ahead and the vectors compared.
         let limit = n.saturating_sub(END + AHEAD + 40);
         // Every recent offset is valid from here on.
-        let mut i = FIRST_REPS[2] as usize;
+        let from = out.at();
+        let mut i = from.max(FIRST_REPS[2] as usize);
         if i >= limit {
             return;
         }
-        let pos_bits = usize::BITS - (n - 1).leading_zeros();
+        let pos_bits = match from {
+            0 => usize::BITS - (n - 1).leading_zeros(),
+            _ => usize::BITS - (dict::LEN + dict::MOST - 1).leading_zeros(),
+        };
         // Fewer rows for a short block, so that clearing them stays cheap.
-        let log = log.min(pos_bits.saturating_sub(WAYS.ilog2()).max(4));
+        let most = if from > 0 { AFTER_LOG } else { pos_bits };
+        let log = log.min(most.saturating_sub(WAYS.ilog2()).max(4));
         // Rows start where cache lines do.
-        self.0.clear();
-        self.0.resize((WAYS << log) + LINE, 0);
+        let len = WAYS << log;
+        if from == 0 {
+            self.0.clear();
+        }
+        self.0.resize(len + LINE, 0);
         let start = self.0.as_ptr().align_offset(4 * LINE).min(LINE);
+        let table = &mut self.0[start..][..len];
+        if from > 0 {
+            table.copy_from_slice(AFTER[WAYS.ilog2() as usize - 2].get(|text| {
+                let mut table = vec![0; len];
+                let mut f = Finder::<WAYS> {
+                    s: Bytes(text),
+                    rows: table.as_chunks_mut().0,
+                    log,
+                    pos_bits,
+                    ahead: Default::default(),
+                    next: 0,
+                };
+                for i in 0..text.len() - 8 {
+                    // SAFETY: there are 8 bytes at `i`.
+                    unsafe { f.insert(f.hash(i)) };
+                }
+                table
+            }));
+        }
         let mut f = Finder::<WAYS> {
             s,
-            rows: &mut self.0[start..].as_chunks_mut().0[..1 << log],
+            rows: table.as_chunks_mut().0,
             log,
             pos_bits,
             ahead: Default::default(),
@@ -281,7 +314,7 @@ impl Rows {
         // match is at least MIN_LEN long, more than the lazy steps, so the
         // next search is past all positions in the table.
         unsafe {
-            f.jump(0);
+            f.jump(from);
             while i < limit {
                 let reps = out.reps();
                 let mut best = f.find(i, reps, 0);

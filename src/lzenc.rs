@@ -1,7 +1,8 @@
 //! Encoder for the LZ engine: gathers sequences and writes chunks. The match
 //! finders that feed it are in `parse`; see `lz` for the format.
 
-use crate::fixed::FIXED;
+use crate::dict;
+use crate::fixed::{self, FIXED};
 use crate::huff;
 use crate::lz::*;
 use crate::parse::{self, Parser};
@@ -34,15 +35,27 @@ impl Encoder {
         self
     }
 
-    /// Appends the coded block for `src` to `dst`. Returns false, leaving
-    /// `dst` as it was, if the block would take `max` bytes or more. Asks for
-    /// room for no more than that.
-    pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {
+    /// How many bytes of the last block, which came after the dictionary, were
+    /// copied from there. Only the highest level counts them.
+    pub(crate) fn borrowed(&self) -> usize {
+        self.chunks.borrowed
+    }
+
+    /// Appends the coded block for `src[from..]` to `dst`. What is before that is
+    /// nothing or the dictionary. Returns false, leaving `dst` as it was, if the
+    /// block would take `max` bytes or more. Asks for room for no more than that.
+    pub(crate) fn encode(
+        &mut self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+        from: usize,
+        max: usize,
+    ) -> bool {
         match self.fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
-            true => unsafe { self.encode_x86(dst, src, max) },
-            _ => self.encode_any(dst, src, max),
+            true => unsafe { self.encode_x86(dst, src, from, max) },
+            _ => self.encode_any(dst, src, from, max),
         }
     }
 
@@ -52,14 +65,20 @@ impl Encoder {
     /// The CPU must have AVX2, BMI1, BMI2 and LZCNT.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-    unsafe fn encode_x86(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {
-        self.encode_any(dst, src, max)
+    unsafe fn encode_x86(
+        &mut self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+        from: usize,
+        max: usize,
+    ) -> bool {
+        self.encode_any(dst, src, from, max)
     }
 
     #[inline(always)]
-    fn encode_any(&mut self, dst: &mut Vec<u8>, src: &[u8], max: usize) -> bool {
+    fn encode_any(&mut self, dst: &mut Vec<u8>, src: &[u8], from: usize, max: usize) -> bool {
         let start = dst.len();
-        self.chunks.begin(src.len(), start + max);
+        self.chunks.begin(from, src.len(), start + max);
         let mut out = Sink {
             c: &mut self.chunks,
             src,
@@ -132,6 +151,8 @@ pub(crate) struct Chunks {
     /// The length of the input.
     len: usize,
     reps: [u32; 3],
+    /// See [`Encoder::borrowed`].
+    borrowed: usize,
     /// Input position after the last sequence, and where the chunk began.
     at: usize,
     from: usize,
@@ -178,22 +199,28 @@ impl Chunks {
             full: false,
             len: 0,
             reps: FIRST_REPS,
+            borrowed: 0,
             at: 0,
             from: 0,
             fast_x86: crate::cpu::fast_x86(),
         }
     }
 
-    /// Starts a block of `len` bytes. The output must stay shorter than `end`.
-    fn begin(&mut self, len: usize, end: usize) {
+    /// Starts a block that goes from `from` to `len`. The output must stay shorter
+    /// than `end`.
+    fn begin(&mut self, from: usize, len: usize, end: usize) {
         for c in &mut self.codes {
             c.reset();
+        }
+        for (c, fixed) in self.codes.iter_mut().zip(fixed::codes(from)) {
+            c.use_fixed(fixed);
         }
         self.clear();
         (self.len, self.end, self.full) = (len, end, false);
         self.reps = FIRST_REPS;
-        self.at = 0;
-        self.from = 0;
+        self.borrowed = 0;
+        self.at = from;
+        self.from = from;
     }
 
     fn clear(&mut self) {
@@ -362,7 +389,10 @@ impl Chunks {
             }
             plain = Some(many.min(one) as u64);
         }
-        if self.style.delta {
+        // Differences between bytes of text are hardly ever better than the text,
+        // and looking takes a while for a short block.
+        let short = to.raw - from.raw <= dict::MOST;
+        if self.style.delta && !(short && is_text(lits)) {
             let deltas = &self.deltas[from.lits..to.lits];
             random = random && huff::looks_random(deltas);
             if !random
@@ -480,6 +510,16 @@ impl Chunks {
     }
 }
 
+/// Whether all bytes are ASCII, and none is one that text does not have.
+#[inline(always)]
+fn is_text(s: &[u8]) -> bool {
+    // In parts, for the compiler to make vectors of this and to stop early.
+    s.chunks(256).all(|part| {
+        part.iter()
+            .fold(true, |all, b| all & (b'\t'..0x80).contains(b))
+    })
+}
+
 /// Where a chunk is written to. Nothing more is once that is `full`.
 struct Out<'a> {
     dst: &'a mut Vec<u8>,
@@ -532,7 +572,7 @@ impl Out<'_> {
         if self.full {
             return;
         }
-        self.make_room(syms.len());
+        self.make_room(huff::section_room_after(syms.len()));
         // SAFETY: as the caller promises.
         match unsafe { code.encode_body::<V3>(self.dst, syms, self.end) } {
             Some(mode) => self.dst[at] = mode,
@@ -544,7 +584,7 @@ impl Out<'_> {
     /// may never have more than it is allowed to take.
     fn make_room(&mut self, n: usize) {
         let most = self.end.saturating_sub(self.dst.len());
-        self.dst.reserve(huff::section_room(n).min(most));
+        self.dst.reserve(n.min(most));
     }
 
     /// Writes a section without its mode, which is returned.
@@ -556,7 +596,7 @@ impl Out<'_> {
         if self.full {
             return 0;
         }
-        self.make_room(syms.len());
+        self.make_room(huff::section_room(syms.len()));
         // SAFETY: as the caller promises.
         let mode =
             unsafe { code.encode_body::<V3>(self.dst, syms, self.gain, self.quick, self.end) };
@@ -969,6 +1009,9 @@ impl Sink<'_> {
         let ll = (pos - self.c.at) as u32;
         self.literals(ll as usize);
         let c = &mut *self.c;
+        if c.style.high && pos < off as usize + dict::LEN {
+            c.borrowed += ml;
+        }
         c.reps = reps;
         // Written always and kept only if new, to avoid a branch.
         c.offs[c.n_offs] = off;

@@ -103,7 +103,10 @@ fn warm_contexts_do_not_allocate() {
     for s in &mut inputs {
         s.truncate(warm.len());
     }
+    // Short blocks have tables of their own.
+    let short = [&warm[..60_000], &program(60_000)].map(<[u8]>::to_vec);
     let first = [warm.clone(), program(warm.len())];
+    let first: Vec<_> = first.into_iter().chain(short).collect();
     inputs.extend(scraps());
     let mut out = vec![0u8; warm.len()];
     for level in pressa::MIN_LEVEL..=pressa::MAX_LEVEL {

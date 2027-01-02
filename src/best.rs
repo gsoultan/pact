@@ -9,13 +9,16 @@
 //! blocks of their own, so a block ends about where the kind of data changes.
 
 use crate::{
-    BLOCK_BWT, Engine, bwt, cm, deepenc, encode_deep, lz::SMALLER, lzenc, put_block, put_raw,
+    AFTER_DICT, BLOCK_BWT, BLOCK_MIX, Engine, bwt, cm, deepenc, dict, encode_deep,
+    encode_deep_after, lz::SMALLER, lzenc, mix, put_block, put_raw,
 };
 
 pub(crate) struct Best {
     pub(crate) deep: deepenc::Encoder,
     pub(crate) short: lzenc::Encoder,
     pub(crate) sort: cm::Encoder,
+    /// For blocks that are short enough for the dictionary.
+    mix: mix::Encoder,
     /// Level 5's coder, for samples.
     quick: lzenc::Encoder,
     /// Places in the text by a hash of what is there, to find [`repeats`].
@@ -37,6 +40,8 @@ const CHANGE: f32 = 0.2;
 /// The sort takes many times as long to undo, so it has to save one byte in so
 /// many.
 const DEAR: usize = 64;
+/// How much more the LZ engine may take for level 9's coder to have a chance.
+const NEAR: usize = 8;
 /// The sort's blocks: just short of 16 MiB, the most it can index, and as
 /// aligned as the filter of a later block needs them.
 const SORTED: usize = bwt::MAX_BLOCK & !0xFFF;
@@ -47,6 +52,7 @@ impl Best {
             deep: deepenc::Encoder::new().smallest(),
             short: lzenc::Encoder::new(crate::DEEP_LEVEL - 1),
             sort: cm::Encoder::new(),
+            mix: mix::Encoder::new(),
             quick: lzenc::Encoder::new(5),
             places: Vec::new(),
         }
@@ -58,6 +64,7 @@ impl Best {
         self.deep = self.deep.plain();
         self.short = self.short.plain();
         self.quick = self.quick.plain();
+        self.mix = self.mix.plain();
         self
     }
 
@@ -78,6 +85,44 @@ impl Best {
             return Some(BLOCK_BWT);
         }
         typ
+    }
+
+    /// The same for a short block, which comes after the dictionary in `text`.
+    pub(crate) fn encode_after(
+        &mut self,
+        dst: &mut Vec<u8>,
+        text: &mut [u8],
+        max: usize,
+    ) -> Option<u8> {
+        let at = dst.len();
+        let mut best = None;
+        let mut n = max;
+        // Measurements and pictures have little in common with the dictionary,
+        // or with the bytes just before.
+        if self.sort.encode(dst, &text[dict::LEN..], max) {
+            n = dst.len() - at;
+            self.sort.keep(&dst[at..]);
+            dst.truncate(at);
+            best = Some(BLOCK_BWT);
+        }
+        if self.mix.encode(dst, text, n - n / DEAR) {
+            n = dst.len() - at;
+            self.sort.keep(&dst[at..]);
+            dst.truncate(at);
+            best = Some(BLOCK_MIX | AFTER_DICT);
+        }
+        let best = best?;
+        // What repeats itself takes the others hardly more, and they are undone
+        // ten or a hundred times as fast. But that is rare, so first comes one that
+        // tells soon if they have a chance.
+        let near = (n + n / NEAR).min(max);
+        let max = (n + n / DEAR + 1).min(max);
+        let other = encode_deep_after(&mut self.deep, &mut self.short, dst, text, near, max);
+        if other.is_some() {
+            return other;
+        }
+        dst.extend_from_slice(self.sort.kept(n));
+        Some(best)
     }
 
     /// Divides `raw` and returns how many parts it has, which follow each other
@@ -107,7 +152,7 @@ impl Best {
                 dst.truncate(at);
                 n as f32
             };
-            let ok = self.quick.encode(dst, sample, sample.len());
+            let ok = self.quick.encode(dst, sample, 0, sample.len());
             let lz = size(dst, ok);
             let ok = self.sort.encode(dst, sample, sample.len());
             let sorted = size(dst, ok);
@@ -185,6 +230,12 @@ pub(crate) fn write(
             })
         {
             // The sort is no match for that.
+            continue;
+        }
+        if part.len() <= dict::MOST {
+            if !put_block(dst, part, check, expect(0), |dst| e.encode_after(dst, part)) {
+                put_raw(dst, part, check, expect(0));
+            }
             continue;
         }
         let best = e.best();

@@ -29,6 +29,11 @@ source code, JSON and logs:
 - **pressa -10** makes files that are 8% to 14% smaller than those of xz -9 on
   Silesia, programs, JSON and logs, and 2% smaller on source code.
 
+- **Messages of 4 to 16 KB**, each compressed on its own: pressa -2 to -9 make files
+  that are 0.3% to 6% smaller than those of zstd at the matching level. pressa -10
+  makes files that are 2% to 11% smaller than those of brotli -11 and compresses 1.3
+  to 2.3 times as fast, but decompresses at only 3 to 5 MB/s.
+
 It does not win everywhere. See [Where pressa loses](#where-pressa-loses).
 
 ## Use
@@ -118,7 +123,8 @@ files that are kept, and decompresses at 0.5 to 1.7 GB/s. Level 10 makes the
 smallest files. It samples the data first, and codes each part with the engine
 that suits it: level 9's, or one that sorts the text. Sorted parts are mostly
 plain text and decompress at only about 20 MB/s, the others about as fast as at
-level 9. Levels 3 to 10 also recognize programs and filter them first.
+level 9. Blocks of up to 64 KiB mostly get a third engine, which decompresses at
+only 3 to 5 MB/s: a message of 4 KB takes a bit over a millisecond. Levels 3 to 10 also recognize programs and filter them first.
 
 Blocks are independent, so the one-off functions use every core. They are 4 MiB
 at levels 1 to 4, 8 MiB at 5, 16 MiB at 6 and 7, and up to 64 MiB from 8 on,
@@ -131,22 +137,23 @@ exactly. A streamed frame only does so if the sender gave the size with
 nothing in either direction; a test with a counting allocator checks that at
 every level. Levels 8 to 10 sort suffixes, which takes working memory that
 depends on the data, so those compressors are warm once they have seen similar
-data; the others are warm after one full block. So is the memory for programs,
-which is only taken when one comes by. This is what a context holds, with what
+data; the others are warm after one full block. Two kinds of memory are only taken
+when they are first needed: for programs, and at levels 2 to 10 for blocks of up to
+64 KiB, which is up to 1 MB and at level 10 about 5 MB in each direction. This is what a context holds, with what
 it holds after a program in brackets:
 
 | Level | Compressing | 64 KiB blocks, after a program | Decompressing |
 |---|---:|---:|---:|
 | 1 | 0.1 MB | 0.1 MB | 0.1 MB |
-| 2 | 0.5 MB | 0.5 MB | 0.1 MB |
+| 2 | 0.5 MB | 0.7 MB | 0.1 MB |
 | 3 | 1.3 MB (8 MB) | 1.4 MB | 0.1 MB (3 MB) |
-| 4 | 1.9 MB (8 MB) | 1.3 MB | 0.1 MB (3 MB) |
-| 5 | 5.1 MB (18 MB) | 1.3 MB | 0.1 MB (6 MB) |
-| 6 | 5.2 MB (30 MB) | 1.3 MB | 0.1 MB (13 MB) |
-| 7 | 18 MB (43 MB) | 1.3 MB | 0.1 MB (13 MB) |
+| 4 | 1.9 MB (8 MB) | 1.5 MB | 0.1 MB (3 MB) |
+| 5 | 5.1 MB (18 MB) | 1.5 MB | 0.1 MB (6 MB) |
+| 6 | 5.2 MB (30 MB) | 1.5 MB | 0.1 MB (13 MB) |
+| 7 | 18 MB (43 MB) | 1.5 MB | 0.1 MB (13 MB) |
 | 8 | 82 MB (212 MB) | 8 MB | 0.1 MB (51 MB) |
 | 9 | 276 MB (503 MB) | 40 MB | 1.5 MB (52 MB) |
-| 10 | 382 MB (687 MB) | 44 MB | 88 MB (168 MB) |
+| 10 | 382 MB (687 MB) | 52 MB | 88 MB (168 MB) |
 
 While it works, level 9 can take up to 70 MB more than it keeps. For comparison,
 zstd holds 0.6 MB to compress at level 1, 1.3 MB at 3, 11 MB at 9, 85 MB at 19
@@ -207,6 +214,13 @@ sends 34 times fewer bytes than zstd -3 on the same frames. See its README.
   start from statistics that are typical, or for literals, from some that the
   block brings. Blocks of up to 128 KiB use level 8's coder where that is about
   as small.
+- **Dictionary** (`src/dict.rs`, `src/dict.bin`), levels 2 to 10: a message of a
+  few KB has little to refer back to. So blocks of up to 64 KiB are coded as if
+  32 KiB of common text stood in front of them: words, and phrases from source
+  code, JSON, HTML, HTTP and logs. They were taken from open source packages, and
+  only if several unrelated ones had them. Huffman codes that fit such blocks are
+  built in too, so that a small one need not bring its own. Level 1 does without
+  the dictionary, to stay as fast as it is.
 - **Filter for programs** (`src/filter.rs`), levels 3 to 10: finds x86 and
   ARM64 code and the tables of addresses beside it in each block. It turns the
   distances in calls and loads into addresses, and moves the operands of x86
@@ -230,6 +244,12 @@ sends 34 times fewer bytes than zstd -3 on the same frames. See its README.
   result. bzip3 asks eight questions for every byte of the sorted text. The
   decoder undoes the transform in eight interleaved walks, two bytes per memory
   lookup.
+- **Small blocks at level 10** (`src/mix.rs`): up to 64 KiB, it also tries a coder
+  that predicts each half of a byte from eight contexts at once: the last one, two,
+  three, four and six bytes, the word so far, and what followed the last time the
+  same five bytes came by. Weights that it learns mix what they say, and it has
+  been through the dictionary before the block begins. Undoing that takes as long
+  as doing it.
 - **Entropy** (`src/huff.rs`): canonical Huffman with codes of at most 11 bits
   for all four streams of levels 2 to 8, each cut into eight interleaved parts
   (two if it is short), so the decoder has eight symbols in flight, and takes
@@ -346,6 +366,49 @@ Random bytes and already compressed files grow by 0.01% at most. pressa passes
 random bytes on at 1.1 to 3.3 GB/s at levels 1 to 7. zstd does 0.8 to 3.5 GB/s up
 to level 12, lz4 5.6 and s2 at its fastest 5.9.
 
+### Small messages
+
+The same comparison where each piece of 4 KB is compressed on its own, for the first
+4 MiB of Silesia (a novel, and so English text), of the source code, of the JSON and
+of the logs:
+
+| | English text | source code | JSON | logs |
+|---|---|---|---|---|
+| pressa -1 against lz4 | +5.5%, 1.28x, 0.86x | -7.3%, 1.15x, 0.76x | +2.5%, 1.11x, 0.74x | -3.9%, 1.09x, 0.61x |
+| pressa -2 against zstd -1 | -2.5%, 1.06x, 0.88x | -1.8%, 1.17x, 1.14x | -4.0%, 1.14x, 0.92x | -2.9%, 1.25x, 1.10x |
+| pressa -3 against zstd -3 | -3.5%, 0.77x, 0.91x | -2.0%, 0.75x, 1.06x | -2.6%, 0.79x, 0.99x | -4.5%, 0.71x, 1.01x |
+| pressa -4 against zstd -5 | -4.2%, 1.16x, 0.88x | -0.3%, 0.95x, 1.00x | -3.0%, 1.28x, 0.96x | -2.4%, 0.95x, 0.88x |
+| pressa -5 against zstd -7 | -4.6%, 1.16x, 0.90x | -0.4%, 1.10x, 0.99x | -3.1%, 1.36x, 0.97x | -2.7%, 1.00x, 0.89x |
+| pressa -6 against zstd -9 | -4.8%, 1.20x, 0.91x | -0.7%, 1.87x, 1.00x | -3.1%, 1.39x, 0.96x | -2.9%, 1.39x, 0.88x |
+| pressa -8 against zstd -19 | -6.4%, 0.51x, 0.78x | -2.6%, 0.89x, 1.06x | -4.9%, 0.54x, 0.83x | -5.4%, 1.24x, 0.86x |
+| pressa -9 against zstd -22 | -6.4%, 0.46x, 0.78x | -2.6%, 0.65x, 1.02x | -4.9%, 0.60x, 0.82x | -5.4%, 1.16x, 0.86x |
+| pressa -10 against brotli -11 | -9.4%, 1.61x, 0.03x | -5.0%, 1.76x, 0.02x | -10.9%, 2.00x, 0.03x | -2.8%, 2.30x, 0.02x |
+
+And for pieces of 16 KB:
+
+| | English text | source code | JSON | logs |
+|---|---|---|---|---|
+| pressa -1 against lz4 | +0.6%, 1.12x, 0.86x | -10.9%, 1.10x, 1.00x | -1.0%, 1.05x, 0.80x | -6.1%, 1.07x, 0.99x |
+| pressa -2 against zstd -1 | -1.2%, 1.15x, 1.07x | -2.6%, 1.29x, 1.13x | -2.9%, 1.21x, 0.91x | -2.4%, 1.11x, 1.06x |
+| pressa -3 against zstd -3 | -2.2%, 0.95x, 1.29x | -1.8%, 0.79x, 1.11x | -1.9%, 0.78x, 0.93x | -3.6%, 0.76x, 0.95x |
+| pressa -4 against zstd -5 | -2.1%, 1.30x, 1.16x | -0.7%, 0.97x, 0.99x | -2.3%, 1.29x, 0.90x | -2.5%, 0.97x, 0.94x |
+| pressa -5 against zstd -7 | -2.4%, 1.59x, 1.13x | -0.7%, 1.33x, 1.05x | -2.3%, 1.41x, 0.89x | -2.5%, 1.30x, 0.89x |
+| pressa -6 against zstd -9 | -3.2%, 1.88x, 0.95x | -1.0%, 2.12x, 1.02x | -2.4%, 2.08x, 0.90x | -2.9%, 1.80x, 0.89x |
+| pressa -8 against zstd -19 | -3.4%, 0.57x, 1.10x | -2.8%, 0.92x, 1.10x | -4.1%, 1.02x, 0.85x | -3.9%, 1.03x, 0.84x |
+| pressa -9 against zstd -22 | -3.4%, 0.27x, 1.06x | -3.1%, 0.70x, 0.85x | -4.1%, 1.43x, 0.85x | -4.4%, 0.83x, 0.41x |
+| pressa -10 against brotli -11 | -9.0%, 1.69x, 0.02x | -6.4%, 1.84x, 0.02x | -2.5%, 1.35x, 0.01x | -4.5%, 1.94x, 0.01x |
+
+Levels 2 to 9 make smaller files than zstd in all of these, and level 10 smaller
+ones than brotli -11, the strongest of the rivals here. What that costs in speed is
+under [Where pressa loses](#where-pressa-loses). All levels, and pieces of 64 and 128
+KB, are in [bench/small.csv](bench/small.csv). Speeds are the best of several rounds.
+
+pressa and brotli have a dictionary built in. None of these files went into pressa's;
+[docs/format.md](docs/format.md#dictionary) says what did. zstd and lz4 have none, but can use one
+that is trained on messages like yours and sent to the receiver beforehand. That was
+not measured. It should make smaller files than any of these where messages are
+much alike. pressa has no such option.
+
 ### Where pressa loses
 
 - **Size at any price**: kanzi -8 and -9 and other slow programs that mix many
@@ -370,13 +433,14 @@ to level 12, lz4 5.6 and s2 at its fastest 5.9.
   but JSON, for 3% to 23% larger files.
 - **Level 1 on JSON**: s2 compresses about as fast to files that are 6%
   smaller, but decompresses at 0.8 times the speed.
-- **Small messages**: where each piece of 4 KB is compressed on its own, zstd's
-  files are up to 5% smaller than those of the same levels of pressa, and up to
-  3% at 16 KB. From 64 KB on they are about the same or larger. On such pieces
-  zstd -3 also compresses up to 1.6 times as fast as pressa -3. lz4's are up to
-  5% smaller at 4 KB for English text and JSON. brotli knows common words in
-  advance: at -11 its files are 12% to 20% smaller than those of pressa -9 at 4
-  KB, 8% to 15% at 16 KB, and up to 10% at 64 KB.
+- **Small messages**: at 4 KB zstd -3 compresses 1.3 to 1.4 times as fast as pressa
+  -3, and zstd -19 and -22 up to 2.2 times as fast as pressa -8 and -9, or 3.7 times
+  at 16 KB. zstd decompresses some of them up to 1.3 times as fast, and logs of 16 KB 2.4
+  times as fast as pressa -9. lz4's files are up to 5% smaller than those of pressa -1
+  at 4 KB for English text and JSON, and lz4 decompresses 1.2 to 1.6 times as fast.
+  brotli -11's are 4% to 11% smaller than those of pressa -9. Only pressa -10 beats
+  them, and it takes 37 to 95 times as long to decompress. At 64 KB brotli -11 is
+  still 2.5% smaller on JSON.
 - **Single files**: taken one by one, all twelve files in Silesia come out
   smaller with pressa -10 than with zstd -22 and brotli -11, and eleven than with
   xz -9. The twelfth, a star catalogue (`sao`), is a draw. bzip3 makes smaller

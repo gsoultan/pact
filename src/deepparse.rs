@@ -998,7 +998,7 @@ impl Parser {
         s: &[u8],
         mut out: impl FnMut(&[Seq], usize) -> bool,
     ) {
-        self.finder.start(s, MIN_NEW as u32, WINDOW);
+        self.finder.start(s, 0, MIN_NEW as u32, WINDOW);
         let mut state = State::new(lz::FIRST_REPS, 0, 0);
         let mut from = 0;
         while from < s.len() {

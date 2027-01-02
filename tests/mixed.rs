@@ -90,7 +90,13 @@ fn mixed_pieces_come_back() {
         for case in 0..rounds {
             let mut r = Rng(case << 8 | level as u64);
             let (mut src, mut what) = (Vec::new(), String::new());
-            for _ in 0..2 + r.below(5) {
+            // Short blocks come after the dictionary, so some are longer.
+            let more = if cfg!(fuzzing) && case % 4 == 3 {
+                30
+            } else {
+                0
+            };
+            for _ in 0..more + 2 + r.below(5) {
                 let n = match r.below(4) {
                     0 => 1 + r.below(100),
                     1 => 1 + r.below(chunk),

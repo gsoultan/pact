@@ -524,8 +524,9 @@ impl Optimal {
     #[inline(always)]
     pub(crate) fn run(&mut self, out: &mut Sink) {
         let s = out.src;
-        self.finder.start(s, MIN_MATCH as u32, WINDOW);
-        let longest = s.len().min(CHUNK);
+        let first = out.at();
+        self.finder.start(s, first, MIN_MATCH as u32, WINDOW);
+        let longest = (s.len() - first).min(CHUNK);
         let most = longest * 5 + MOST;
         if self.ends.len() < longest {
             self.matches.resize(most, Match::default());
@@ -539,7 +540,7 @@ impl Optimal {
             self.path.ends.resize(longest + 1, 0);
             self.path.reps.resize(RING, [[0; 3]; 2]);
         }
-        let mut from = 0;
+        let mut from = first;
         while from < s.len() {
             let mut to = (from + CHUNK).min(s.len());
             let mut n = 0;
@@ -560,8 +561,8 @@ impl Optimal {
             }
             // The first chunk starts from a guess at the prices, the others
             // from those of the chunk before.
-            if from == 0 {
-                self.guess(&s[..to]);
+            if from == first {
+                self.guess(&s[from..to]);
             }
             let part = Part {
                 s,

@@ -7,7 +7,8 @@ fuzz_target!(|data: &[u8]| {
     let Some((&[how, lo, hi, flip], src)) = data.split_first_chunk() else { return };
     let opt = pressa::Options {
         level: 1 + how as u32 % pressa::MAX_LEVEL,
-        block_log: 16,
+        // The dictionary is for blocks of up to 1 << 16.
+        block_log: 16 + lo as u32 % 2,
         threads: 1,
         checksum: false,
         ..Default::default()

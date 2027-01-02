@@ -304,13 +304,13 @@ pub(crate) mod tests {
                 assert!(same.len() < src.len());
                 for d in &mut decoders {
                     let mut out = vec![0; src.len()];
-                    d.decode(&mut out, &same)
+                    d.decode(&mut out, 0, &same)
                         .unwrap_or_else(|_| panic!("level {level} case {i}"));
                     assert!(out == *src, "level {level} case {i}");
                     // The length has to be right.
-                    assert!(d.decode(&mut out[1..], &same).is_err());
+                    assert!(d.decode(&mut out[1..], 0, &same).is_err());
                     out.push(0);
-                    assert!(d.decode(&mut out, &same).is_err());
+                    assert!(d.decode(&mut out, 0, &same).is_err());
                 }
             }
         }
@@ -335,7 +335,7 @@ pub(crate) mod tests {
                 continue;
             }
             let mut out = vec![0; n];
-            d.decode(&mut out, &enc).expect("decode");
+            d.decode(&mut out, 0, &enc).expect("decode");
             assert_eq!(out, src);
         }
     }
@@ -361,7 +361,7 @@ pub(crate) mod tests {
                 let enc = enc.into_boxed_slice();
                 for d in &mut decoders {
                     let mut out = vec![0; src.len()];
-                    d.decode(&mut out, &enc)
+                    d.decode(&mut out, 0, &enc)
                         .unwrap_or_else(|_| panic!("level {level} case {case}"));
                     assert!(out == src, "level {level} case {case}");
                 }
@@ -398,8 +398,8 @@ pub(crate) mod tests {
                 src.truncate(r.below(src.len() as u32) as usize);
             }
             let (mut a, mut b) = (vec![0; *n], vec![0; *n]);
-            let result = d.decode(&mut a, &src);
-            assert_eq!(result, plain.decode(&mut b, &src));
+            let result = d.decode(&mut a, 0, &src);
+            assert_eq!(result, plain.decode(&mut b, 0, &src));
             assert!(result.is_err() || a == b);
         }
     }
@@ -432,7 +432,7 @@ pub(crate) mod tests {
                 want.extend_from_slice(rest);
                 for d in &mut decoders {
                     let mut out = vec![0; want.len()];
-                    d.decode(&mut out, &src).expect("valid");
+                    d.decode(&mut out, 0, &src).expect("valid");
                     assert!(out == want, "{n} {ll}");
                 }
             }

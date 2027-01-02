@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::cpu::{WRITE_AHEAD, will_write};
-use crate::fixed::FIXED;
+use crate::fixed::{self, FIXED};
 use crate::huff;
 use crate::lz::*;
 use crate::neardec;
@@ -278,15 +278,18 @@ impl Decoder {
         self
     }
 
-    /// Decodes the block `src` into `out`, which must be exactly the block's
-    /// raw length.
-    pub(crate) fn decode(&mut self, out: &mut [u8], src: &[u8]) -> Result<(), Error> {
+    /// Decodes the block `src` into `out[from..]`, which must be exactly the
+    /// block's raw length. It may refer to what is before that.
+    pub(crate) fn decode(&mut self, out: &mut [u8], from: usize, src: &[u8]) -> Result<(), Error> {
         for c in &mut self.codes {
             c.reset();
         }
+        for (c, fixed) in self.codes.iter_mut().zip(fixed::codes(from)) {
+            c.use_fixed(fixed);
+        }
         let mut st = State {
             out,
-            op: 0,
+            op: from,
             reps: FIRST_REPS,
         };
         let mut p = 0;
