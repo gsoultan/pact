@@ -4,14 +4,16 @@ use crate::Error;
 use crate::cpu::{WRITE_AHEAD, will_write};
 use crate::fixed::{self, FIXED};
 use crate::huff;
+use crate::learnt;
 use crate::lz::*;
 use crate::neardec;
 use crate::varint;
+use std::ops::Range;
 
 /// Bytes past the end of a buffer that short copies may read or write.
 pub(crate) const SLACK: usize = 32;
 /// Bytes that must be left of the output after a copy that is not checked.
-const OUT_SLACK: usize = 64;
+pub(crate) const OUT_SLACK: usize = 64;
 
 /// Bytes that the loads of length bytes may read past the last of them.
 const PAST: usize = 8;
@@ -136,7 +138,7 @@ impl Chunk<'_> {
 /// Sequences unpacked at a time.
 pub(crate) const BATCH: usize = 256;
 /// The length of `Offsets::list`.
-const LIST: usize = 3 + 2 * BATCH + 8;
+const LIST: usize = 3 + SMALL + 8;
 /// Stands for a length that is in `Batch::big` instead.
 pub(crate) const BIG: u8 = 255;
 
@@ -222,6 +224,9 @@ struct State<'a> {
     /// The output, or what of it a chunk may write to.
     out: &'a mut [u8],
     op: usize,
+    /// Where the block ends. The output may go on, and then anything may be written
+    /// there.
+    end: usize,
     reps: [u32; 3],
 }
 
@@ -281,6 +286,65 @@ impl Decoder {
     /// Decodes the block `src` into `out[from..]`, which must be exactly the
     /// block's raw length. It may refer to what is before that.
     pub(crate) fn decode(&mut self, out: &mut [u8], from: usize, src: &[u8]) -> Result<(), Error> {
+        let end = out.len();
+        self.decode_with(None, out, from..end, src)
+    }
+
+    /// The same for a block that follows others, with what those have taught and
+    /// this one adds to. What `out` has after it may change, and helps if it is at least
+    /// [`OUT_SLACK`] bytes.
+    pub(crate) fn decode_linked(
+        &mut self,
+        learnt: &mut learnt::Decoder,
+        out: &mut [u8],
+        block: Range<usize>,
+        src: &[u8],
+    ) -> Result<(), Error> {
+        match self.fast_x86 {
+            // SAFETY: `fast_x86` is set only on CPUs with these features.
+            #[cfg(target_arch = "x86_64")]
+            true => unsafe { self.decode_linked_x86(learnt, out, block, src) },
+            _ => self.decode_linked_any(learnt, out, block, src),
+        }
+    }
+
+    /// [`decode_linked_any`](Self::decode_linked_any) compiled for x86-64-v3.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2, BMI1 and BMI2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    unsafe fn decode_linked_x86(
+        &mut self,
+        learnt: &mut learnt::Decoder,
+        out: &mut [u8],
+        block: Range<usize>,
+        src: &[u8],
+    ) -> Result<(), Error> {
+        self.decode_linked_any(learnt, out, block, src)
+    }
+
+    #[inline(always)]
+    fn decode_linked_any(
+        &mut self,
+        learnt: &mut learnt::Decoder,
+        out: &mut [u8],
+        block: Range<usize>,
+        src: &[u8],
+    ) -> Result<(), Error> {
+        self.decode_with(Some(learnt), out, block, src)?;
+        learnt.commit();
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn decode_with(
+        &mut self,
+        mut learnt: Option<&mut learnt::Decoder>,
+        out: &mut [u8],
+        Range { start: from, end }: Range<usize>,
+        src: &[u8],
+    ) -> Result<(), Error> {
         for c in &mut self.codes {
             c.reset();
         }
@@ -290,6 +354,7 @@ impl Decoder {
         let mut st = State {
             out,
             op: from,
+            end,
             reps: FIRST_REPS,
         };
         let mut p = 0;
@@ -299,11 +364,15 @@ impl Decoder {
                     return Err(Error::Corrupt);
                 }
                 (st.op, p) = neardec::chunk(self.fast_x86, st.out, st.op, src, p)?;
+            } else if let Some(l) = &mut learnt
+                && src[p] & FLAG_SMALL != 0
+            {
+                p = self.linked_chunk(&mut st, l, src, p)?;
             } else {
                 p = self.chunk(&mut st, src, p)?;
             }
         }
-        if st.op != st.out.len() {
+        if st.op != end {
             return Err(Error::Corrupt);
         }
         Ok(())
@@ -420,34 +489,374 @@ impl Decoder {
             lits,
             n_lits,
         };
-        // The chunk must end before its sections do.
-        let mut part = State {
-            out: room.out,
-            op: st.op,
-            reps: st.reps,
-        };
-        let used = match (self.fast_x86, delta, split) {
-            // SAFETY: `fast_x86` is set only on CPUs with these features.
-            #[cfg(target_arch = "x86_64")]
-            (true, false, false) => unsafe { run_x86::<false, false>(&mut part, &c, &mut offs) },
-            // SAFETY: as above.
-            #[cfg(target_arch = "x86_64")]
-            (true, false, true) => unsafe { run_x86::<false, true>(&mut part, &c, &mut offs) },
-            // SAFETY: as above.
-            #[cfg(target_arch = "x86_64")]
-            (true, true, false) => unsafe { run_x86::<true, false>(&mut part, &c, &mut offs) },
-            // SAFETY: as above.
-            #[cfg(target_arch = "x86_64")]
-            (true, true, true) => unsafe { run_x86::<true, true>(&mut part, &c, &mut offs) },
-            (_, false, false) => run::<Plain, false, false>(&mut part, &c, &mut offs),
-            (_, false, true) => run::<Plain, false, true>(&mut part, &c, &mut offs),
-            (_, true, false) => run::<Plain, true, false>(&mut part, &c, &mut offs),
-            (_, true, true) => run::<Plain, true, true>(&mut part, &c, &mut offs),
-        }?;
-        part.last_literals(lits.get(used..n_lits).ok_or(Error::Corrupt)?, delta)?;
-        (st.op, st.reps) = (part.op, part.reps);
+        make_chunk(
+            (&mut st.op, &mut st.reps),
+            self.fast_x86,
+            room.out,
+            &c,
+            &mut offs,
+            delta,
+            split,
+        )?;
         Ok(p)
     }
+
+    /// The same for a chunk with [`FLAG_SMALL`] of a block that follows others; see
+    /// `linked`.
+    #[inline(always)]
+    fn linked_chunk(
+        &mut self,
+        st: &mut State,
+        learnt: &mut learnt::Decoder,
+        src: &[u8],
+        mut p: usize,
+    ) -> Result<usize, Error> {
+        let head = src[p];
+        p += 1;
+        let (more, delta) = (head & FLAG_MORE != 0, head & FLAG_DELTA != 0);
+        let mode = head >> MODE_AT;
+        let mut src = src;
+        if more {
+            let len = src.get(p..p + 3).ok_or(Error::Corrupt)?;
+            p += 3;
+            let len = u32::from_le_bytes([len[0], len[1], len[2], 0]) as usize;
+            src = src.get(..p + len).ok_or(Error::Corrupt)?;
+        }
+        let number = |p: &mut usize, max: usize| -> Result<usize, Error> {
+            let (v, k) = varint::get(src.get(*p..).ok_or(Error::Corrupt)?).ok_or(Error::Corrupt)?;
+            *p += k;
+            if v > max as u64 {
+                return Err(Error::Corrupt);
+            }
+            Ok(v as usize)
+        };
+        let n_seqs = number(&mut p, SMALL - 1)?;
+        let mut room = Room {
+            kept: &mut self.kept,
+            wide: &mut self.wide,
+            out: &mut *st.out,
+            from: st.op,
+        };
+        let cmds = room.take(n_seqs)?;
+        // If there is only one stream, the other is never read.
+        let two = n_seqs >= TWO_FROM;
+        let mut end = src.len();
+        if two {
+            let len = src.get(p..p + 2).ok_or(Error::Corrupt)?;
+            p += 2;
+            end = p + u16::from_le_bytes([len[0], len[1]]) as usize;
+        }
+        let mut bits = Streams {
+            bits: [HighBits { src, at: 8 * p }, HighBits { src, at: 8 * end }],
+            two,
+            fast_x86: self.fast_x86,
+        };
+        bits.symbols(learnt.table(learnt::COMMANDS), cmds);
+        let (n_offs, n_runs, n_lens, copied) = totals(cmds);
+        let runs = room.take(n_runs + PAST)?;
+        bits.symbols(learnt.table(learnt::RUNS), &mut runs[..n_runs]);
+        let lens = room.take(n_lens + PAST)?;
+        bits.symbols(learnt.table(learnt::LENGTHS), &mut lens[..n_lens]);
+        let syms = room.take(n_offs)?;
+        // There are fewer than SMALL.
+        let list = &mut self.list[3..3 + n_offs];
+        bits.offsets(learnt.table(learnt::OFFSETS), syms, list);
+        let [a, b] = bits.bits.map(|b| b.at.div_ceil(8));
+        p = if two { b } else { a };
+        let largest = syms.iter().fold(0, |a, &b| b.max(a)) as usize;
+        if a > end || two && a != end || p > src.len() || largest > MAX_OFF_SYM {
+            return Err(Error::Corrupt);
+        }
+        let mut longs = &[][..];
+        if head & FLAG_LONGS != 0 {
+            let n = number(&mut p, 8 * n_seqs)?;
+            longs = src.get(p..p + n).ok_or(Error::Corrupt)?;
+            p += n;
+        }
+        let n_lits = if head & (FLAG_LONGS | FLAG_MORE) != 0 {
+            number(&mut p, MAX_LITS)?
+        } else {
+            // All that the matches leave of the block.
+            let copied = copied + lens[..n_lens].iter().map(|&l| l as usize).sum::<usize>();
+            (st.end.saturating_sub(st.op))
+                .checked_sub(copied)
+                .ok_or(Error::Corrupt)?
+        };
+        if n_lits + n_seqs == 0 {
+            return Err(Error::Corrupt);
+        }
+        if n_seqs == 0 {
+            // They go where they belong.
+            let out = (room.out.get_mut(st.op..st.op + n_lits)).ok_or(Error::Corrupt)?;
+            if mode == huff::MODE_RAW {
+                let raw = src.get(p..).filter(|s| s.len() == n_lits);
+                out.copy_from_slice(raw.ok_or(Error::Corrupt)?);
+            } else {
+                let code = &mut self.codes[0];
+                code.decode_open(mode, out, src, p, learnt.literals(), room.wide)?;
+            }
+            if delta {
+                undo_delta(room.out, st.op, st.op + n_lits, st.reps[0] as usize);
+            } else if mode != huff::MODE_RLE {
+                learnt.add_literals(out);
+            }
+            st.op += n_lits;
+            return Ok(src.len());
+        }
+        learnt.add(learnt::COMMANDS, cmds);
+        learnt.add(learnt::RUNS, &runs[..n_runs]);
+        learnt.add(learnt::LENGTHS, &lens[..n_lens]);
+        learnt.add(learnt::OFFSETS, syms);
+        let lits = if mode == huff::MODE_RAW {
+            if src.len() - p != n_lits {
+                return Err(Error::Corrupt);
+            }
+            &src[p..]
+        } else {
+            let buf = room.take(n_lits + SLACK)?;
+            let out = &mut buf[..n_lits];
+            let code = &mut self.codes[0];
+            code.decode_open(mode, out, src, p, learnt.literals(), room.wide)?;
+            buf
+        };
+        if !delta && mode != huff::MODE_RLE {
+            learnt.add_literals(&lits[..n_lits]);
+        }
+        let c = Chunk {
+            cmds,
+            lens,
+            n_lens,
+            runs,
+            n_runs,
+            offs: &[],
+            n_offs,
+            longs,
+            lits,
+            n_lits,
+        };
+        let mut offs = Offsets {
+            syms: &[],
+            bits: &[],
+            n_bits: 0,
+            at: 0,
+            list: &mut self.list,
+            have: 3 + n_offs,
+            fast_x86: self.fast_x86,
+            high: false,
+        };
+        make_chunk(
+            (&mut st.op, &mut st.reps),
+            self.fast_x86,
+            room.out,
+            &c,
+            &mut offs,
+            delta,
+            true,
+        )?;
+        Ok(src.len())
+    }
+}
+
+/// How many new offsets, length bytes of literals and length bytes of matches some
+/// commands take, and how long the matches are without those.
+#[inline(always)]
+fn totals(cmds: &[u8]) -> (usize, usize, usize, usize) {
+    let (mut offs, mut runs, mut lens, mut copied) = (0u32, 0u32, 0u32, 0u32);
+    for &c in cmds {
+        offs += (c >= 3 << 6) as u32;
+        runs += (c & 3 == 3) as u32;
+        lens += (c & 60 == 60) as u32;
+        copied += (c >> 2 & 15) as u32 + MIN_MATCH as u32;
+    }
+    let all = [offs, runs, lens, copied].map(|n| n as usize);
+    (all[0], all[1], all[2], all[3])
+}
+
+/// A bit stream being read, first bits highest. Behind the end it is all zeros.
+#[derive(Clone, Copy)]
+struct HighBits<'a> {
+    src: &'a [u8],
+    /// The next bit.
+    at: usize,
+}
+
+impl HighBits<'_> {
+    /// The next 57 bits or more, at the top.
+    #[inline(always)]
+    fn load(&self) -> u64 {
+        #[cold]
+        fn last(src: &[u8], p: usize) -> u64 {
+            let mut w = [0; 8];
+            let rest = src.get(p..).unwrap_or(&[]);
+            let n = rest.len().min(8);
+            w[..n].copy_from_slice(&rest[..n]);
+            u64::from_be_bytes(w)
+        }
+        let p = self.at >> 3;
+        let w = match self.src.get(p..p + 8) {
+            Some(w) => u64::from_be_bytes(w.try_into().unwrap()),
+            None => last(self.src, p),
+        };
+        w << (self.at & 7)
+    }
+}
+
+/// The symbols of a chunk, in one stream or taking turns in two.
+struct Streams<'a> {
+    bits: [HighBits<'a>; 2],
+    two: bool,
+    fast_x86: bool,
+}
+
+type Lookup = [u16; huff::LUT_SIZE];
+
+impl Streams<'_> {
+    /// Reads symbols with the code that `table` is for.
+    fn symbols(&mut self, table: &Lookup, out: &mut [u8]) {
+        match (self.fast_x86, self.two) {
+            // SAFETY: `fast_x86` is set only on CPUs with these features.
+            #[cfg(target_arch = "x86_64")]
+            (true, false) => unsafe { symbols_x86::<1>(&mut self.bits, table, out) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            (true, true) => unsafe { symbols_x86::<2>(&mut self.bits, table, out) },
+            (_, false) => symbols::<1>(&mut self.bits, table, out),
+            (_, true) => symbols::<2>(&mut self.bits, table, out),
+        }
+    }
+
+    /// Reads offsets: a symbol each and its extra bits.
+    fn offsets(&mut self, table: &Lookup, syms: &mut [u8], offs: &mut [u32]) {
+        match (self.fast_x86, self.two) {
+            // SAFETY: `fast_x86` is set only on CPUs with these features.
+            #[cfg(target_arch = "x86_64")]
+            (true, false) => unsafe { symbol_offsets_x86::<1>(&mut self.bits, table, syms, offs) },
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            (true, true) => unsafe { symbol_offsets_x86::<2>(&mut self.bits, table, syms, offs) },
+            (_, false) => symbol_offsets::<1>(&mut self.bits, table, syms, offs),
+            (_, true) => symbol_offsets::<2>(&mut self.bits, table, syms, offs),
+        }
+    }
+}
+
+/// [`symbols`] compiled for x86-64-v3.
+///
+/// # Safety
+/// The CPU must have AVX2, BMI1 and BMI2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+unsafe fn symbols_x86<const S: usize>(bits: &mut [HighBits; 2], table: &Lookup, out: &mut [u8]) {
+    symbols::<S>(bits, table, out)
+}
+
+/// See [`Streams::symbols`].
+#[inline(always)]
+fn symbols<const S: usize>(bits: &mut [HighBits; 2], table: &Lookup, out: &mut [u8]) {
+    /// How many of a stream are read at once: 55 bits.
+    const AT_ONCE: usize = 5;
+    let mut b = *bits;
+    for some in out.chunks_mut(AT_ONCE * S) {
+        let mut w = [0; S];
+        for (w, b) in w.iter_mut().zip(&b) {
+            *w = b.load();
+        }
+        for turn in some.chunks_mut(S) {
+            for (k, s) in turn.iter_mut().enumerate() {
+                let e = table[(w[k] >> (64 - huff::MAX_LEN)) as usize];
+                *s = (e >> 8) as u8;
+                // There is nothing between the length and the symbol.
+                w[k] <<= e & 63;
+                b[k].at += (e & 63) as usize;
+            }
+        }
+    }
+    *bits = b;
+}
+
+/// [`symbol_offsets`] compiled for x86-64-v3.
+///
+/// # Safety
+/// The CPU must have AVX2, BMI1 and BMI2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+unsafe fn symbol_offsets_x86<const S: usize>(
+    bits: &mut [HighBits; 2],
+    table: &Lookup,
+    syms: &mut [u8],
+    offs: &mut [u32],
+) {
+    symbol_offsets::<S>(bits, table, syms, offs)
+}
+
+/// See [`Streams::offsets`].
+#[inline(always)]
+fn symbol_offsets<const S: usize>(
+    bits: &mut [HighBits; 2],
+    table: &Lookup,
+    syms: &mut [u8],
+    offs: &mut [u32],
+) {
+    let mut b = *bits;
+    let turns = syms.chunks_mut(S).zip(offs.chunks_mut(S));
+    for (syms, offs) in turns {
+        for (k, (s, off)) in syms.iter_mut().zip(offs).enumerate() {
+            let w = b[k].load();
+            let e = table[(w >> (64 - huff::MAX_LEN)) as usize];
+            // For a symbol above the largest this is anything. It is refused later.
+            let (len, sym) = (e as u32 & 63, e as u32 >> 8);
+            let extra = sym >> 3;
+            let x = (w << len) >> 1 >> (63 - extra);
+            *s = sym as u8;
+            *off = (8 << extra | (sym & 7))
+                .wrapping_sub(7)
+                .wrapping_add((x as u32) << 3);
+            b[k].at += (len + extra) as usize;
+        }
+    }
+    *bits = b;
+}
+
+/// Makes the output of a chunk, for a block that has got to `op` and `reps`. The
+/// chunk must end before `out` does.
+#[inline(always)]
+fn make_chunk(
+    (op, reps): (&mut usize, &mut [u32; 3]),
+    fast_x86: bool,
+    out: &mut [u8],
+    c: &Chunk,
+    offs: &mut Offsets,
+    delta: bool,
+    split: bool,
+) -> Result<(), Error> {
+    let mut part = State {
+        end: out.len(),
+        out,
+        op: *op,
+        reps: *reps,
+    };
+    let used = match (fast_x86, delta, split) {
+        // SAFETY: `fast_x86` is set only on CPUs with these features.
+        #[cfg(target_arch = "x86_64")]
+        (true, false, false) => unsafe { run_x86::<false, false>(&mut part, c, offs) },
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        (true, false, true) => unsafe { run_x86::<false, true>(&mut part, c, offs) },
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        (true, true, false) => unsafe { run_x86::<true, false>(&mut part, c, offs) },
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        (true, true, true) => unsafe { run_x86::<true, true>(&mut part, c, offs) },
+        (_, false, false) => run::<Plain, false, false>(&mut part, c, offs),
+        (_, false, true) => run::<Plain, false, true>(&mut part, c, offs),
+        (_, true, false) => run::<Plain, true, false>(&mut part, c, offs),
+        (_, true, true) => run::<Plain, true, true>(&mut part, c, offs),
+    }?;
+    let lits = c.lits.get(used..c.n_lits).ok_or(Error::Corrupt)?;
+    part.last_literals(lits, delta)?;
+    (*op, *reps) = (part.op, part.reps);
+    Ok(())
 }
 
 /// How many new offsets and how many length bytes some commands take.

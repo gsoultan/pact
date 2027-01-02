@@ -444,15 +444,13 @@ mod x86 {
             // Four sequences take up to 8 length bytes and 4 offsets, and 8
             // bytes and 8 offsets are read.
             let room = c.lens.len().min(c.offs.len());
-            let n = match at.lens.max(at.offs) + 2 * BATCH + 16 <= room {
-                true => cmds.len() & !3,
-                false => 0,
-            };
+            let left = room.saturating_sub(at.lens.max(at.offs) + 16);
+            let n = cmds.len().min(left / 2) & !3;
             let (mut lens_at, mut offs_at) = (at.lens, at.offs);
             // SAFETY: only used in code compiled for x86-64-v3. `i + 4 <= n`,
             // which is at most BATCH, keeps the loads of commands and the
             // stores in bounds. Both cursors move by at most 8 for every four
-            // sequences, and there were 2 * BATCH + 16 bytes left.
+            // sequences, and there were at least 2 * n + 16 bytes left.
             unsafe {
                 let mut i = 0;
                 while i < n {

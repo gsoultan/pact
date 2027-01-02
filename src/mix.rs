@@ -188,12 +188,50 @@ fn after_dict() -> &'static Model {
             places: Vec::with_capacity(dict::LEN),
         };
         let mut text = dict::text().to_vec();
-        c.code(&mut text, 0, &mut Learn, crate::cpu::fast_x86());
+        c.code(&mut text, 0, 1, &mut Learn, crate::cpu::fast_x86());
         c.model
     })
 }
 
 impl Changed {
+    /// A model that goes on from block to block, so nothing is put back.
+    fn lasting() -> Self {
+        Changed {
+            model: after_dict().clone(),
+            rows: Vec::new(),
+            places: Vec::new(),
+        }
+    }
+
+    /// Goes back to what the dictionary has taught, but still knows all places.
+    fn forget(&mut self) {
+        let was = after_dict();
+        self.model.weights = was.weights;
+        self.model.rows.copy_from_slice(&was.rows);
+    }
+
+    /// Goes back to how it is after the dictionary.
+    fn start(&mut self) {
+        self.forget();
+        self.model.places.copy_from_slice(&after_dict().places);
+    }
+
+    /// Takes note of the places in `text[from..]`, which is not coded.
+    fn note(&mut self, text: &[u8], from: usize) {
+        for i in from.max(5)..text.len() {
+            let mut v = [0; 8];
+            v[..5].copy_from_slice(&text[i - 5..i]);
+            self.model.places[slot(u64::from_le_bytes(v))] = i as u32;
+        }
+    }
+
+    /// What was at `by` in the text before is at its start now.
+    fn slide(&mut self, by: usize) {
+        for p in &mut self.model.places {
+            *p = p.saturating_sub(by as u32);
+        }
+    }
+
     fn new() -> Self {
         Changed {
             model: after_dict().clone(),
@@ -220,14 +258,22 @@ impl Changed {
         self.places.clear();
     }
 
-    /// Codes `text[from..]`, which the decoder fills in.
-    fn code(&mut self, text: &mut [u8], from: usize, ans: &mut impl Ans, fast_x86: bool) {
+    /// Codes `text[from..]`, which the decoder fills in. Matches are only looked for
+    /// after places from `least` on.
+    fn code(
+        &mut self,
+        text: &mut [u8],
+        from: usize,
+        least: usize,
+        ans: &mut impl Ans,
+        fast_x86: bool,
+    ) {
         match fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
-            true => unsafe { self.code_x86(text, from, ans) },
+            true => unsafe { self.code_x86(text, from, least, ans) },
             // SAFETY: this asks nothing of the CPU.
-            _ => unsafe { self.code_any::<Plain>(text, from, ans) },
+            _ => unsafe { self.code_any::<Plain>(text, from, least, ans) },
         }
     }
 
@@ -237,15 +283,21 @@ impl Changed {
     /// The CPU must have AVX2, BMI1, BMI2, LZCNT and POPCNT.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
-    unsafe fn code_x86(&mut self, text: &mut [u8], from: usize, ans: &mut impl Ans) {
+    unsafe fn code_x86(&mut self, text: &mut [u8], from: usize, least: usize, ans: &mut impl Ans) {
         // SAFETY: as the caller promises.
-        unsafe { self.code_any::<x86::V3>(text, from, ans) }
+        unsafe { self.code_any::<x86::V3>(text, from, least, ans) }
     }
 
     /// # Safety
     /// The CPU must have the features of `K`.
     #[inline(always)]
-    unsafe fn code_any<K: Kernel>(&mut self, text: &mut [u8], from: usize, ans: &mut impl Ans) {
+    unsafe fn code_any<K: Kernel>(
+        &mut self,
+        text: &mut [u8],
+        from: usize,
+        least: usize,
+        ans: &mut impl Ans,
+    ) {
         let mut word = 0u32;
         // How long the match here is, and where it goes on.
         let (mut len, mut next) = (0, 0);
@@ -268,13 +320,13 @@ impl Changed {
                 len = 0;
             }
             if i >= 5 {
-                let slot = hash(before >> 24) >> (32 - PLACES_LOG);
-                let place = &mut self.model.places[slot as usize];
+                let slot = slot(before >> 24);
+                let place = &mut self.model.places[slot];
                 let p = std::mem::replace(place, i as u32) as usize;
                 if self.places.len() < self.places.capacity() {
                     self.places.push(slot as u16);
                 }
-                if len == 0 && p > 0 {
+                if len == 0 && p >= least {
                     let (a, b) = (text[..p].iter().rev(), text[..i].iter().rev());
                     let n = a.zip(b).take(MOST).take_while(|(a, b)| a == b).count();
                     if n >= LEAST {
@@ -358,6 +410,12 @@ fn hash(v: u64) -> u32 {
     (v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32
 }
 
+/// Where the last place after these five bytes is noted.
+#[inline(always)]
+fn slot(five: u64) -> usize {
+    (hash(five) >> (32 - PLACES_LOG)) as usize
+}
+
 /// The counts of all symbols.
 trait Counts {
     /// Those of the symbols before `s`, and of `s`.
@@ -420,6 +478,21 @@ impl Ans for Source<'_> {
     }
 }
 
+/// Codes what is listed. Returns the state for the decoder to start from, and puts
+/// the words it reads in `words`, the last one first.
+fn code(list: &[[u16; 2]], words: &mut Vec<u16>) -> u32 {
+    let mut state = LOW;
+    for &[before, of] in list.iter().rev() {
+        let of = of as u32;
+        if state as u64 >= (of as u64) << (32 - BITS) {
+            words.push(state as u16);
+            state >>= 16;
+        }
+        state = (state / of) << BITS | (state % of + before as u32);
+    }
+    state
+}
+
 /// Compresses blocks. Keep one per thread to reuse its tables. They take no memory
 /// until they are used.
 pub(crate) struct Encoder {
@@ -458,16 +531,8 @@ impl Encoder {
         model.reset();
         self.list.clear();
         self.words.clear();
-        model.code(text, dict::LEN, &mut List(&mut self.list), self.fast_x86);
-        let mut state = LOW;
-        for &[before, of] in self.list.iter().rev() {
-            let of = of as u32;
-            if state as u64 >= (of as u64) << (32 - BITS) {
-                self.words.push(state as u16);
-                state >>= 16;
-            }
-            state = (state / of) << BITS | (state % of + before as u32);
-        }
+        model.code(text, dict::LEN, 1, &mut List(&mut self.list), self.fast_x86);
+        let state = code(&self.list, &mut self.words);
         if 4 + 2 * self.words.len() >= max {
             return false;
         }
@@ -512,8 +577,220 @@ impl Decoder {
             return Err(Error::Corrupt);
         }
         self.model.reset();
-        (self.model).code(text, dict::LEN, &mut source, self.fast_x86);
+        (self.model).code(text, dict::LEN, 1, &mut source, self.fast_x86);
         if source.state != LOW || source.at != words.len() {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+}
+
+/// The first place that counts for a block at `from`, if it may refer to `reach` bytes
+/// before it. All that a match is looked at is within those.
+fn least(from: usize, reach: usize) -> usize {
+    (from + MOST).saturating_sub(reach).max(1)
+}
+
+/// The longest body of a block of `raw` bytes that follows others. What the model has
+/// learnt counts even where it saves nothing.
+pub(crate) fn longest(raw: usize) -> usize {
+    raw + raw / 16 + 16
+}
+
+/// What [`LinkedEncoder::encode`] makes of a block.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Coded {
+    /// The model goes on from the block before.
+    On,
+    /// It starts over.
+    Anew,
+    /// There is no body: the block is better stored as it is, and the model has only
+    /// taken note of its places.
+    Not,
+}
+
+/// Compresses blocks that follow each other. What they are like is learnt once.
+pub(crate) struct LinkedEncoder {
+    model: Changed,
+    list: Vec<[u16; 2]>,
+    words: Vec<u16>,
+    /// The model has seen a block that the decoder's has not.
+    spoilt: bool,
+    fast_x86: bool,
+}
+
+impl LinkedEncoder {
+    pub(crate) fn new() -> Self {
+        LinkedEncoder {
+            model: Changed::lasting(),
+            list: Vec::with_capacity(2 * dict::MOST),
+            words: Vec::with_capacity(2 * dict::MOST),
+            spoilt: false,
+            fast_x86: crate::cpu::fast_x86(),
+        }
+    }
+
+    /// The same without the code for newer CPUs.
+    #[cfg(test)]
+    pub(crate) fn plain(mut self) -> Self {
+        self.fast_x86 = false;
+        self
+    }
+
+    /// Gets ready for the next frame.
+    pub(crate) fn reset(&mut self) {
+        self.model.start();
+        self.spoilt = false;
+    }
+
+    /// See [`Changed::slide`].
+    pub(crate) fn slide(&mut self, by: usize) {
+        self.model.slide(by);
+    }
+
+    /// Appends the coded block for `text[from..]`, which may refer to `reach` bytes
+    /// before it, to `dst`.
+    pub(crate) fn encode(
+        &mut self,
+        dst: &mut Vec<u8>,
+        text: &mut [u8],
+        from: usize,
+        reach: usize,
+    ) -> Coded {
+        let least = least(from, reach);
+        let (raw, places) = (text.len() - from, &self.model.model.places);
+        if looks_random(&text[from..]) && !repeats(text, from, least, places) {
+            self.model.note(text, from);
+            return Coded::Not;
+        }
+        let coded = if self.spoilt { Coded::Anew } else { Coded::On };
+        if self.spoilt {
+            self.model.forget();
+        }
+        self.list.clear();
+        self.words.clear();
+        let list = &mut List(&mut self.list);
+        self.model.code(text, from, least, list, self.fast_x86);
+        let state = code(&self.list, &mut self.words);
+        // All words have two bytes, so an odd length tells that the highest one of
+        // the state, 0, is left out.
+        let head = if state >> 24 == 0 { 3 } else { 4 };
+        self.spoilt = head + 2 * self.words.len() > longest(raw);
+        if self.spoilt {
+            return Coded::Not;
+        }
+        dst.extend_from_slice(&state.to_le_bytes()[..head]);
+        dst.extend(self.words.iter().rev().flat_map(|w| w.to_le_bytes()));
+        coded
+    }
+}
+
+/// Whether the bytes of `s` are about equally frequent. Says no to short blocks.
+fn looks_random(s: &[u8]) -> bool {
+    let n = s.len() as u64;
+    if n < 512 {
+        return false;
+    }
+    let mut counts = [0u32; 256];
+    for &b in s {
+        counts[b as usize] += 1;
+    }
+    // The chi-squared statistic, which is about 255 then, and hardly ever above 350.
+    let squares: u64 = counts.iter().map(|&c| c as u64 * c as u64).sum();
+    squares * 256 / n - n < 350
+}
+
+/// Whether at least 1/32 of `text[from..]` comes after eight bytes that were there
+/// before.
+fn repeats(text: &[u8], from: usize, least: usize, places: &[u32]) -> bool {
+    let at = |i: usize| u64::from_le_bytes(*text[..i].last_chunk().unwrap());
+    // Places in the block itself, one in `STEP`, counted from before it.
+    const STEP: usize = 16;
+    const LOG: u32 = 12;
+    let mut own = [0u16; 1 << LOG];
+    let mut n = 0;
+    for i in from + 8..text.len() {
+        let v = at(i);
+        let p = places[slot(v >> 24)] as usize;
+        let slot = &mut own[(hash(v) >> (32 - LOG)) as usize];
+        let q = *slot as usize;
+        n += (p >= least.max(8) && at(p) == v || q > 0 && at(from + q) == v) as usize;
+        if i % STEP == 0 {
+            *slot = (i - from) as u16;
+        }
+    }
+    n > (text.len() - from) / 32
+}
+
+/// Expands blocks that follow each other.
+pub(crate) struct LinkedDecoder {
+    model: Changed,
+    fast_x86: bool,
+}
+
+impl LinkedDecoder {
+    /// A decoder that goes on after `text`.
+    pub(crate) fn new(text: &[u8]) -> Self {
+        let mut model = Changed::lasting();
+        model.model.places.fill(0);
+        model.note(text, 0);
+        LinkedDecoder {
+            model,
+            fast_x86: crate::cpu::fast_x86(),
+        }
+    }
+
+    /// The same without the code for newer CPUs.
+    #[cfg(test)]
+    pub(crate) fn plain(mut self) -> Self {
+        self.fast_x86 = false;
+        self
+    }
+
+    /// Gets ready for the next frame.
+    pub(crate) fn reset(&mut self) {
+        self.model.start();
+    }
+
+    /// See [`Changed::slide`].
+    pub(crate) fn slide(&mut self, by: usize) {
+        self.model.slide(by);
+    }
+
+    /// Takes note of the block `text[from..]`, which had no body of this kind.
+    pub(crate) fn note(&mut self, text: &[u8], from: usize) {
+        self.model.note(text, from);
+    }
+
+    /// Decodes the block `src` into `text[from..]`. See [`LinkedEncoder::encode`].
+    /// If it is `anew`, the model starts over first.
+    pub(crate) fn decode(
+        &mut self,
+        text: &mut [u8],
+        from: usize,
+        reach: usize,
+        src: &[u8],
+        anew: bool,
+    ) -> Result<(), Error> {
+        if anew {
+            self.model.forget();
+        }
+        let head = 4 - src.len() % 2;
+        let (first, words) = src.split_at_checked(head).ok_or(Error::Corrupt)?;
+        let mut state = [0; 4];
+        state[..head].copy_from_slice(first);
+        let mut source = Source {
+            state: u32::from_le_bytes(state),
+            words: words.as_chunks().0,
+            at: 0,
+        };
+        if source.state < LOW {
+            return Err(Error::Corrupt);
+        }
+        let least = least(from, reach);
+        self.model
+            .code(text, from, least, &mut source, self.fast_x86);
+        if source.state != LOW || source.at != source.words.len() {
             return Err(Error::Corrupt);
         }
         Ok(())

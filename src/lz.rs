@@ -77,6 +77,15 @@ pub(crate) const FLAG_SPLIT: u8 = 16;
 /// Offset symbols hold the three bits below the top one, not the low three.
 pub(crate) const FLAG_HIGH: u8 = 32;
 
+/// In blocks that follow each other, chunks with [`FLAG_SMALL`] have another
+/// layout, with this set if the block goes on after the chunk and with the mode of
+/// the literals from bit [`MODE_AT`] on.
+pub(crate) const FLAG_MORE: u8 = 16;
+pub(crate) const MODE_AT: u32 = 5;
+
+/// From this many sequences on, those chunks have their symbols in two streams.
+pub(crate) const TWO_FROM: usize = 96;
+
 /// A chunk with [`FLAG_SMALL`] has fewer sequences than this.
 pub(crate) const SMALL: usize = 1024;
 
@@ -129,7 +138,7 @@ pub(crate) fn long_length(b: u32, longs: &mut &[u8]) -> Option<u32> {
 }
 
 /// The largest offset symbol a 64 MiB block needs.
-const MAX_OFF_SYM: usize = (26 - 3) * 8 + 7;
+pub(crate) const MAX_OFF_SYM: usize = (26 - 3) * 8 + 7;
 
 /// An offset's symbol, extra bits and how many of those there are.
 #[inline(always)]

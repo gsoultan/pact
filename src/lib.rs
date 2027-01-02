@@ -32,7 +32,8 @@
 //! lz or 38 mix for a short block that comes after the dictionary, 8 more for a
 //! program that was filtered first, and 16 more if there is a raw length. A frame
 //! that does not say its size ends with a byte `0xFF`. Blocks are independent, so
-//! both directions can run them on many threads. See `docs/format.md` for the full
+//! both directions can run them on many threads, unless the frame was made with
+//! [`stream::Encoder::history`]. See `docs/format.md` for the full
 //! layout.
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
@@ -50,6 +51,8 @@ mod fast;
 mod filter;
 mod fixed;
 mod huff;
+mod learnt;
+mod linked;
 mod lz;
 mod lzdec;
 mod lzenc;
@@ -64,6 +67,7 @@ pub mod stream;
 mod suffix;
 #[cfg(test)]
 mod testrng;
+mod tree;
 mod varint;
 
 use std::fmt;
@@ -119,6 +123,10 @@ const HEADER_LEN: usize = HEAD + 10;
 const BLOCK_HEADER_LEN: usize = 1 + 2 * 4;
 const MIN_BLOCK_LOG: u32 = 16;
 const MAX_BLOCK_LOG: u32 = 26;
+/// How far back blocks can refer that may refer to those before them: any second
+/// power of two from the first to the last.
+const MIN_HISTORY_LOG: u32 = 16;
+const MAX_HISTORY_LOG: u32 = 22;
 
 /// Why a frame could not be decompressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +234,8 @@ pub fn content_size(frame: &[u8]) -> Result<u64, Error> {
 struct Header {
     checksum: bool,
     block_log: u32,
+    /// If blocks may refer to those before them, how far back, as a power of two.
+    history: Option<u32>,
     /// The content size, if it is known.
     size: Option<u64>,
 }
@@ -235,13 +245,19 @@ impl Header {
     /// follows.
     fn parse_head(src: &[u8; HEAD]) -> Result<Self, Error> {
         let bits = src[3] ^ VERSION;
-        let block_log = MIN_BLOCK_LOG + (bits >> 2) as u32;
-        if src[..3] != *MAGIC || block_log > MAX_BLOCK_LOG {
+        let mut block_log = MIN_BLOCK_LOG + (bits >> 2) as u32;
+        let mut history = None;
+        if block_log > MAX_BLOCK_LOG {
+            history = Some(MIN_HISTORY_LOG + 2 * (block_log - MAX_BLOCK_LOG - 1));
+            block_log = MIN_BLOCK_LOG;
+        }
+        if src[..3] != *MAGIC || history > Some(MAX_HISTORY_LOG) {
             return Err(Error::Corrupt);
         }
         Ok(Header {
             checksum: bits & FLAG_CHECKSUM != 0,
             block_log,
+            history,
             size: (bits & FLAG_UNKNOWN_SIZE == 0).then_some(0),
         })
     }
@@ -260,7 +276,11 @@ impl Header {
     }
 
     fn write(&self, dst: &mut Vec<u8>) {
-        let mut bits = VERSION | ((self.block_log - MIN_BLOCK_LOG) << 2) as u8;
+        let log = match self.history {
+            Some(h) => MAX_BLOCK_LOG + 1 + (h - MIN_HISTORY_LOG) / 2,
+            None => self.block_log,
+        };
+        let mut bits = VERSION | ((log - MIN_BLOCK_LOG) << 2) as u8;
         if self.checksum {
             bits |= FLAG_CHECKSUM;
         }
@@ -292,10 +312,16 @@ type BlockInfo = (u8, usize, usize);
 
 /// Reads the start of a block, which is as long as `expected` if it does not say
 /// otherwise and no longer in any case. Returns the bytes that takes, too. The
-/// type must not be the end mark.
-fn parse_block_header(h: &[u8], expected: usize) -> Result<(BlockInfo, usize), Error> {
+/// type must not be the end mark. `linked` is whether blocks may refer to those
+/// before them.
+fn parse_block_header(
+    h: &[u8],
+    expected: usize,
+    linked: bool,
+) -> Result<(BlockInfo, usize), Error> {
     let typ = h[0] & !SHORTER;
     let known = match typ & !FILTERED {
+        _ if linked => linked::longest(typ, 2) > 0,
         BLOCK_RAW => typ == BLOCK_RAW,
         BLOCK_BWT | BLOCK_LZ | BLOCK_DEEP => true,
         _ => matches!(typ ^ AFTER_DICT, BLOCK_LZ | BLOCK_MIX),
@@ -324,6 +350,7 @@ fn parse_block_header(h: &[u8], expected: usize) -> Result<(BlockInfo, usize), E
     // it here keeps a forged length from making a streaming reader allocate it.
     let cl = match typ {
         BLOCK_RAW => raw,
+        _ if linked => number(linked::longest(typ, raw))?,
         _ => number(raw - 1)?,
     };
     Ok(((typ, raw, cl), p))
@@ -429,16 +456,19 @@ impl Coder {
         len <= dict::MOST && !matches!(self, Coder::Near(_))
     }
 
-    /// The same as `encode` for what comes after the dictionary in `text`.
+    /// The same as `encode` for what comes after the dictionary in `text`, less the last
+    /// [`parse::ROOM`] bytes.
     fn encode_after(&mut self, dst: &mut Vec<u8>, text: &mut [u8], max: usize) -> Option<u8> {
+        let end = text.len() - parse::ROOM;
+        if let Coder::Lz(e) = self {
+            let lz = e.encode_with_room(dst, text, dict::LEN..end, max);
+            return lz.then_some(BLOCK_LZ | AFTER_DICT);
+        }
+        let text = &mut text[..end];
         match self {
-            Coder::Lz(e) => {
-                let lz = e.encode(dst, text, dict::LEN, max);
-                lz.then_some(BLOCK_LZ | AFTER_DICT)
-            }
             Coder::Deep(e, short) => encode_deep_after(e, short, dst, text, max, max),
             Coder::Best(e) => e.encode_after(dst, text, max),
-            Coder::Near(_) => None,
+            Coder::Near(_) | Coder::Lz(_) => None,
         }
     }
 
@@ -646,6 +676,7 @@ impl Compressor {
         let h = Header {
             checksum: self.checksum,
             block_log: self.block_log,
+            history: None,
             size: Some(src.len() as u64),
         };
         h.write(dst);
@@ -673,6 +704,23 @@ pub struct Decompressor {
 struct Dec {
     coders: Coders,
     filter: filter::Decoder,
+    /// For frames whose blocks may refer to those before them, and whether this is
+    /// one.
+    linked: Option<linked::Decoder>,
+    is_linked: bool,
+}
+
+impl Dec {
+    /// Gets ready for a frame.
+    fn start(&mut self, h: &Header) {
+        self.is_linked = h.history.is_some();
+        if let Some(log) = h.history {
+            match &mut self.linked {
+                Some(l) => l.reset(log),
+                l => *l = Some(linked::Decoder::new(log)),
+            }
+        }
+    }
 }
 
 /// A decoder for each type of block, made when one comes by.
@@ -735,7 +783,8 @@ impl<'a> Blocks<'a> {
             return Ok(None);
         }
         let expected = self.header.block(self.done);
-        let ((typ, raw, cl), k) = parse_block_header(h, expected)?;
+        let linked = self.header.history.is_some();
+        let ((typ, raw, cl), k) = parse_block_header(h, expected, linked)?;
         let body = h.get(k..k + cl).ok_or(Error::Corrupt)?;
         self.p += k + cl;
         let crc = if self.header.checksum {
@@ -785,6 +834,10 @@ impl Coders {
 }
 
 fn decode_block(d: &mut Dec, b: &BlockRef, out: &mut [u8]) -> Result<(), Error> {
+    if let Some(l) = d.linked.as_mut().filter(|_| d.is_linked) {
+        out.copy_from_slice(l.decode(b)?);
+        return Ok(());
+    }
     if b.typ == BLOCK_RAW {
         out.copy_from_slice(b.body);
     } else if b.typ & FILTERED == 0 {
@@ -815,6 +868,7 @@ impl Decompressor {
             return Err(Error::OutputTooSmall);
         }
         let size = size as usize;
+        self.dec.start(&blocks.header);
         let mut op = 0;
         while let Some(b) = blocks.next_block()? {
             if b.raw > size - op {
@@ -909,6 +963,7 @@ pub fn compress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) {
     let h = Header {
         checksum: opt.checksum,
         block_log,
+        history: None,
         size: Some(src.len() as u64),
     };
     h.write(dst);
@@ -949,6 +1004,10 @@ pub fn decompress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) -> Result<(
         return Decompressor::new().decompress_into(src, dst, max);
     }
     let (mut blocks, size) = Blocks::new(src)?;
+    if blocks.header.history.is_some() {
+        // Each block needs those before it.
+        return Decompressor::new().decompress_into(src, dst, max);
+    }
     if size > max as u64 {
         return Err(Error::Corrupt);
     }
@@ -1090,6 +1149,7 @@ mod tests {
             let h = Header {
                 checksum: false,
                 block_log: 16,
+                history: None,
                 size: Some(1 << 16),
             };
             h.write(&mut frame);
@@ -1124,7 +1184,7 @@ mod tests {
     fn refuses_lz_bodies_not_smaller_than_their_block() {
         let frame = compress(&b"abcd".repeat(10_000), &Options::level(1));
         let (_, at) = Header::parse(&frame).unwrap();
-        let ((typ, raw, cl), k) = parse_block_header(&frame[at..], 40_000).unwrap();
+        let ((typ, raw, cl), k) = parse_block_header(&frame[at..], 40_000, false).unwrap();
         assert_eq!((typ, raw), (BLOCK_LZ, 40_000));
         for (n, fine) in [(cl, true), (raw, false)] {
             let mut frame = [&frame[..at], &[typ], &frame[at + k..]].concat();
@@ -1447,7 +1507,7 @@ mod tests {
 
     #[test]
     fn only_some_blocks_follow_the_dictionary() {
-        let header = |typ: u8, raw: usize| parse_block_header(&[typ, 5, 0, 0, 0, 0], raw);
+        let header = |typ: u8, raw: usize| parse_block_header(&[typ, 5, 0, 0, 0, 0], raw, false);
         for typ in [BLOCK_LZ | AFTER_DICT, BLOCK_MIX | AFTER_DICT] {
             assert!(header(typ, dict::MOST).is_ok());
             assert!(header(typ, dict::MOST + 1).is_err());

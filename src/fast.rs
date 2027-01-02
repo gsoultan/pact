@@ -29,6 +29,9 @@ const PIECE: usize = 1 << 17;
 /// The table for blocks after the dictionary, and how it starts.
 const AFTER_LOG: u32 = 13;
 static AFTER: dict::Table<u32> = dict::Table::new();
+/// The table for blocks that follow each other, if they may refer to more than 64
+/// KiB.
+const LINKED_LOG: u32 = 15;
 /// Pairs move one byte further apart for every so many without a match.
 const SKIP: usize = 128;
 /// The search stops this far from the end of the block, where it can still
@@ -69,8 +72,19 @@ impl<const LOG: u32, const OF: u32> Table<'_, LOG, OF> {
     }
 }
 
+/// Adds `from..to` to a table with hashes of [`OF_PIECE`] bits.
+fn add<const LOG: u32>(slots: &mut [u32], s: Bytes, from: usize, to: usize) {
+    let mut t = Table::<LOG, OF_PIECE> { slots };
+    for i in from..to.min(s.0.len().saturating_sub(7)) {
+        // SAFETY: there are 8 bytes at `i`, and the hash goes to the table that
+        // made it.
+        unsafe { t.set(t.hash(s.u64(i)), i) };
+    }
+}
+
 pub(crate) struct Fast {
     slots: Vec<u32>,
+    linked: bool,
     fast_x86: bool,
 }
 
@@ -78,6 +92,7 @@ impl Fast {
     pub(crate) fn new() -> Self {
         Fast {
             slots: Vec::new(),
+            linked: false,
             fast_x86: crate::cpu::fast_x86(),
         }
     }
@@ -89,18 +104,46 @@ impl Fast {
         self
     }
 
+    /// See `Parser::link`.
+    pub(crate) fn link(&mut self, log: u32) {
+        self.linked = true;
+        let log = if log > 16 { LINKED_LOG } else { LOG };
+        self.slots.clear();
+        self.slots.resize(1 << log, FIRST as u32);
+        self.add(Bytes(dict::text()), FIRST, dict::LEN - 8);
+    }
+
+    /// See `Parser::slide`.
+    pub(crate) fn slide(&mut self, by: usize) {
+        for e in &mut self.slots {
+            *e = e.saturating_sub(by as u32).max(FIRST as u32);
+        }
+    }
+
+    /// Adds positions to the table for blocks that follow each other.
+    fn add(&mut self, s: Bytes, from: usize, to: usize) {
+        if self.slots.len() == 1 << LOG {
+            add::<LOG>(&mut self.slots, s, from, to);
+        } else {
+            add::<LINKED_LOG>(&mut self.slots, s, from, to);
+        }
+    }
+
     /// The input must have at least 64 bytes.
     pub(crate) fn run(&mut self, out: &mut Sink) {
-        if out.at() > 0 {
+        if self.linked {
+            // The last positions of the block before.
+            self.add(Bytes(out.src), out.at() - 8, out.at());
+            if self.slots.len() == 1 << LOG {
+                self.go::<LOG, OF_PIECE>(out);
+            } else {
+                self.go::<LINKED_LOG, OF_PIECE>(out);
+            }
+        } else if out.at() > 0 {
             self.slots.clear();
             self.slots.extend_from_slice(AFTER.get(|text| {
                 let mut slots = vec![FIRST as u32; 1 << AFTER_LOG];
-                let mut t = Table::<AFTER_LOG, OF_PIECE> { slots: &mut slots };
-                for i in FIRST..text.len() - 8 {
-                    // SAFETY: there are 8 bytes at `i`, and the hash goes to
-                    // the table that made it.
-                    unsafe { t.set(t.hash(Bytes(text).u64(i)), i) };
-                }
+                add::<AFTER_LOG>(&mut slots, Bytes(text), FIRST, text.len() - 8);
                 slots
             }));
             self.go::<AFTER_LOG, OF_PIECE>(out);
@@ -330,11 +373,14 @@ unsafe fn search<const LOG: u32, const OF: u32, const V3: bool>(
     i
 }
 
-/// The same for the last bytes of the block, one position at a time.
+/// The same for the last bytes of the block, one position at a time. With room
+/// after the block, the last match starts 4 bytes before its end, and one that goes on
+/// after that is cut.
 #[inline(never)]
 fn rest<const LOG: u32, const OF: u32>(out: &mut Sink, t: &mut Table<LOG, OF>, mut i: usize) {
-    let s = Bytes(out.src);
-    while i + 8 < s.0.len() {
+    let (s, n) = (Bytes(out.text), out.src.len());
+    let left = if s.0.len() > n { 4 } else { 8 };
+    while i + left < n {
         let rep = out.reps()[0] as usize;
         // SAFETY: there are 9 bytes at `i`. Candidates and `i - rep` are as in
         // `search`. The hash goes to the table that made it.
@@ -352,7 +398,7 @@ fn rest<const LOG: u32, const OF: u32>(out: &mut Sink, t: &mut Table<LOG, OF>, m
                 continue;
             }
         };
-        let len = 4 + s.common(at + 4 - off, at + 4);
+        let len = (4 + s.common(at + 4 - off, at + 4)).min(n - at);
         let back = s.common_before(at, off, out.at());
         out.seq(at - back, len + back, off as u32);
         i = at + len;

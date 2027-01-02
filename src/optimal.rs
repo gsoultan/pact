@@ -10,10 +10,13 @@
 //! leaves another offset in front is kept as well, and goes on with literals and
 //! recent offsets only.
 
+use crate::dict;
+use crate::learnt::{self, CLASS, CLASSES};
 use crate::lz::*;
 use crate::lzenc::Sink;
 use crate::parse::Bytes;
 use crate::suffix::{Finder, MAX_LEN, Match};
+use crate::tree::Tree;
 
 /// Positions searched for matches of every length. Before those, only the
 /// last place with the same few bytes is known.
@@ -60,6 +63,8 @@ struct Seq {
 #[derive(Default)]
 pub(crate) struct Optimal {
     finder: Finder,
+    /// This one is for blocks that follow each other.
+    tree: Option<Tree>,
     /// The matches in the chunk, and where those of each position end.
     matches: Vec<Match>,
     ends: Vec<u32>,
@@ -142,6 +147,8 @@ struct Counts {
 #[derive(Clone)]
 struct Prices {
     lits: [u32; 256],
+    /// For blocks that follow each other: by the class of the literal before.
+    by_class: [[u32; 256]; CLASSES],
     /// By literal count up to 3, offset kind and match length: the command
     /// and any length byte for the match.
     seqs: [[[u32; LENS + STEP]; 4]; 4],
@@ -173,6 +180,7 @@ impl Default for Prices {
     fn default() -> Self {
         Prices {
             lits: [0; 256],
+            by_class: [[0; 256]; CLASSES],
             seqs: [[[0; LENS + STEP]; 4]; 4],
             cmds: [0; 256],
             lens: [0; 256],
@@ -312,6 +320,23 @@ impl Prices {
         if self.high {
             self.offs = deltas;
         }
+        self.join();
+    }
+
+    /// Sets the prices to what the codes cost that earlier blocks have taught.
+    fn learn(&mut self, l: &learnt::Encoder) {
+        let of = |codes: &[u64; 256]| codes.map(|c| (c as u32 & 63) << 8);
+        self.by_class = l.literals().each_ref().map(of);
+        self.cmds = of(l.code(learnt::COMMANDS));
+        self.lens = of(l.code(learnt::RUNS));
+        self.match_lens = of(l.code(learnt::LENGTHS));
+        self.offs = of(l.code(learnt::OFFSETS));
+        (self.high, self.delta) = (false, false);
+        self.join();
+    }
+
+    /// Works out the prices that follow from others.
+    fn join(&mut self) {
         for (s, p) in self.offs.iter_mut().enumerate() {
             *p += (OFFSETS[s] >> 32) as u32 * 256;
         }
@@ -521,12 +546,23 @@ impl Lengths for Nearest<'_> {
 }
 
 impl Optimal {
-    #[inline(always)]
-    pub(crate) fn run(&mut self, out: &mut Sink) {
-        let s = out.src;
-        let first = out.at();
-        self.finder.start(s, first, MIN_MATCH as u32, WINDOW);
-        let longest = (s.len() - first).min(CHUNK);
+    /// See `Parser::link`.
+    pub(crate) fn link(&mut self, log: u32, depth: usize) {
+        let tree = self.tree.get_or_insert_default();
+        tree.start((1 << log) + dict::MOST, depth);
+        tree.catch_up(dict::text(), dict::LEN);
+    }
+
+    /// See `Parser::slide`.
+    pub(crate) fn slide(&mut self, by: usize) {
+        if let Some(t) = &mut self.tree {
+            t.slide(by);
+        }
+    }
+
+    /// Makes room for chunks of up to `longest` bytes. Returns how many matches
+    /// there is room for.
+    fn room(&mut self, longest: usize) -> usize {
         let most = longest * 5 + MOST;
         if self.ends.len() < longest {
             self.matches.resize(most, Match::default());
@@ -540,6 +576,55 @@ impl Optimal {
             self.path.ends.resize(longest + 1, 0);
             self.path.reps.resize(RING, [[0; 3]; 2]);
         }
+        most
+    }
+
+    /// The same as [`run`](Self::run) for a block that follows others. Their codes
+    /// say what things cost, and one pass will do.
+    #[inline(always)]
+    fn run_linked(&mut self, out: &mut Sink) {
+        let s = out.src;
+        let mut from = out.at();
+        let most = self.room((s.len() - from).min(CHUNK));
+        self.tree.as_mut().unwrap().catch_up(s, from);
+        self.prices.learn(out.learnt().expect("they have codes"));
+        self.prices.raise_offsets(SHY);
+        while from < s.len() {
+            let mut to = (from + CHUNK).min(s.len());
+            let mut n = 0;
+            let tree = self.tree.as_mut().unwrap();
+            for p in from..to {
+                if n + MOST > most {
+                    to = p;
+                    break;
+                }
+                n += tree.visit::<true>(s, p, &mut self.matches[n..]);
+                self.ends[p - from] = n as u32;
+            }
+            let part = Part {
+                s,
+                from,
+                to,
+                reps: out.reps(),
+            };
+            self.parse::<true>(&part);
+            for q in &self.seqs {
+                out.seq(q.pos as usize, q.len as usize, q.off);
+            }
+            out.end_chunk(to);
+            from = to;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn run(&mut self, out: &mut Sink) {
+        if self.tree.is_some() {
+            return self.run_linked(out);
+        }
+        let s = out.src;
+        let first = out.at();
+        self.finder.start(s, first, MIN_MATCH as u32, WINDOW);
+        let most = self.room((s.len() - first).min(CHUNK));
         let mut from = first;
         while from < s.len() {
             let mut to = (from + CHUNK).min(s.len());
@@ -584,7 +669,7 @@ impl Optimal {
     fn passes(&mut self, part: &Part) {
         for k in 0..PASSES {
             self.prices.raise_offsets(if k == 0 { WARY } else { SHY });
-            self.parse(part);
+            self.parse::<false>(part);
             count(&self.seqs, part, &mut self.counts);
             self.prices.update(&self.counts);
         }
@@ -618,7 +703,7 @@ impl Optimal {
 
     /// Finds the cheapest parse of `from..to` at the current prices.
     #[inline(always)]
-    fn parse(&mut self, part: &Part) {
+    fn parse<const LINKED: bool>(&mut self, part: &Part) {
         let &Part { s, from, to, reps } = part;
         let n = to - from;
         let text = Bytes(s);
@@ -668,8 +753,17 @@ impl Optimal {
                     if p.delta && from + i > last {
                         b = b.wrapping_sub(s[from + i - 1 - last]);
                     }
+                    let literal = if LINKED {
+                        // The one before the last match, if that had any. This
+                        // is a guess where there was another match in front.
+                        let back = 2 + if t.run > 0 { 0 } else { t.len as usize };
+                        let last = (from + i).checked_sub(back).map_or(0, |p| s[p]);
+                        p.by_class[CLASS[last as usize] as usize][b as usize]
+                    } else {
+                        p.lits[b as usize]
+                    };
                     Tip {
-                        cost: (t.cost + p.lits[b as usize]).wrapping_add(p.step(t.run)),
+                        cost: (t.cost + literal).wrapping_add(p.step(t.run)),
                         run: t.run + 1,
                         len: 1,
                         end: 2 | k as u8,
@@ -829,7 +923,11 @@ impl Optimal {
                                 }
                             }
                         }
-                        let next = self.finder.older(at - off);
+                        let next = if LINKED {
+                            0
+                        } else {
+                            self.finder.older(at - off)
+                        };
                         if next == 0 {
                             break;
                         }

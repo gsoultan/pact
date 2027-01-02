@@ -47,4 +47,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "linked"
+path = "fuzz_targets/linked.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

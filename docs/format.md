@@ -8,7 +8,7 @@ change before v1.0.
 | Field        | Size | Meaning                                             |
 |--------------|------|-----------------------------------------------------|
 | magic        | 3    | `PAC`                                               |
-| descriptor   | 1    | bit 0: blocks carry a CRC-32C; bit 1: content size unknown; bits 2-5: log2 of the largest raw block, less 16, at most 10; bits 6-7: `3`, the version |
+| descriptor   | 1    | bit 0: blocks carry a CRC-32C; bit 1: content size unknown; bits 2-5: log2 of the largest raw block, less 16, at most 10, or 11 to 14 for [blocks that follow each other](#blocks-that-follow-each-other); bits 6-7: `3`, the version |
 | content size | 1-10 | varint, the bytes the frame decompresses to; not there with bit 1 |
 | blocks       | ...  | zero or more blocks                                 |
 | end          | 1    | `0xFF`, only with bit 1                             |
@@ -30,7 +30,8 @@ bytes, or all that is left of the content size if that is less. A raw len may
 not be more than that.
 
 Blocks are independent: no match reaches into an earlier block. Encoders and
-decoders may process blocks in parallel.
+decoders may process blocks in parallel. Only the frames described
+[at the end](#blocks-that-follow-each-other) are different.
 
 Blocks of types 36 and 38 come after the [dictionary](#dictionary). They have at
 most 65,536 raw bytes and are never filtered.
@@ -768,3 +769,129 @@ pointed to with its `b`, or from the start of the first entry if none came
 before. That entry may be in front of the run, so its place may be below 0. An
 entry that did not change has no part in this. Most entries have the same
 number there as the one before, and 0 still means the same.
+
+## Blocks that follow each other
+
+With 11, 12, 13 or 14 in bits 2-5 of the descriptor, blocks may refer to the blocks
+before them in the frame. This is for messages on one connection, each flushed as a
+block of its own. Blocks have at most 2^16 raw bytes then. The number says how far
+back they may refer: the reach `R` is 2^16, 2^18, 2^20 or 2^22 bytes.
+
+The text of such a frame is the dictionary followed by the content of all its blocks.
+A block that starts at position `p` of the text may refer to the positions from
+`p - R` on, as far as there are any, and to what it has itself. A decoder needs to
+keep the last `R` bytes.
+
+Only these types are valid, each with 16 more if there is a raw len:
+
+| Type | Block |
+|---|---|
+| `0` | raw |
+| `68` | lz |
+| `70` | mix, with the model as the last mix block left it |
+| `78` | mix, with a model that starts over |
+
+The body of a mix block may have up to `n + floor(n / 16) + 16` bytes for `n` raw
+ones, since the model learns from it even where it saves nothing.
+
+### lz blocks that follow others
+
+Everything is as in other lz bodies with the dictionary, including that the recent
+offsets start as 1, 4, 8 in each block, but for the reach and for chunks with flag bit
+2 and not bit 1. Those may have 0 to 1023 sequences, use codes that both sides have
+learnt, and have this layout:
+
+```
+u8       head: bit 0 literals are deltas, bit 1 0, bit 2 1, bit 3 long length
+         bytes, bit 4 the block goes on after the chunk, bits 5-6 mode of the
+         literals, bit 7 0
+if head bit 4:
+    u24      bytes of the chunk after this number
+varint   sequences
+if there are 96 sequences or more:
+    u16      bytes of the first symbol stream
+bytes    one or two symbol streams
+if head bit 3:
+    varint   long length bytes, at most eight a sequence
+    bytes    long length bytes
+if head bit 3 or 4:
+    varint   literals, at most 2^18
+bytes    literals, up to the end of the chunk
+```
+
+Without bit 4 the chunk ends with the body. Where there is no number of literals, they
+are all that the matches leave of the block. There must be a literal or a sequence.
+
+**Symbol streams.** These hold the commands, the length bytes for literals, those for
+matches, and the offset symbols, each kind with its own learnt code, and each offset
+symbol followed by its extra bits. They are forward: the first code is at the top of
+the first byte, most significant bit first, and what is left of the last byte is 0
+as far as the encoder is concerned and ignored by the decoder. With two streams, the
+symbols of each kind take turns, and the first, third and so on are in the first
+stream. How many length bytes and offsets there are follows from the commands. Offset
+symbols above 191 are not valid. The first stream must end where its length says,
+and the second where the next part starts.
+
+**Literals.** Mode 0 is the bytes themselves, mode 1 one byte for all of them, mode 2 a
+new code, as in a section, followed by streams, and mode 3 streams coded with the
+learnt codes. Streams are as in a section, except that there are 2 from 128 literals on
+and 8 from 1024 on, and that with one or two streams the last has no length: it goes on
+to the end of the chunk. In mode 3 the code of a literal depends on the one before it in
+the same stream: 0 after `a-z`, 1 after `A-Z` and `0-9`, 2 after a space, a tab or a
+newline, and 3 after all others and for the first of a stream.
+
+### Learnt codes
+
+There are eight codes, each for all 256 symbols: four for literals, by what is before
+them, and those for commands, length bytes of literals, length bytes of matches and
+offset symbols. A frame starts with the fixed codes for blocks after the dictionary;
+all four kinds of literals have the one for literals, and both kinds of length bytes
+the one for length bytes.
+
+Each code has 256 counts. A symbol whose first code has `l` bits starts with
+`floor(2^11 / 2^l)`, or 0 where that is 1. `since` is 0 at first.
+
+Every symbol in a symbol stream adds 2 to its count. So does every literal of a chunk
+with bit 2, unless they are deltas or in mode 1. Which of the four codes a literal
+counts for depends on the one before it in the chunk, whatever stream that is in, and
+is 3 for the first of the chunk. Near chunks and chunks with 1024 sequences or more
+add nothing.
+
+After the block, for each code, `since` grows by what was added. If it is more than
+`floor(total / 4)`, where `total` is the sum of the counts, then:
+
+1. While `total` is 2^15 or more, every count is halved, rounding down.
+2. The symbols are sorted by their count, lowest first, ties by symbol value, and given
+   the weight `4 * count + 1`.
+3. The lengths of a Huffman code for these weights are found, as said below. The first
+   symbols get the longest codes, and codes are given out in this order, each the next
+   free value, counted in units of its own length. So symbols with codes of one length
+   are not in the order of their values, other than in a code that is sent.
+4. While `total` is more than 2^14, every count is halved, rounding down.
+5. `since` is 0 again.
+
+**Lengths.** The two lightest nodes are joined until there is one. Where a symbol and a
+joined node have the same weight, the symbol counts as the lighter one. Joined nodes of the same weight are taken in the order they were
+made. This gives a number of codes of each length. Those of more than 11 bits become 11.
+Then, as long as the sum of `2^(11 - l)` over all codes is more than 2^11, one code of
+the longest length below 11 that there is becomes one bit longer. As long as it is less,
+one code of the shortest length `l` whose `2^(11 - l)` is no more than what is missing
+becomes one bit shorter.
+
+### mix blocks that follow others
+
+```
+u24 or u32  the state
+u16 x n     words, up to the end of the body
+```
+
+If the body has an odd length, the state has three bytes, and its highest is 0.
+
+The model is the one of [mix bodies](#mix-body). It starts as it is after the dictionary
+and then goes on from one mix block to the next. In a block of type 78, the rows and
+weights first go back to what they were after the dictionary.
+
+`word` and the match start as 0 in each block. The table of places covers the whole
+text, including blocks of other types: from every position `p` in the text from 5 on,
+the slot for the five bytes before it is set to `p`. In a block that starts at `b`, a
+slot says nothing if its place is before `b - R + 32`.
