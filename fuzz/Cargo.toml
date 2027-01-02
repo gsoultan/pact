@@ -61,4 +61,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "logs"
+path = "fuzz_targets/logs.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

@@ -24,6 +24,8 @@
 //! For data that arrives in pieces, such as a network transfer, the
 //! [`stream`] module wraps any [`std::io::Write`] or [`std::io::Read`].
 //!
+//! Logs get a good deal smaller with [`Options::logs`].
+//!
 //! When the other side has an older version of a file, the [`patch`] module stores
 //! only what changed since.
 //!
@@ -31,10 +33,11 @@
 //! the largest block, the content size (unless a flag says it is unknown), and
 //! then blocks. Each block is a type byte, its raw length if that is shorter than
 //! could be expected, its coded length, the coded bytes and, if the other flag is
-//! set, the CRC-32C of the raw bytes. The type is 0 raw, 3 bwt, 4 lz or 5 deep, 36
-//! lz or 38 mix for a short block that comes after the dictionary, 8 more for a
-//! program that was filtered first, and 16 more if there is a raw length. A frame
-//! that does not say its size ends with a byte `0xFF`. Blocks are independent, so
+//! set, the CRC-32C of the raw bytes. The type is 0 raw, 3 bwt, 4 lz, 5 deep, 7 for
+//! one that was split into columns, 36 lz or 38 mix for a short block that comes after
+//! the dictionary, 8 more for a program that was filtered first, and 16 more if there
+//! is a raw length. A frame that does not say its size ends with a byte `0xFF`.
+//! Blocks are independent, so
 //! both directions can run them on many threads, unless the frame was made with
 //! [`stream::Encoder::history`]. Patches are laid out in another way. See
 //! `docs/format.md` for the full layout.
@@ -44,6 +47,7 @@
 mod best;
 mod bwt;
 mod cm;
+mod columns;
 mod cpu;
 mod deep;
 mod deepdec;
@@ -105,6 +109,8 @@ const BLOCK_BWT: u8 = 3;
 const BLOCK_LZ: u8 = 4;
 const BLOCK_DEEP: u8 = 5;
 const BLOCK_MIX: u8 = 6;
+/// A block that [`columns`] split, which has blocks of the other types inside.
+const BLOCK_COLUMNS: u8 = 7;
 /// Added to the type of a coded block that went through [`filter`] first.
 const FILTERED: u8 = 8;
 /// Added to the type of a block with a raw length of its own: it is neither as
@@ -178,6 +184,11 @@ pub struct Options {
     pub block_log: u32,
     /// The most bytes [`decompress`] will produce; 0 means 1 GiB.
     pub max_output: usize,
+    /// For logs: text with an entry on each line that looks much like others. Splits
+    /// lines into columns, which makes them a good deal smaller at any level, but slower
+    /// to decompress. Blocks have 32 MiB then unless `block_log` is set, and smaller
+    /// ones gain less. Blocks that do not look like logs are compressed as usual.
+    pub logs: bool,
 }
 
 impl Default for Options {
@@ -188,6 +199,7 @@ impl Default for Options {
             checksum: true,
             block_log: 0,
             max_output: 0,
+            logs: false,
         }
     }
 }
@@ -339,6 +351,7 @@ fn parse_block_header(
     let known = match typ & !FILTERED {
         _ if linked => linked::longest(typ, 2) > 0,
         BLOCK_RAW => typ == BLOCK_RAW,
+        BLOCK_COLUMNS => typ == BLOCK_COLUMNS,
         BLOCK_BWT | BLOCK_LZ | BLOCK_DEEP => true,
         _ => matches!(typ ^ AFTER_DICT, BLOCK_LZ | BLOCK_MIX),
     };
@@ -358,7 +371,8 @@ fn parse_block_header(
     if h[0] & SHORTER != 0 {
         raw = number(expected)?;
     }
-    if typ & AFTER_DICT != 0 && raw > dict::MOST {
+    let short = typ & AFTER_DICT != 0 && raw > dict::MOST;
+    if short || typ == BLOCK_COLUMNS && raw > 1 << columns::MAX_LOG {
         return Err(Error::Corrupt);
     }
     // A coded body is always smaller than its block (the encoders store the
@@ -507,15 +521,24 @@ struct Engine {
     filter: Option<filter::Encoder>,
     coder: Coder,
     window: dict::Window,
+    /// If blocks may be split into columns.
+    split: Option<Box<columns::Split>>,
 }
 
 impl Engine {
     fn new(level: u32) -> Self {
         Engine {
+            split: None,
             filter: (level >= FILTER_FROM).then(filter::Encoder::new),
             coder: Coder::new(level),
             window: dict::Window::default(),
         }
+    }
+
+    /// The same, and whether blocks may be split into columns.
+    fn logs(mut self, on: bool) -> Self {
+        self.split = on.then(|| Box::new(columns::Split::new()));
+        self
     }
 
     /// Level 10's coder.
@@ -565,9 +588,10 @@ impl Engine {
     }
 }
 
-/// The block size a level uses: `block_log` of 0 means its default.
-fn block_log_for(level: u32, block_log: u32) -> u32 {
+/// The block size a level uses: `block_log` of 0 means its default, or that for `logs`.
+fn block_log_for(level: u32, block_log: u32, logs: bool) -> u32 {
     match block_log {
+        0 if logs => columns::MAX_LOG,
         0 if level < DEEP_LEVEL => parse::block_log(level),
         0 => MAX_BLOCK_LOG,
         log => log.clamp(MIN_BLOCK_LOG, MAX_BLOCK_LOG),
@@ -584,11 +608,40 @@ fn write_blocks(
     checksum: bool,
     expected: impl Fn(usize) -> usize,
 ) {
+    if let Some(mut split) = e.split.take() {
+        let done = put_block(dst, raw, checksum, expected(0), |dst| {
+            put_columns(e, &mut split, raw, dst)
+        });
+        e.split = Some(split);
+        if done {
+            return;
+        }
+    }
     if matches!(e.coder, Coder::Best(..)) {
         best::write(e, raw, dst, checksum, expected);
     } else if !put_block(dst, raw, checksum, expected(0), |dst| e.encode(dst, raw)) {
         put_raw(dst, raw, checksum, expected(0));
     }
+}
+
+/// Appends the body of a block that is split into columns, and returns its type, or None if
+/// `raw` is not for that.
+fn put_columns(
+    e: &mut Engine,
+    split: &mut columns::Split,
+    raw: &[u8],
+    dst: &mut Vec<u8>,
+) -> Option<u8> {
+    if !split.split(raw) {
+        return None;
+    }
+    for s in &split.streams {
+        varint::put(dst, s.len() as u64);
+        if !s.is_empty() {
+            write_blocks(e, s, dst, false, |p| s.len() - p);
+        }
+    }
+    Some(BLOCK_COLUMNS)
 }
 
 /// Appends one block for `raw`, with what `code` appends, which returns its
@@ -657,6 +710,7 @@ pub struct Compressor {
     enc: Engine,
     level: u32,
     checksum: bool,
+    /// 0 for the default.
     block_log: u32,
 }
 
@@ -670,7 +724,7 @@ impl Compressor {
             enc: Engine::new(level),
             level,
             checksum: true,
-            block_log: block_log_for(level, 0),
+            block_log: 0,
         }
     }
 
@@ -683,21 +737,28 @@ impl Compressor {
     /// Sets the block size to `1 << log` bytes, 16 to 26; smaller blocks use
     /// less memory and suit small messages.
     pub fn block_log(mut self, log: u32) -> Self {
-        self.block_log = block_log_for(self.level, log);
+        self.block_log = log;
+        self
+    }
+
+    /// Turns splitting logs into columns on or off; see [`Options::logs`].
+    pub fn logs(mut self, on: bool) -> Self {
+        self.enc = self.enc.logs(on);
         self
     }
 
     /// Appends the frame for `src` to `dst`.
     pub fn compress_into(&mut self, src: &[u8], dst: &mut Vec<u8>) {
+        let block_log = block_log_for(self.level, self.block_log, self.enc.split.is_some());
         let h = Header {
             checksum: self.checksum,
-            block_log: self.block_log,
+            block_log,
             history: None,
             size: Some(src.len() as u64),
         };
         h.write(dst);
         let mut done = 0;
-        for raw in src.chunks(1 << self.block_log) {
+        for raw in src.chunks(1 << block_log) {
             write_blocks(&mut self.enc, raw, dst, self.checksum, |p| {
                 h.block(done + p as u64)
             });
@@ -724,9 +785,52 @@ struct Dec {
     /// one.
     linked: Option<linked::Decoder>,
     is_linked: bool,
+    join: Option<Box<columns::Join>>,
 }
 
 impl Dec {
+    /// Decodes the body of a block that was split into columns.
+    fn columns(
+        &mut self,
+        join: &mut columns::Join,
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let (mut p, mut left) = (0, out.len() as u64);
+        for s in &mut join.streams {
+            let (n, k) = varint::get(&body[p..]).ok_or(Error::Corrupt)?;
+            // Together they are no longer than the block.
+            left = left.checked_sub(n).ok_or(Error::Corrupt)?;
+            s.clear();
+            s.resize(n as usize, 0);
+            let header = Header {
+                checksum: false,
+                block_log: MAX_BLOCK_LOG,
+                history: None,
+                size: Some(n),
+            };
+            let mut blocks = Blocks {
+                src: body,
+                p: p + k,
+                header,
+                done: 0,
+            };
+            let mut at = 0;
+            while let Some(b) = blocks.next_block()? {
+                if b.typ == BLOCK_COLUMNS {
+                    return Err(Error::Corrupt);
+                }
+                decode_block(self, &b, &mut s[at..at + b.raw])?;
+                at += b.raw;
+            }
+            p = blocks.p;
+        }
+        if p != body.len() {
+            return Err(Error::Corrupt);
+        }
+        join.join(out)
+    }
+
     /// Gets ready for a frame.
     fn start(&mut self, h: &Header) {
         self.is_linked = h.history.is_some();
@@ -856,6 +960,14 @@ fn decode_block(d: &mut Dec, b: &BlockRef, out: &mut [u8]) -> Result<(), Error> 
     }
     if b.typ == BLOCK_RAW {
         out.copy_from_slice(b.body);
+    } else if b.typ == BLOCK_COLUMNS {
+        let mut join = d
+            .join
+            .take()
+            .unwrap_or_else(|| Box::new(columns::Join::new()));
+        let done = d.columns(&mut join, b.body, out);
+        d.join = Some(join);
+        done?;
     } else if b.typ & FILTERED == 0 {
         d.coders.decode(b.typ, b.body, out)?;
     } else {
@@ -966,13 +1078,14 @@ pub fn compress(src: &[u8], opt: &Options) -> Vec<u8> {
 /// Appends the frame for `src` to `dst`, on several threads if `opt` allows.
 pub fn compress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) {
     let level = level_or_default(opt.level);
-    let block_log = block_log_for(level, opt.block_log);
+    let block_log = block_log_for(level, opt.block_log, opt.logs);
     let threads = opt.threads_or_default();
     let n_blocks = src.len().div_ceil(1 << block_log);
     if threads <= 1 || n_blocks <= 1 {
         let mut c = Compressor::new(level)
             .checksum(opt.checksum)
-            .block_log(block_log);
+            .block_log(block_log)
+            .logs(opt.logs);
         c.compress_into(src, dst);
         return;
     }
@@ -989,7 +1102,7 @@ pub fn compress_into(dst: &mut Vec<u8>, src: &[u8], opt: &Options) {
     parallel(
         chunks.len(),
         threads,
-        || Engine::new(level),
+        || Engine::new(level).logs(opt.logs),
         |e, i| {
             let mut out = Vec::with_capacity(chunks[i].len() / 2);
             write_blocks(e, chunks[i], &mut out, opt.checksum, |p| {
@@ -1119,6 +1232,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn logs_are_split_when_asked() {
+        let src = columns::tests::log(1, 400_000);
+        for level in MIN_LEVEL..=MAX_LEVEL {
+            let usual = Options::level(level);
+            let logs = Options {
+                logs: true,
+                ..usual.clone()
+            };
+            let enc = compress(&src, &logs);
+            let n = compress(&src, &usual).len();
+            assert!(enc.len() < n * 9 / 10, "level {level}: {} {n}", enc.len());
+            assert_eq!(decompress(&enc, &usual).unwrap(), src);
+            // In parts, and with one that is no log.
+            let mixed = [&src[..], &sample(), &src].concat();
+            for threads in [1, 3] {
+                let o = Options {
+                    threads,
+                    block_log: 17,
+                    ..logs.clone()
+                };
+                let enc = compress(&mixed, &o);
+                assert!(enc.len() <= compress_bound(mixed.len()));
+                assert_eq!(decompress(&enc, &o).unwrap(), mixed);
+            }
+            for n in [0, 1, 100, 5000] {
+                let enc = compress(&src[..n], &logs);
+                assert_eq!(decompress(&enc, &usual).unwrap(), &src[..n]);
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_columns_do_no_harm() {
+        let src = columns::tests::log(2, 30_000);
+        let mut c = Compressor::new(1).checksum(false).logs(true);
+        let mut enc = Vec::new();
+        c.compress_into(&src, &mut enc);
+        let mut d = Decompressor::new();
+        let mut out = vec![0; src.len()];
+        let (_, at) = Header::parse(&enc).unwrap();
+        assert_eq!(enc[at], BLOCK_COLUMNS);
+        for i in 0..enc.len() {
+            let mut bad = enc.clone();
+            bad[i] ^= 1 << (i % 8);
+            let _ = d.decompress_to_slice(&bad, &mut out);
+            assert!(d.decompress_to_slice(&enc[..i], &mut out).is_err());
+        }
+        // No block of columns has others like it inside, nor is it filtered, and so on.
+        for more in [FILTERED, AFTER_DICT, FILTERED | AFTER_DICT] {
+            let mut bad = enc.clone();
+            bad[at] |= more;
+            assert_eq!(d.decompress_to_slice(&bad, &mut out), Err(Error::Corrupt));
+        }
+        d.decompress_to_slice(&enc, &mut out).unwrap();
+        assert!(out == src);
     }
 
     #[test]

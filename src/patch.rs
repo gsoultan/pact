@@ -19,9 +19,9 @@
 use crate::moved::{Moved, Side};
 use crate::versions::{Copied, Finder, SHORTEST};
 use crate::{
-    BlockRef, Dec, Engine, Error, FILTERED, FLAG_CHECKSUM, HEAD, MAGIC, MAX_HISTORY_LOG,
-    MIN_HISTORY_LOG, VERSION, block_log_for, decode_block, level_or_default, linked,
-    parse_block_header, varint, write_blocks,
+    BLOCK_COLUMNS, BlockRef, Dec, Engine, Error, FILTERED, FLAG_CHECKSUM, HEAD, MAGIC,
+    MAX_HISTORY_LOG, MIN_HISTORY_LOG, VERSION, block_log_for, decode_block, level_or_default,
+    linked, parse_block_header, varint, write_blocks,
 };
 use std::ops::Range;
 
@@ -422,7 +422,7 @@ impl Encoder {
             moved,
             after: false,
             mix: false,
-            log: block_log_for(self.level, 0).min(MAX_LOG),
+            log: block_log_for(self.level, 0, false).min(MAX_LOG),
         };
         let size = new.len() - self.finder.copies.iter().map(|c| c.len).sum::<usize>();
         // Programs are better off filtered, unless there is too little to learn from. The
@@ -545,6 +545,9 @@ fn number(src: &[u8], most: usize) -> Result<(usize, &[u8]), Error> {
 fn block(src: &[u8], expected: usize, linked: bool) -> Result<(BlockRef<'_>, &[u8]), Error> {
     src.first().ok_or(Error::Corrupt)?;
     let ((typ, raw, n), k) = parse_block_header(src, expected, linked)?;
+    if typ == BLOCK_COLUMNS {
+        return Err(Error::Corrupt);
+    }
     let (body, rest) = src[k..].split_at_checked(n).ok_or(Error::Corrupt)?;
     let crc = None;
     Ok((
