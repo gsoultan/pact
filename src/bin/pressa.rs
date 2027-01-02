@@ -1,12 +1,15 @@
 //! Compresses and decompresses files.
 //!
 //! ```text
-//! pressa [-l level] [-d] [-T threads] [--from old] [-o out] file
+//! pressa [-l level] [-d] [-T threads] [--logs] [--from old] [-o out] file
 //! ```
 //!
 //! With `--from`, stores only what changed since an older version of the file, which it
 //! takes again to get the file back: `pressa --from v1 v2` makes `v2.pressa`, and
 //! `pressa -d --from v1 v2.pressa` makes `v2`. Both versions are held in memory.
+//!
+//! `--logs` is for files with an entry on each line that looks much like others. It makes
+//! them a good deal smaller, and slower to decompress, which needs no option.
 //!
 //! With `-` as the file, reads standard input and streams to standard output
 //! (or to `-o out`), holding only one block in memory, as in
@@ -16,7 +19,7 @@ use std::io::{self, Read, Write};
 use std::process::exit;
 
 fn usage() -> ! {
-    eprintln!("usage: pressa [-l level] [-d] [-T threads] [--from old] [-o out] file");
+    eprintln!("usage: pressa [-l level] [-d] [-T threads] [--logs] [--from old] [-o out] file");
     exit(2)
 }
 
@@ -40,6 +43,7 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| usage())
             }
+            "--logs" => opt.logs = true,
             "--from" => from = Some(args.next().unwrap_or_else(|| usage())),
             "-o" => out = Some(args.next().unwrap_or_else(|| usage())),
             _ if a.starts_with('-') && a != "-" => usage(),
@@ -54,7 +58,7 @@ fn main() {
             between(decompress, opt.level, &old, out.as_deref()).unwrap_or_else(|e| fail(&e));
             return;
         }
-        stream(decompress, opt.level, out.as_deref()).unwrap_or_else(|e| fail(&e));
+        stream(decompress, &opt, out.as_deref()).unwrap_or_else(|e| fail(&e));
         return;
     }
     let src = std::fs::read(&input).unwrap_or_else(|e| fail(&e));
@@ -114,7 +118,7 @@ fn between(decompress: bool, level: u32, old: &[u8], out: Option<&str>) -> io::R
 }
 
 /// Streams standard input to `out`, or to standard output.
-fn stream(decompress: bool, level: u32, out: Option<&str>) -> io::Result<()> {
+fn stream(decompress: bool, opt: &pressa::Options, out: Option<&str>) -> io::Result<()> {
     let w: Box<dyn Write> = match out {
         Some(name) => Box::new(std::fs::File::create(name)?),
         None => Box::new(io::stdout().lock()),
@@ -125,7 +129,7 @@ fn stream(decompress: bool, level: u32, out: Option<&str>) -> io::Result<()> {
         io::copy(&mut pressa::stream::Decoder::new(r), &mut w)?;
         w.flush()
     } else {
-        let mut e = pressa::stream::Encoder::new(w, level);
+        let mut e = pressa::stream::Encoder::new(w, opt.level).logs(opt.logs);
         copy_all(r, &mut e)?;
         e.finish()?.flush()
     }

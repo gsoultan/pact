@@ -40,6 +40,10 @@ source code, JSON and logs:
 - **Updates of a file**, for who has the version before: on five pairs of versions,
   pressa -3 makes smaller patches than bsdiff and zstd -3, and pressa -10 the smallest
   of all, 3% to 75% below the best of zstd, xdelta3, bsdiff and HDiffPatch.
+- **Logs**, with the option `--logs`: pressa -3 makes files that are 37% to 65% smaller
+  than those of zstd -3, and 7% to 34% smaller than those of brotli -11, which takes
+  over 200 times as long. It compresses at 0.3 to 0.6 times the speed of zstd -3 and
+  decompresses at a fifth to a third of it.
 
 It does not win everywhere. See [Where pressa loses](#where-pressa-loses).
 
@@ -109,6 +113,18 @@ and up to half as much again. A receiver refuses more than its `max_block_log`. 
 messages have to arrive, in order, and a frame made this way is decoded on one thread.
 [Messages on one connection](#messages-on-one-connection) has the sizes.
 
+Logs have an entry on each line, and the lines are much alike. An option splits them into
+columns, which makes them 34% to 63% smaller at the default level:
+
+```rust
+let options = pressa::Options { logs: true, ..Default::default() };
+let frame = pressa::compress(&log, &options);
+```
+
+[Logs](#logs) has the numbers. `Compressor` and `stream::Encoder` have `logs(true)` for it.
+Decompressing takes no option. It is off unless asked for, because it is slower both ways.
+Data that is not like that is compressed as usual.
+
 When the other side has an older version of a file, send only what changed:
 
 ```rust
@@ -129,6 +145,7 @@ cargo install pressa      # or: cargo install --git https://github.com/gsoultan/
 pressa -l 3 file          # writes file.pressa
 pressa -d file.pressa     # writes file
 tar c dir | pressa - | ssh host 'pressa -d - | tar x'   # streams, like gzip
+pressa --logs app.log           # for logs, about half the size
 pressa --from v1 v2             # writes v2.pressa, with only what changed since v1
 pressa -d --from v1 v2.pressa   # writes v2
 ```
@@ -138,6 +155,7 @@ pressa -d --from v1 v2.pressa   # writes v2
 | `-l level` | 1 to 10; 3 if not given |
 | `-d` | decompress |
 | `-T threads` | threads to use; all cores if not given. Streams always use one |
+| `--logs` | split lines into columns, which suits [logs](#logs). `-d` does not need it |
 | `--from old` | store only what changed since this version, or get it back with that |
 | `-o out` | the file to write |
 | `-` as the file | read standard input, and write standard output unless `-o` is given |
@@ -163,7 +181,7 @@ only 3 to 5 MB/s: a message of 4 KB takes a bit over a millisecond. Levels 3 to 
 
 Blocks are independent, so the one-off functions use every core. They are 4 MiB
 at levels 1 to 4, 8 MiB at 5, 16 MiB at 6 and 7, and up to 64 MiB from 8 on,
-unless `block_log` says otherwise. Each block carries a CRC-32C unless turned
+unless `block_log` says otherwise. With `logs` they are 32 MiB. Each block carries a CRC-32C unless turned
 off. The frame header stores the content size, so a reader can size its buffer
 exactly. A streamed frame only does so if the sender gave the size with
 `pledged_size`.
@@ -194,11 +212,16 @@ While it works, level 9 can take up to 70 MB more than it keeps. For comparison,
 zstd holds 0.6 MB to compress at level 1, 1.3 MB at 3, 11 MB at 9, 85 MB at 19
 and 740 MB at 22. lz4 needs only 16 KB.
 
+Splitting logs into columns takes memory of its own, which depends on the data. With three
+logs of 32 MB, a compressor held 56 to 74 MB at levels 1 to 7, 175 MB at 9 and 202 MB at
+10, and a decompressor 28 to 42 MB. With blocks of 4 MiB it was 12 to 21 MB, 82 MB and 99
+MB, and 8 to 17 MB.
+
 That is all on top of the input and output, which the caller owns; the streaming
 types also hold one block of each. From level 4 on, smaller blocks take less.
 
-**Safety.** The hot loops of the LZ engine, of levels 9 and 10 and of the filter
-for programs use `unsafe` for unaligned loads and stores without bounds checks, and
+**Safety.** The hot loops of the LZ engine, of levels 9 and 10, of the filter
+for programs and of the columns for logs use `unsafe` for unaligned loads and stores without bounds checks, and
 for code compiled for AVX2 and BMI2, which is picked at run time and has a
 portable twin that gives the same result. Each block of it states why it is in
 bounds. The LZ decoder checks the sums of each
@@ -271,6 +294,14 @@ sends 34 times fewer bytes than zstd -3 on the same frames. See its README.
   grows somewhere, all that follows moves, and every address of it changes: from level 2
   on, both sides predict how, from the addresses before, so only surprises take room. Bytes
   that are really new are coded after the part of the old version that they replace.
+- **Logs** (`src/columns.rs`): a line is a template with variables in it, which are the
+  runs of letters and digits that have a digit. Lines with the same template are put
+  together, and what was at the same place in each. Most variables are what was there the
+  last time, or what came after the same variables before, and take a code of one byte
+  that compresses to almost nothing. Most numbers are written as how far they are from one
+  before, UUIDs and other hexadecimal digits with four bits each, and words that came up
+  before as a number. Each of those is a stream of its own, which the level's coder then
+  compresses.
 - **Filter for programs** (`src/filter.rs`), levels 3 to 10: finds x86 and
   ARM64 code and the tables of addresses beside it in each block. It turns the
   distances in calls and loads into addresses, and moves the operands of x86
@@ -555,6 +586,57 @@ and 170 MB for the Rust program at level 9, of which they are 57 MB. Applying
 takes about the size of what is new, and up to 17 MB. Addresses are only predicted in
 x86 programs and in tables beside code, so programs for ARM64 gain less.
 
+### Logs
+
+Eight logs, split into columns with `--logs`. Seven come from the public logs of a
+Kubernetes test run: audit events in JSON, and what the API server, the kubelet, the
+controller manager and containerd wrote, each cut to 32 MiB if it was longer. The layout
+was designed with the first part of each. The second parts of two are here too, which it was
+not, and they gain as much. The eighth is a tar of 16 small logs of other kinds from Loghub.
+Percent of the original size:
+
+| | audit | API server | kubelet | controller | containerd | audit, part 2 | kubelet, part 2 | Loghub |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| zstd -1 | 6.60 | 12.03 | 7.86 | 8.27 | 9.78 | 6.69 | 7.96 | 9.80 |
+| zstd -3 | 5.56 | 12.32 | 6.90 | 7.78 | 9.45 | 5.67 | 7.04 | 10.11 |
+| zstd -19 | 3.18 | 8.33 | 3.92 | 4.25 | 6.79 | 3.29 | 3.95 | 7.40 |
+| xz -9 | 3.42 | 8.87 | 4.47 | 5.03 | 6.86 | 3.50 | 4.51 | 7.23 |
+| brotli -11 | 3.13 | 8.00 | 3.83 | 4.15 | 6.37 | 3.22 | 3.85 | 6.87 |
+| pressa -3 | 5.26 | 11.52 | 6.76 | 7.45 | 9.19 | 5.38 | 6.88 | 9.69 |
+| pressa -9 | 2.87 | 7.70 | 3.50 | 4.01 | 5.72 | 2.98 | 3.48 | 6.46 |
+| **pressa -1 --logs** | 5.56 | 7.62 | 4.71 | 4.11 | 7.41 | 5.74 | 4.84 | 10.02 |
+| **pressa -3 --logs** | 2.84 | 6.10 | 2.81 | 2.72 | 4.71 | 2.98 | 2.85 | 6.40 |
+| **pressa -5 --logs** | 2.56 | 5.88 | 2.56 | 2.56 | 4.55 | 2.68 | 2.60 | 6.06 |
+| **pressa -9 --logs** | 2.21 | 5.59 | 2.19 | 2.29 | 4.06 | 2.31 | 2.22 | 5.37 |
+| **pressa -10 --logs** | 2.15 | 5.41 | 2.11 | 2.20 | 3.89 | 2.25 | 2.14 | 5.23 |
+
+And the speed in MB/s, over the first five together:
+
+| | Compression | Decompression |
+|---|---:|---:|
+| zstd -1 | 737 | 1798 |
+| zstd -3 | 512 | 1852 |
+| zstd -19 | 1.6 | 2124 |
+| xz -9 | 3.8 | 248 |
+| brotli -11 | 0.6 | 944 |
+| pressa -3 | 598 | 2700 |
+| pressa -9 | 3.1 | 1138 |
+| **pressa -1 --logs** | 241 | 522 |
+| **pressa -3 --logs** | 222 | 501 |
+| **pressa -5 --logs** | 193 | 510 |
+| **pressa -9 --logs** | 21 | 469 |
+| **pressa -10 --logs** | 15 | 150 |
+
+One thread; the best of two runs, or of four up to level 7 and for all levels with `--logs`,
+but the slow ones compressed only once. All levels are in [bench/logs.csv](bench/logs.csv).
+
+Blocks have to be large for this: what was learnt about the lines starts again in each. On
+the kubelet's second part, pressa -3 makes 56% less with blocks of 32 MiB, 43% less with 4
+MiB, 29% less with 1 MiB, and nothing with 64 KiB. So it is not for short messages,
+and a stream that is flushed often gains little.
+
+There are programs made only for logs, and pressa has not been measured against those.
+
 ### Where pressa loses
 
 - **Size at any price**: kanzi -8 and -9 and other slow programs that mix many
@@ -598,6 +680,9 @@ x86 programs and in tables beside code, so programs for ARM64 gain less.
   at only 230 to 260 MB/s from pressa -3, and 5 to 9 times as fast from zstd -3. On
   typescript.js, the patches of zstd -19 and -22 are 1% and 3% smaller than those of
   pressa -9. Where a lot is new, as in the Rust program, pressa -9 makes only 12 MB/s.
+- **Logs in columns**: `--logs` makes level 3 compress at 0.3 to 0.5 times the speed it has
+  without, and decompress at 0.1 to 0.3 times. zstd decompresses logs 3 to 6 times as
+  fast. Level 1 with `--logs` is 2% larger than zstd -1 on the small logs from Loghub.
 - **Single files**: taken one by one, all twelve files in Silesia come out
   smaller with pressa -10 than with zstd -22 and brotli -11, and eleven than with
   xz -9. The twelfth, a star catalogue (`sao`), is a draw. bzip3 makes smaller

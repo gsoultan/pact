@@ -2,7 +2,7 @@
 //! in lzbench's column order so results line up with other codecs.
 //!
 //! ```text
-//! pressabench [-levels 1,3,5] [-runs 3] [-druns 3] [-T 1] [-b 22] file...
+//! pressabench [-levels 1,3,5] [-runs 3] [-druns 3] [-T 1] [-b 22] [-logs] file...
 //! ```
 
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 fn main() {
     let (mut levels, mut runs, mut threads) = ("1,2,3,4,5,6,7,8,9".to_string(), 3, 1);
     let mut dec_runs = 0;
-    let mut block_log = 0;
+    let (mut block_log, mut logs) = (0, false);
     let mut files = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -40,6 +40,7 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .expect("-b needs a block size as a power of two, such as 22")
             }
+            "-logs" => logs = true,
             _ => files.push(a),
         }
     }
@@ -58,6 +59,7 @@ fn main() {
                 threads,
                 checksum: false,
                 block_log,
+                logs,
                 ..Default::default()
             };
             // Buffers are made and touched before the clock starts, as lzbench
@@ -66,7 +68,8 @@ fn main() {
             let mut out = vec![1; src.len()];
             let (ct, dt);
             if threads == 1 {
-                let mut c = pressa::Compressor::new(level).checksum(false);
+                let c = pressa::Compressor::new(level).checksum(false);
+                let mut c = c.logs(logs);
                 if block_log > 0 {
                     c = c.block_log(block_log);
                 }

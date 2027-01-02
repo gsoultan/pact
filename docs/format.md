@@ -19,7 +19,7 @@ A frame that says its content size ends when its blocks add up to that.
 
 | Field    | Size | Meaning                                            |
 |----------|------|----------------------------------------------------|
-| type     | 1    | `0` raw, `3` bwt, `4` lz, `5` deep (`1` and `2` are retired and refused); `36` lz and `38` mix, both after the dictionary; 8 more for a bwt, lz or deep block that is filtered; 16 more if there is a raw len |
+| type     | 1    | `0` raw, `3` bwt, `4` lz, `5` deep, `7` [columns](#columns-body) (`1` and `2` are retired and refused); `36` lz and `38` mix, both after the dictionary; 8 more for a bwt, lz or deep block that is filtered; 16 more if there is a raw len |
 | raw len  | 0-4  | varint, bytes this block expands to, not 0         |
 | body len | 1-4  | varint, bytes of body, not 0 and less than the raw length; not there for a raw block |
 | body     | ...  | raw bytes, or a body of the block's type; in a filtered block, the filter's side information comes first |
@@ -579,6 +579,103 @@ that entry and puts its place there. Then it takes a byte from the text:
 
 A decoder rejects a copy from an entry that was 0 and one that passes the end of
 the block, and the block and the text must end together.
+
+## columns body
+
+A block of type 7 was split into columns, which suits logs. It has at most 2^25 raw bytes,
+is never filtered, and comes neither in patches nor in frames whose blocks follow each
+other. Its body has 19 streams. Each is a varint with its length, and then blocks as in a
+frame whose content is the stream and whose largest block is 2^26, without checksums and of
+any type but 7. An empty stream has no blocks. Together, the streams are no longer than the
+block's raw bytes.
+
+| Stream | Meaning |
+|--------|---------|
+| 0      | templates: each is a line of text, with its line feed; byte `0x01` in it stands for a variable |
+| 1      | times: for each template a varint, how many lines have it, not 0 and no more than there are lines |
+| 2      | lines: a byte for each line, how its template is found |
+| 3      | template numbers, u16 |
+| 4      | codes: a byte for each variable, how it is found |
+| 5      | numbers |
+| 6-13   | bytes of large numbers, from the lowest to the highest |
+| 14     | words: text, each with a line feed |
+| 15, 16 | word numbers: u16, and a byte for the bits above |
+| 17     | hexadecimal digits, two to a byte, the first in the high bits |
+| 18     | lengths: a byte for each word of hexadecimal digits, even and at most 127 |
+
+The raw bytes are lines with a line feed between each two, so there is one more line than
+there are line feeds. There are at most 2^16 templates. A variable in a template is a
+*slot*. Slots are numbered through all templates. There are at most 1/32 as many as raw
+bytes, and at most 1/4 as many variables in all lines. The codes are in the order of slots,
+for each as many as its template's times, and for one slot in the order of lines. What
+belongs to the codes, in streams 5 to 18, is in the order of the codes. All streams must be
+used up exactly.
+
+**Lines.** `a` and `b` are the templates of the line before the last and of the last, or 0.
+All products and sums here are taken modulo 2^32. `one = b * 0x9E3779B1`, and
+`two = (a * 0x85EBCA77) xor one`. There are two tables with 2^12 templates, all 0 at first,
+and the slots for a line are the top 12 bits of `two` in the first and of `one` in the
+second. The byte for a line is 0 for the template in the first table, 1 for that in the
+second, 2 for the next of stream 3, or 3 for the first that no line had before. Then both
+slots get the line's template.
+
+**Variables.** A variable has at most 127 bytes. Both sides keep for each slot:
+
+- `last`: the variable it had in the line before with this template, empty at first
+- `number`: what number that is, or -1
+- `off`: three numbers, 0 at first
+
+A variable is a number if it has 1 to 19 digits and nothing else, and is less than 2^63.
+They also keep `place`, the last number that was the k-th variable of any line, for k
+modulo 256, all 0 at first, and `same`, the last number in this line with each length, -1
+when a line starts. Last, `after` has 2^18 variables, all empty at first. The slot in it for
+a variable comes from the hashes `p` and `q` of the variable before it in the line and of
+the one before that, or 0:
+
+```
+x = slot * 0x9E3779B185EBCA87 xor (p + q * 2^32)
+x = (x xor x >> 31) * 0x9E3779B185EBCA87
+the slot is the top 18 bits of x
+```
+
+The hash of `n` bytes is this, all modulo 2^64. `first(k)` and `last(k)` are the
+first and last `k` bytes as a number:
+
+```
+a, b = first(8), last(8)                        if n >= 8
+       first(4), last(4)                        if n >= 4
+       byte 0 + 256 * byte n/2, byte n-1        otherwise
+x = ((a xor n * 2^56) * 0x9E3779B185EBCA87) xor b
+the hash is the top 32 bits of (x xor x >> 32) * 0x9E3779B185EBCA87
+```
+
+| Code | The variable is |
+|------|-----------------|
+| 0    | what `after` has |
+| 1    | `last` |
+| 2    | a number, with zeros in front up to the length of `last` |
+| 3    | a number without zeros in front |
+| 4    | the word with the next number of streams 15 and 16, from 0 |
+| 5    | the next word of stream 14, a new word |
+| 6    | a UUID: 32 digits `0-9a-f` from stream 17, with a hyphen after 8, 12, 16 and 20, a new word |
+| 7    | as many such digits as the next length says, a new word |
+
+New words are numbered in the order in which lines have them. Codes 2 and 3 need a `last`
+that is a number. Their next byte in stream 5 is `v` if it is less than 224. Otherwise
+`v` has as many bytes as that is above 223, at most 8, one from each of the streams from 6
+on. The difference `d` is `v / 2` if `v` is even and `-(v + 1) / 2` if not, and the number is
+one of three guesses plus `d`:
+
+0. `number`
+1. `place`
+2. `same` for the length of `last`, or `number` if that is -1
+
+The guess is the one with the smallest `off`, and the first of those. Then each `off`
+becomes `off - off / 8 + 16 * bits`, where `bits` is how many bits it takes to write how far
+its guess was from the number, plus 1.
+
+After every variable, `last` and `number` are set, and if it is a number, `place` and `same`.
+After all codes but 1, the variable goes into its slot of `after`.
 
 ## Filtered blocks
 

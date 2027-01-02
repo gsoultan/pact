@@ -131,6 +131,7 @@ fn warm_contexts_do_not_allocate() {
             assert_eq!(after - packed, 0, "decompress, level {level} input {i}");
         }
         messages_do_not_allocate(level, &inputs);
+        logs_do_not_allocate(level);
         patches_do_not_allocate(level);
     }
 }
@@ -168,6 +169,51 @@ fn messages_do_not_allocate(level: u32, inputs: &[Vec<u8>]) {
         }
         assert_eq!(d.read(&mut out).unwrap(), 0);
         assert!(d.next_frame());
+    }
+}
+
+/// A log of `n` lines.
+fn log(seed: u32, n: usize) -> Vec<u8> {
+    let dice = noise(seed, 4 * n);
+    let lines = dice.chunks(4).enumerate().map(|(i, d)| match d[0] % 4 {
+        0 => format!(
+            "{} job {i} of user{} took {}ms\n",
+            99_000 + 7 * i,
+            d[1] % 9,
+            d[2]
+        ),
+        1 => format!(
+            "{} key {:02x}{:02x}{:02x}ab7c stored\n",
+            99_001 + 7 * i,
+            d[1],
+            d[2],
+            d[3]
+        ),
+        _ => format!(
+            "{} GET /items/{} 200\n",
+            99_002 + 7 * i,
+            d[1] as u32 * d[2] as u32
+        ),
+    });
+    lines.collect::<String>().into_bytes()
+}
+
+/// Logs that are split into columns, once there was one that is somewhat longer.
+fn logs_do_not_allocate(level: u32) {
+    let mut c = pressa::Compressor::new(level).logs(true);
+    let mut d = pressa::Decompressor::new();
+    let mut out = vec![0; 1 << 20];
+    for (round, n) in [12_000, 10_000, 3000, 10_000].into_iter().enumerate() {
+        let s = log(round as u32 + 1, n);
+        let mut frame = Vec::with_capacity(pressa::compress_bound(s.len()));
+        let before = CALLS.load(Relaxed);
+        c.compress_into(&s, &mut frame);
+        let packed = CALLS.load(Relaxed);
+        let len = d.decompress_to_slice(&frame, &mut out).unwrap();
+        let after = CALLS.load(Relaxed);
+        assert!(out[..len] == s[..]);
+        let calls = (packed - before, after - packed);
+        assert!(round == 0 || calls == (0, 0), "level {level}: {calls:?}");
     }
 }
 

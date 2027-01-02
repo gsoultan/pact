@@ -54,8 +54,8 @@ use std::io::{self, Read, Write};
 
 use crate::{
     BLOCK_HEADER_LEN, BlockInfo, BlockRef, Dec, END_MARK, Engine, Error, HEAD, HEADER_LEN, Header,
-    MAX_BLOCK_LOG, MAX_HISTORY_LOG, MIN_BLOCK_LOG, MIN_HISTORY_LOG, block_log_for, decode_block,
-    lengths, level_or_default, linked, parse_block_header, write_blocks,
+    MAX_BLOCK_LOG, MAX_HISTORY_LOG, MIN_BLOCK_LOG, MIN_HISTORY_LOG, block_log_for, columns,
+    decode_block, lengths, level_or_default, linked, parse_block_header, write_blocks,
 };
 
 fn invalid(e: Error) -> io::Error {
@@ -77,7 +77,9 @@ pub struct Encoder<W: Write> {
     enc: Coder,
     level: u32,
     checksum: bool,
+    /// 0 for the default.
     block_log: u32,
+    logs: bool,
     pledged: Option<u64>,
     started: bool,
     /// The writer failed, so there is no going on.
@@ -105,7 +107,8 @@ impl<W: Write> Encoder<W> {
             enc: Coder::Alone(Box::new(Engine::new(level))),
             level,
             checksum: true,
-            block_log: block_log_for(level, 0),
+            block_log: 0,
+            logs: false,
             pledged: None,
             started: false,
             broken: false,
@@ -129,9 +132,26 @@ impl<W: Write> Encoder<W> {
     /// in ratio. Takes effect only before the first write.
     pub fn block_log(mut self, log: u32) -> Self {
         if !self.started {
-            self.block_log = block_log_for(self.level, log);
+            self.block_log = log;
         }
         self
+    }
+
+    /// Turns splitting logs into columns on or off; see [`crate::Options::logs`]. Has no
+    /// effect with [`history`](Self::history). Takes effect only before the first write.
+    pub fn logs(mut self, on: bool) -> Self {
+        if !self.started {
+            self.logs = on;
+            if let Coder::Alone(e) = &mut self.enc {
+                e.split = on.then(|| Box::new(columns::Split::new()));
+            }
+        }
+        self
+    }
+
+    /// The size of whole blocks, as a power of two.
+    fn log(&self) -> u32 {
+        block_log_for(self.level, self.block_log, self.logs)
     }
 
     /// Lets every block refer to the last `1 << log` bytes before it, 16 to 22 (odd
@@ -143,7 +163,7 @@ impl<W: Write> Encoder<W> {
     pub fn history(mut self, log: u32) -> Self {
         if !self.started {
             self.enc = match log {
-                0 => Coder::Alone(Box::new(Engine::new(self.level))),
+                0 => Coder::Alone(Box::new(Engine::new(self.level).logs(self.logs))),
                 _ => {
                     // Level 1 looks no further back than that.
                     let log = if self.level == 1 {
@@ -192,7 +212,7 @@ impl<W: Write> Encoder<W> {
         Header {
             checksum: self.checksum,
             block_log: match self.enc {
-                Coder::Alone(_) => self.block_log,
+                Coder::Alone(_) => self.log(),
                 Coder::Linked(..) => MIN_BLOCK_LOG,
             },
             history: match self.enc {
@@ -315,7 +335,7 @@ impl<W: Write> Write for Encoder<W> {
             }
             return Ok(n);
         }
-        let block = 1 << self.block_log;
+        let block = 1 << self.log();
         if self.buf.is_empty() && data.len() >= block {
             // A whole block is at hand: compress it without copying.
             self.emit(&data[..block], self.consumed)?;
@@ -593,6 +613,30 @@ mod tests {
                 0 => return Ok(out),
                 n => out.extend_from_slice(&buf[..n]),
             }
+        }
+    }
+
+    #[test]
+    fn logs_are_split_when_asked() {
+        let src = crate::columns::tests::log(3, 500_000);
+        let encode = |e: Encoder<Vec<u8>>| {
+            let mut e = e;
+            for c in src.chunks(70_000) {
+                e.write_all(c).unwrap();
+            }
+            e.finish().unwrap()
+        };
+        let new = || Encoder::new(Vec::new(), 3);
+        let usual = encode(new());
+        let logs = encode(new().logs(true));
+        assert!(logs.len() < usual.len() * 9 / 10);
+        // The order of the settings does not matter.
+        let small = encode(new().logs(true).block_log(17));
+        assert!(small == encode(new().block_log(17).history(16).logs(true).history(0)));
+        assert!(encode(new().logs(true).history(16)) == encode(new().history(16)));
+        for frame in [&logs, &small] {
+            assert!(decode(frame, 4096).unwrap() == src);
+            assert!(decompress(frame, &Options::default()).unwrap() == src);
         }
     }
 
