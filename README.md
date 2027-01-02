@@ -37,6 +37,9 @@ source code, JSON and logs:
   smaller than each on its own. For 4 KB and 4 MiB to refer to, pressa -2 to -7 are
   0.8% to 13% smaller than zstd at the matching level, and pressa -10 is 7% to 23%
   smaller than brotli -11. They all decompress more slowly than their rivals.
+- **Updates of a file**, for who has the version before: on five pairs of versions,
+  pressa -3 makes smaller patches than bsdiff and zstd -3, and pressa -10 the smallest
+  of all, 3% to 75% below the best of zstd, xdelta3, bsdiff and HDiffPatch.
 
 It does not win everywhere. See [Where pressa loses](#where-pressa-loses).
 
@@ -106,6 +109,19 @@ and up to half as much again. A receiver refuses more than its `max_block_log`. 
 messages have to arrive, in order, and a frame made this way is decoded on one thread.
 [Messages on one connection](#messages-on-one-connection) has the sizes.
 
+When the other side has an older version of a file, send only what changed:
+
+```rust
+let patch = pressa::patch::make(&old, &new, 9);
+let new = pressa::patch::apply(&old, &patch)?;
+```
+
+It takes exactly the same old version to get the new one back, so keep that as long as
+the patch. A patch knows how long it was, and has a checksum of the new one, so a wrong
+one gives an error and no wrong file. `patch::Encoder` and `patch::Decoder` keep
+their memory for the next one. [New versions of a file](#new-versions-of-a-file) has the
+sizes.
+
 ### Command line
 
 ```sh
@@ -113,6 +129,8 @@ cargo install pressa      # or: cargo install --git https://github.com/gsoultan/
 pressa -l 3 file          # writes file.pressa
 pressa -d file.pressa     # writes file
 tar c dir | pressa - | ssh host 'pressa -d - | tar x'   # streams, like gzip
+pressa --from v1 v2             # writes v2.pressa, with only what changed since v1
+pressa -d --from v1 v2.pressa   # writes v2
 ```
 
 | Option | Meaning |
@@ -120,6 +138,7 @@ tar c dir | pressa - | ssh host 'pressa -d - | tar x'   # streams, like gzip
 | `-l level` | 1 to 10; 3 if not given |
 | `-d` | decompress |
 | `-T threads` | threads to use; all cores if not given. Streams always use one |
+| `--from old` | store only what changed since this version, or get it back with that |
 | `-o out` | the file to write |
 | `-` as the file | read standard input, and write standard output unless `-o` is given |
 
@@ -245,6 +264,13 @@ sends 34 times fewer bytes than zstd -3 on the same frames. See its README.
   trees, which cost the same however short a block is, and level 9 is the same as 8.
   Level 10 keeps the model of `src/mix.rs` for as long as the frame goes on. Level 1
   remembers 64 KiB at most.
+- **Patches** (`src/patch.rs`, `src/versions.rs`, `src/moved.rs`): parts of the new
+  version that are nearly the same in the old one become copies, and the few bytes in them
+  that differ are written down apart. They are found with a table of every 16th place in
+  the old version, or every 32nd in text, and a small one of what is near. When a program
+  grows somewhere, all that follows moves, and every address of it changes: from level 2
+  on, both sides predict how, from the addresses before, so only surprises take room. Bytes
+  that are really new are coded after the part of the old version that they replace.
 - **Filter for programs** (`src/filter.rs`), levels 3 to 10: finds x86 and
   ARM64 code and the tables of addresses beside it in each block. It turns the
   distances in calls and loads into addresses, and moves the operands of x86
@@ -482,6 +508,53 @@ buffers of the program that uses it:
 
 Level 1 remembers 64 KiB at most. Nothing is allocated once these are there.
 
+### New versions of a file
+
+What it takes to go from one version to the next, in bytes, for
+typescript.js 5.6.2 to 5.6.3 (9.0 MB), the data of browser-compat-data 5.6.20 to 5.6.21
+(15.8 MB), Go's compiler 1.23.4 to 1.23.5 (19.8 MB), the Biome program, which is written
+in Rust, 1.9.3 to 1.9.4 (28.7 MB), and a tar of Go's source code 1.23.4 to 1.23.5 (114 MB):
+
+| | typescript.js | JSON | Go program | Rust program | Go source |
+|---|---:|---:|---:|---:|---:|
+| zstd -1 --patch-from | 71,917 | 10,352 | 1,147,947 | 7,204,550 | 27,997 |
+| zstd -3 --patch-from | 67,056 | 9,675 | 1,246,724 | 6,690,790 | 36,059 |
+| zstd -22 --patch-from | 37,782 | 4,129 | 700,351 | 4,188,171 | 26,552 |
+| xdelta3 -9 | 46,887 | 4,022 | 1,174,778 | 6,055,461 | 6,567 |
+| bsdiff 4.3 | 55,504 | 4,696 | 205,833 | 4,746,261 | 7,278 |
+| HDiffPatch, LZMA2 -9 | 42,226 | 3,837 | 229,908 | 3,649,967 | 5,879 |
+| **pressa -1** | 55,020 | 3,054 | 291,239 | 5,011,308 | 6,777 |
+| **pressa -3** | 49,555 | 2,956 | 69,484 | 3,574,253 | 6,544 |
+| **pressa -9** | 38,942 | 2,644 | 58,458 | 2,858,909 | 5,844 |
+| **pressa -10** | 35,706 | 2,392 | 50,834 | 2,794,685 | 5,710 |
+
+And how fast they are made and applied, in MB/s of the new version:
+
+| | typescript.js | JSON | Go program | Rust program | Go source |
+|---|---:|---:|---:|---:|---:|
+| zstd -1 --patch-from | 604, 7693 | 737, 7999 | 362, 2508 | 223, 1136 | 703, 6293 |
+| zstd -3 --patch-from | 501, 7390 | 646, 7913 | 248, 2341 | 136, 1063 | 623, 6267 |
+| zstd -22 --patch-from | 2.3, 7923 | 3.8, 6895 | 0.9, 2351 | 0.7, 821 | 2.3, 6218 |
+| xdelta3 -9 | 45, 452 | 99, 527 | 9, 165 | 3, 54 | 130, 497 |
+| bsdiff 4.3 | 3, 151 | 2, 198 | 2, 141 | 1, 29 | 2, - |
+| HDiffPatch, LZMA2 -9 | 10, 904 | 16, 1582 | 8, 660 | 2, 115 | 10, 1143 |
+| **pressa -1** | 457, 3336 | 783, 3809 | 252, 1610 | 62, 744 | 504, 3782 |
+| **pressa -3** | 389, 3197 | 833, 3970 | 129, 255 | 51, 229 | 544, 3975 |
+| **pressa -9** | 32, 2949 | 366, 1453 | 75, 268 | 12, 200 | 454, 2416 |
+| **pressa -10** | 23, 80 | 361, 1323 | 70, 194 | 10, 119 | 411, 2364 |
+
+pressa and zstd 1.6.0 were measured in memory with one thread: the median of three
+rounds, each the best of three, but zstd -22 only once. xdelta3 3.0.11 and bsdiff are whole runs of
+the program with its files, so their real speed is a little higher. HDiffPatch ran once,
+in its Python package 2.6.0. All levels are in [bench/patch.csv](bench/patch.csv).
+
+Both sides hold both versions in memory. On top of that, making a patch takes a quarter to
+half as much as the old version, and what the level needs for the bytes that are new: the
+command took 58 MB for the Go program at level 3, of which its two versions are 40 MB,
+and 170 MB for the Rust program at level 9, of which they are 57 MB. Applying
+takes about the size of what is new, and up to 17 MB. Addresses are only predicted in
+x86 programs and in tables beside code, so programs for ARM64 gain less.
+
 ### Where pressa loses
 
 - **Size at any price**: kanzi -8 and -9 and other slow programs that mix many
@@ -520,6 +593,11 @@ Level 1 remembers 64 KiB at most. Nothing is allocated once these are there.
   to -9 up to 2% less than pressa -2 to -6 on some of the data. At 1 KB with 64 KiB zstd -1
   and -3 make 4% and 2% less than pressa -2 and -3 on JSON. Level 10 is smaller than all
   of them, but it takes as long to decompress as to compress: about 1 ms for 4 KB.
+- **New versions of a file**: zstd -1 makes patches 1.3 to 3.6 times as fast as pressa -1 on
+  all but JSON, and applies them 1.5 to 2.3 times as fast. Patches for programs are applied
+  at only 230 to 260 MB/s from pressa -3, and 5 to 9 times as fast from zstd -3. On
+  typescript.js, the patches of zstd -19 and -22 are 1% and 3% smaller than those of
+  pressa -9. Where a lot is new, as in the Rust program, pressa -9 makes only 12 MB/s.
 - **Single files**: taken one by one, all twelve files in Silesia come out
   smaller with pressa -10 than with zstd -22 and brotli -11, and eleven than with
   xz -9. The twelfth, a star catalogue (`sao`), is a draw. bzip3 makes smaller

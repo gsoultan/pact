@@ -33,5 +33,6 @@ jobs:
       - run: cargo fuzz run round_trip -- -max_total_time=60
       - run: cargo fuzz run stream -- -max_total_time=60
       - run: cargo fuzz run linked -- -max_total_time=60
+      - run: cargo fuzz run patch -- -max_total_time=60
       - run: cargo fuzz run screen_decode -- -max_total_time=60
       - run: cargo fuzz run screen_round_trip -- -max_total_time=60

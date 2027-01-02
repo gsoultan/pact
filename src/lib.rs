@@ -24,6 +24,9 @@
 //! For data that arrives in pieces, such as a network transfer, the
 //! [`stream`] module wraps any [`std::io::Write`] or [`std::io::Read`].
 //!
+//! When the other side has an older version of a file, the [`patch`] module stores
+//! only what changed since.
+//!
 //! A frame is the magic `PAC`, a byte with the version, two flags and the size of
 //! the largest block, the content size (unless a flag says it is unknown), and
 //! then blocks. Each block is a type byte, its raw length if that is shorter than
@@ -33,8 +36,8 @@
 //! program that was filtered first, and 16 more if there is a raw length. A frame
 //! that does not say its size ends with a byte `0xFF`. Blocks are independent, so
 //! both directions can run them on many threads, unless the frame was made with
-//! [`stream::Encoder::history`]. See `docs/format.md` for the full
-//! layout.
+//! [`stream::Encoder::history`]. Patches are laid out in another way. See
+//! `docs/format.md` for the full layout.
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
@@ -58,10 +61,12 @@ mod lzdec;
 mod lzenc;
 mod lzp;
 mod mix;
+mod moved;
 mod near;
 mod neardec;
 mod optimal;
 mod parse;
+pub mod patch;
 mod rows;
 pub mod stream;
 mod suffix;
@@ -69,6 +74,7 @@ mod suffix;
 mod testrng;
 mod tree;
 mod varint;
+mod versions;
 
 use std::fmt;
 use std::sync::Mutex;
@@ -137,6 +143,10 @@ pub enum Error {
     Checksum,
     /// The output buffer is too small for the frame's content.
     OutputTooSmall,
+    /// This is a patch; see [`patch::apply`].
+    NeedsOld,
+    /// A patch was made for an old version of another length.
+    WrongOld,
 }
 
 impl fmt::Display for Error {
@@ -145,6 +155,8 @@ impl fmt::Display for Error {
             Error::Corrupt => "pressa: corrupt input",
             Error::Checksum => "pressa: checksum mismatch",
             Error::OutputTooSmall => "pressa: output buffer too small",
+            Error::NeedsOld => "pressa: this is a patch, which needs the old version",
+            Error::WrongOld => "pressa: not the old version that the patch was made for",
         })
     }
 }
@@ -245,6 +257,9 @@ impl Header {
     /// follows.
     fn parse_head(src: &[u8; HEAD]) -> Result<Self, Error> {
         let bits = src[3] ^ VERSION;
+        if src[..3] == *MAGIC && bits & !FLAG_CHECKSUM == patch::MARK {
+            return Err(Error::NeedsOld);
+        }
         let mut block_log = MIN_BLOCK_LOG + (bits >> 2) as u32;
         let mut history = None;
         if block_log > MAX_BLOCK_LOG {
