@@ -617,10 +617,44 @@ unsafe fn count_missed_avx2(syms: &[u8], counts: &mut [u32; 256]) {
     }
 }
 
+/// The least bits that `n` symbols with these counts, less than [`SAMPLE_FROM`],
+/// can take by their entropy.
+fn least_bits(counts: &[u32; 256], n: usize) -> u64 {
+    /// `c * log2(c)` in 1/16, rounded down for the whole and up for a part.
+    static TERMS: [u32; SAMPLE_FROM] = {
+        let mut t = [0; SAMPLE_FROM];
+        let mut c = 1;
+        while c < SAMPLE_FROM {
+            let whole = c.ilog2();
+            // The fraction's bits: squaring doubles the logarithm.
+            let mut x = (c as u64) << (30 - whole);
+            let mut log = whole as u64;
+            let mut k = 0;
+            while k < 12 {
+                x = (x * x) >> 30;
+                log = log << 1 | x >> 31;
+                if x >= 1 << 31 {
+                    x >>= 1;
+                }
+                k += 1;
+            }
+            t[c] = ((c as u64 * log) >> 8) as u32;
+            c += 1;
+        }
+        t
+    };
+    let terms = |c: usize| TERMS[c & (SAMPLE_FROM - 1)];
+    let sum: u32 = counts.iter().map(|&c| terms(c as usize)).sum();
+    (terms(n).saturating_sub(sum) / 16) as u64
+}
+
 /// About how many bits `syms` take when coded, by their entropy.
 pub(crate) fn estimate(syms: &[u8]) -> u64 {
     let mut counts = [0; 256];
     histogram(syms, &mut counts);
+    if syms.len() < SAMPLE_FROM {
+        return least_bits(&counts, syms.len());
+    }
     let sum: f32 = counts
         .iter()
         .filter(|&&c| c > 0)
@@ -673,9 +707,14 @@ pub(crate) fn raw(dst: &mut Vec<u8>, syms: &[u8]) {
 
 /// More than the room that writing a section of `n` symbols can take, which is
 /// more than what it takes in the end: 11 bits a symbol and a few words for
-/// streams, and up to 257 bytes before those for each of [`CODES`].
+/// streams, and up to 257 bytes before those.
 pub(crate) fn section_room(n: usize) -> usize {
-    n * MAX_LEN as usize / 8 + 450 + 257 * (CODES - 1)
+    n * MAX_LEN as usize / 8 + 450
+}
+
+/// The same for a section with up to [`CODES`] codes.
+pub(crate) fn section_room_after(n: usize) -> usize {
+    section_room(n) + 257 * (CODES - 1)
 }
 
 /// Encodes the sections of one kind. Keep one per kind.
@@ -712,6 +751,11 @@ impl Encoder {
             fixed: Some(fixed),
             ..Self::default()
         }
+    }
+
+    /// Changes the fixed code.
+    pub(crate) fn use_fixed(&mut self, fixed: &'static Fixed) {
+        self.fixed = Some(fixed);
     }
 
     /// Forgets the last code. Call at the start of each block.
@@ -809,13 +853,32 @@ impl Encoder {
         if self.counts[syms[0] as usize] as u64 == counted {
             return put(dst, &syms[..1]).then_some(MODE_RLE);
         }
-        let bits = code_lengths::<256, { MAX_LEN as usize }>(&self.counts, &mut self.lens);
         let streams = streams(n);
         // Sizes and end marks.
         let fixed = if streams == MANY { 28 } else { 3 * streams };
         // What all symbols take, going by those that were counted.
         let size = |bits: u64| (bits * n as u64 / counted) as usize / 8 + fixed;
         let most = n - (n >> min_gain);
+        // The fixed code takes no time to read.
+        let fixed_size = match self.fixed {
+            Some(f) if n < SAMPLE_FROM => {
+                let sum = self.counts.iter().zip(&f.lens);
+                size(sum.map(|(&c, &l)| c * l as u32).sum::<u32>() as u64)
+            }
+            _ => usize::MAX,
+        };
+        // Making a code takes time, too, and is not needed to see that it would
+        // not do. The lengths take a byte for two symbols or so, and more than this.
+        let kinds = self.counts.iter().map(|&c| (c > 0) as u64);
+        let hopeless = !self.has_last
+            && fixed_size < most
+            && fixed_size
+                <= size(least_bits(&self.counts, n) + 64 + 2 * kinds.sum::<u64>())
+                    + if quick { QUICK_GAIN } else { 0 };
+        let bits = match hopeless {
+            true => u32::MAX as u64,
+            false => code_lengths::<256, { MAX_LEN as usize }>(&self.counts, &mut self.lens),
+        };
         // Would the last code do as well as a new one and its lengths?
         let mut repeat = false;
         if self.has_last {
@@ -828,14 +891,6 @@ impl Encoder {
             let old = size(old as u64);
             repeat = usable && old <= size(bits) + 40 && old < most;
         }
-        // The fixed code takes no time to read.
-        let fixed_size = match self.fixed {
-            Some(f) if n < SAMPLE_FROM => {
-                let sum = self.counts.iter().zip(&f.lens);
-                size(sum.map(|(&c, &l)| c * l as u32).sum::<u32>() as u64)
-            }
-            _ => usize::MAX,
-        };
         let mut mode = MODE_REPEAT;
         let mut codes = &self.codes;
         if !repeat {
@@ -1354,7 +1409,7 @@ impl AfterEncoder {
             }
             fits
         };
-        let tight = dst.capacity() - start < section_room(n);
+        let tight = dst.capacity() - start < section_room_after(n);
         if !put(dst, &[0; 2]) {
             return None;
         }
@@ -1678,6 +1733,11 @@ impl Decoder {
             fixed: Some(fixed),
             ..Self::default()
         }
+    }
+
+    /// Changes the fixed code.
+    pub(crate) fn use_fixed(&mut self, fixed: &'static Fixed) {
+        self.fixed = Some(fixed);
     }
 
     /// The same without the code for newer CPUs.
@@ -2453,11 +2513,11 @@ mod tests {
     fn after(syms: &[u8]) -> (Vec<u8>, f32, f32) {
         let mut e = AfterEncoder::default();
         let (many, one) = e.plan(syms);
-        let mut enc = Vec::with_capacity(20 + 2 * section_room(syms.len()));
+        let mut enc = Vec::with_capacity(20 + 2 * section_room_after(syms.len()));
         enc.resize(9, 0);
         // SAFETY: this asks nothing of the CPU.
         enc[8] = unsafe { e.encode_body::<false>(&mut enc, syms, usize::MAX) }.unwrap();
-        let (n, full) = (enc.len(), 9 + 2 * section_room(syms.len()));
+        let (n, full) = (enc.len(), 9 + 2 * section_room_after(syms.len()));
         for (room, end) in [(full, n + 1), (full, n), (n + 1, n + 1), (n, n)] {
             let mut same = Vec::with_capacity(room);
             same.resize(9, 0);

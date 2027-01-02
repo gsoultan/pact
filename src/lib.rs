@@ -26,13 +26,14 @@
 //!
 //! A frame is the magic `PAC`, a byte with the version, two flags and the size of
 //! the largest block, the content size (unless a flag says it is unknown), and
-//! then blocks. Each block is a type byte (0 raw, 3 bwt, 4 lz, 5 deep, 8 more if
-//! it holds a program that was filtered first, and 16 more if it is shorter than
-//! could be expected), its raw length in that last case, its coded length, the
-//! coded bytes and, if the other flag is set, the CRC-32C of the raw bytes. A
-//! frame that does not say its size ends with a byte `0xFF`. Blocks are
-//! independent, so both directions can run them on many threads. See
-//! `docs/format.md` for the full layout.
+//! then blocks. Each block is a type byte, its raw length if that is shorter than
+//! could be expected, its coded length, the coded bytes and, if the other flag is
+//! set, the CRC-32C of the raw bytes. The type is 0 raw, 3 bwt, 4 lz or 5 deep, 36
+//! lz or 38 mix for a short block that comes after the dictionary, 8 more for a
+//! program that was filtered first, and 16 more if there is a raw length. A frame
+//! that does not say its size ends with a byte `0xFF`. Blocks are independent, so
+//! both directions can run them on many threads. See `docs/format.md` for the full
+//! layout.
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
@@ -44,6 +45,7 @@ mod deep;
 mod deepdec;
 mod deepenc;
 mod deepparse;
+mod dict;
 mod fast;
 mod filter;
 mod fixed;
@@ -52,6 +54,7 @@ mod lz;
 mod lzdec;
 mod lzenc;
 mod lzp;
+mod mix;
 mod near;
 mod neardec;
 mod optimal;
@@ -91,14 +94,19 @@ const BLOCK_RAW: u8 = 0;
 const BLOCK_BWT: u8 = 3;
 const BLOCK_LZ: u8 = 4;
 const BLOCK_DEEP: u8 = 5;
+const BLOCK_MIX: u8 = 6;
 /// Added to the type of a coded block that went through [`filter`] first.
 const FILTERED: u8 = 8;
 /// Added to the type of a block with a raw length of its own: it is neither as
 /// long as blocks can be nor all that is left of the content.
 const SHORTER: u8 = 16;
+/// Added to the type of an LZ block that may refer to the dictionary, and to that of
+/// every mix block; see [`dict`].
+const AFTER_DICT: u8 = 32;
 /// The level with a coder of its own between the LZ engine's and the last.
 const DEEP_LEVEL: u32 = 9;
-/// It does not try that coder on shorter blocks, where it hardly ever wins.
+/// It does not try that coder on shorter blocks, where it hardly ever wins, unless
+/// they are unlike the dictionary.
 const DEEP_FROM: usize = 1 << 13;
 /// The first level that looks for programs to filter. At the levels below,
 /// undoing the filter would take about as long as the rest of decompression.
@@ -287,7 +295,12 @@ type BlockInfo = (u8, usize, usize);
 /// type must not be the end mark.
 fn parse_block_header(h: &[u8], expected: usize) -> Result<(BlockInfo, usize), Error> {
     let typ = h[0] & !SHORTER;
-    if typ != BLOCK_RAW && !matches!(typ & !FILTERED, BLOCK_BWT | BLOCK_LZ | BLOCK_DEEP) {
+    let known = match typ & !FILTERED {
+        BLOCK_RAW => typ == BLOCK_RAW,
+        BLOCK_BWT | BLOCK_LZ | BLOCK_DEEP => true,
+        _ => matches!(typ ^ AFTER_DICT, BLOCK_LZ | BLOCK_MIX),
+    };
+    if !known {
         return Err(Error::Corrupt);
     }
     let mut p = 1;
@@ -302,6 +315,9 @@ fn parse_block_header(h: &[u8], expected: usize) -> Result<(BlockInfo, usize), E
     let mut raw = expected;
     if h[0] & SHORTER != 0 {
         raw = number(expected)?;
+    }
+    if typ & AFTER_DICT != 0 && raw > dict::MOST {
+        return Err(Error::Corrupt);
     }
     // A coded body is always smaller than its block (the encoders store the
     // block raw otherwise), so no body is larger than a block may be. Checking
@@ -336,7 +352,7 @@ fn encode_deep(
     // may do better. They also decompress several times as fast, so the model
     // has to save 1/64.
     let at = dst.len();
-    let lz = raw.len() <= deepenc::SHORT && short.encode(dst, raw, max);
+    let lz = raw.len() <= deepenc::SHORT && short.encode(dst, raw, 0, max);
     if lz {
         max = dst.len() - at;
         max -= max / 64;
@@ -345,6 +361,45 @@ fn encode_deep(
         return Some(BLOCK_DEEP);
     }
     lz.then_some(BLOCK_LZ)
+}
+
+/// The same for what comes after the dictionary in `text`, where only the LZ engine
+/// uses that. Gives up early if that needs `near` bytes or more and those are more
+/// than `max`.
+fn encode_deep_after(
+    e: &mut deepenc::Encoder,
+    short: &mut lzenc::Encoder,
+    dst: &mut Vec<u8>,
+    text: &[u8],
+    near: usize,
+    mut max: usize,
+) -> Option<u8> {
+    let at = dst.len();
+    let raw = &text[dict::LEN..];
+    let lz = short.encode(dst, text, dict::LEN, near);
+    let n = dst.len() - at;
+    let fits = lz && n < max;
+    if lz {
+        max = max.min(n - n / 64);
+    } else if near > max {
+        return None;
+    }
+    // A short block is no match for the dictionary unless it is unlike it.
+    let unlike = short.borrowed() < raw.len() / 50;
+    // Only the small parts for fuzzing are shorter than these blocks.
+    let room = dict::MOST <= deepenc::SHORT || raw.len() <= deepenc::SHORT;
+    if !room {
+        dst.truncate(at);
+    }
+    if (raw.len() >= DEEP_FROM || unlike) && e.encode(dst, at, raw, max) {
+        return Some(BLOCK_DEEP);
+    }
+    if !fits {
+        dst.truncate(at);
+    } else if !room {
+        short.encode(dst, text, dict::LEN, near);
+    }
+    fits.then_some(BLOCK_LZ | AFTER_DICT)
 }
 
 impl Coder {
@@ -368,6 +423,25 @@ impl Coder {
         }
     }
 
+    /// Whether this looks blocks of `len` bytes up in the dictionary. Level 1 does
+    /// not: it is for speed above all.
+    fn after_dict(&self, len: usize) -> bool {
+        len <= dict::MOST && !matches!(self, Coder::Near(_))
+    }
+
+    /// The same as `encode` for what comes after the dictionary in `text`.
+    fn encode_after(&mut self, dst: &mut Vec<u8>, text: &mut [u8], max: usize) -> Option<u8> {
+        match self {
+            Coder::Lz(e) => {
+                let lz = e.encode(dst, text, dict::LEN, max);
+                lz.then_some(BLOCK_LZ | AFTER_DICT)
+            }
+            Coder::Deep(e, short) => encode_deep_after(e, short, dst, text, max, max),
+            Coder::Best(e) => e.encode_after(dst, text, max),
+            Coder::Near(_) => None,
+        }
+    }
+
     /// Appends the coded form of `raw` and returns its block type, or None,
     /// leaving `dst` as it was, if that would take `max` bytes or more. `dst`
     /// never needs more spare capacity than `max`. Level 1 is never filtered,
@@ -375,7 +449,7 @@ impl Coder {
     fn encode(&mut self, dst: &mut Vec<u8>, raw: &[u8], max: usize) -> Option<u8> {
         match self {
             Coder::Near(e) => e.encode(dst, raw).then_some(BLOCK_LZ),
-            Coder::Lz(e) => e.encode(dst, raw, max).then_some(BLOCK_LZ),
+            Coder::Lz(e) => e.encode(dst, raw, 0, max).then_some(BLOCK_LZ),
             Coder::Deep(e, short) => encode_deep(e, short, dst, raw, max),
             Coder::Best(e) => e.encode(dst, raw, max),
         }
@@ -386,6 +460,7 @@ impl Coder {
 struct Engine {
     filter: Option<filter::Encoder>,
     coder: Coder,
+    window: dict::Window,
 }
 
 impl Engine {
@@ -393,6 +468,7 @@ impl Engine {
         Engine {
             filter: (level >= FILTER_FROM).then(filter::Encoder::new),
             coder: Coder::new(level),
+            window: dict::Window::default(),
         }
     }
 
@@ -407,8 +483,19 @@ impl Engine {
     /// Appends the coded form of `raw`, filtered first if it is a program, and
     /// returns its block type, or None if it would not shrink.
     fn encode(&mut self, dst: &mut Vec<u8>, raw: &[u8]) -> Option<u8> {
-        self.encode_filtered(dst, raw)
-            .or_else(|| self.coder.encode(dst, raw, raw.len()))
+        if let Some(typ) = self.encode_filtered(dst, raw) {
+            return Some(typ);
+        }
+        if self.coder.after_dict(raw.len()) {
+            return self.encode_after(dst, raw);
+        }
+        self.coder.encode(dst, raw, raw.len())
+    }
+
+    /// The same for a block that is short enough for the dictionary.
+    fn encode_after(&mut self, dst: &mut Vec<u8>, raw: &[u8]) -> Option<u8> {
+        let text = self.window.with(raw);
+        self.coder.encode_after(dst, text, raw.len())
     }
 
     /// The same for programs only, and None for anything else. Level 10 does not
@@ -594,6 +681,8 @@ struct Coders {
     lz: Option<Box<lzdec::Decoder>>,
     deep: Option<deepdec::Decoder>,
     bwt: Option<Box<cm::Decoder>>,
+    mix: Option<mix::Decoder>,
+    window: dict::Window,
 }
 
 struct BlockRef<'a> {
@@ -669,8 +758,20 @@ impl<'a> Blocks<'a> {
 impl Coders {
     /// Decodes the coded block `body` of type `typ`, filtered or not.
     fn decode(&mut self, typ: u8, body: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        if typ & AFTER_DICT != 0 {
+            let window = self.window.room(out.len());
+            if typ == BLOCK_LZ | AFTER_DICT {
+                let lz = self.lz.get_or_insert_default();
+                lz.decode(window, dict::LEN, body)?;
+            } else {
+                let mix = self.mix.get_or_insert_with(mix::Decoder::new);
+                mix.decode(window, body)?;
+            }
+            out.copy_from_slice(&window[dict::LEN..]);
+            return Ok(());
+        }
         match typ & !FILTERED {
-            BLOCK_LZ => self.lz.get_or_insert_default().decode(out, body),
+            BLOCK_LZ => self.lz.get_or_insert_default().decode(out, 0, body),
             BLOCK_DEEP => {
                 let deep = self.deep.get_or_insert_with(deepdec::Decoder::new);
                 deep.decode(out, body)
@@ -1220,6 +1321,167 @@ mod tests {
         for old in [1, 2] {
             frame[at] = old;
             assert_eq!(decompress(&frame, &opt), Err(Error::Corrupt));
+        }
+    }
+
+    /// Blocks of all sizes and kinds up to what may come after the dictionary.
+    fn short_blocks(r: &mut Rng) -> Vec<Vec<u8>> {
+        let text = dict::text();
+        let program = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let sizes = [
+            1, 2, 7, 8, 40, 63, 64, 65, 130, 500, 1000, 4096, 9000, 20_000,
+        ];
+        let sizes = sizes
+            .into_iter()
+            .chain([40_000, dict::MOST - 1, dict::MOST]);
+        let mut all = Vec::new();
+        for (k, n) in sizes.enumerate() {
+            // Parts of the dictionary, of what came before, and noise.
+            let mut mixed = Vec::new();
+            while mixed.len() < n {
+                let m = 1 + r.below(200) as usize;
+                let at = r.below((text.len() - m) as u32) as usize;
+                match r.below(4) {
+                    0 => mixed.extend((0..m / 4).map(|_| r.next() as u8)),
+                    1 if at < mixed.len() => {
+                        let end = mixed.len().min(at + m);
+                        mixed.extend_from_within(at..end);
+                    }
+                    _ => mixed.extend_from_slice(&text[at..at + m]),
+                }
+            }
+            mixed.truncate(n);
+            all.push(mixed);
+            // Numbers that grow.
+            let waves =
+                (0..n).map(|i| ((i / 2 * (3 + i % 2)) >> (i % 2 * 8)) as u8 ^ r.below(4) as u8);
+            all.push(waves.collect());
+            if n > 10_000 && k % 2 == 0 {
+                continue;
+            }
+            let few = 2 + k as u32 % 7;
+            all.push((0..n).map(|_| b'a' + r.below(few) as u8).collect());
+            let at = r.below((program.len() - n) as u32) as usize;
+            all.push(program[at..at + n].to_vec());
+            all.push(text[text.len().saturating_sub(n)..].to_vec());
+            if n < 10_000 {
+                all.push((0..n).map(|_| r.next() as u8).collect());
+                all.push(vec![b'-'; n]);
+            }
+        }
+        all
+    }
+
+    impl Coders {
+        /// The same without the code for newer CPUs.
+        fn plain() -> Self {
+            Coders {
+                lz: Some(Box::new(lzdec::Decoder::default().plain())),
+                deep: Some(deepdec::Decoder::new().plain()),
+                mix: Some(mix::Decoder::new().plain()),
+                ..Coders::default()
+            }
+        }
+    }
+
+    #[test]
+    fn short_blocks_round_trip() {
+        let mut r = Rng::new(41);
+        let blocks = short_blocks(&mut r);
+        let mut decoders = [Coders::default(), Coders::plain()];
+        let mut seen = [0; 64];
+        for level in 2..=MAX_LEVEL {
+            let mut coders = [Coder::new(level), Coder::new(level).plain()];
+            let mut window = dict::Window::default();
+            for (i, src) in blocks.iter().enumerate() {
+                let what = format!("level {level} block {i} of {}", src.len());
+                let [(typ, enc), same] = coders.each_mut().map(|c| {
+                    // No more room than raw bytes take: nobody may ask for it.
+                    let mut enc = Vec::with_capacity(src.len() + 1);
+                    enc.push(b'x');
+                    let at = enc.as_ptr();
+                    let typ = c.encode_after(&mut enc, window.with(src), src.len());
+                    assert_eq!(enc.as_ptr(), at, "{what}");
+                    assert_eq!(enc.len() > 1, typ.is_some(), "{what}");
+                    assert!(enc.len() <= src.len().max(1), "{what}");
+                    (typ, enc.split_off(1))
+                });
+                assert!((typ, &enc) == (same.0, &same.1), "{what}");
+                let Some(typ) = typ else { continue };
+                seen[typ as usize] += 1;
+                for d in &mut decoders {
+                    let mut out = vec![0; src.len() + 1];
+                    let n = src.len();
+                    d.decode(typ, &enc, &mut out[..n]).expect(&what);
+                    assert!(out[..n] == **src, "{what}");
+                    assert!(d.decode(typ, &enc, &mut out[1..n]).is_err(), "{what}");
+                    let cut = &enc[..enc.len() - 1];
+                    assert!(d.decode(typ, cut, &mut out[..n]).is_err(), "{what}");
+                    if n < dict::MOST {
+                        assert!(d.decode(typ, &enc, &mut out).is_err(), "{what}");
+                    }
+                }
+                // Damage must not panic, and do the same to both.
+                let mut bad = enc.to_vec();
+                for _ in 0..if src.len() < 5000 { 8 } else { 1 } {
+                    let most = if r.below(2) == 0 { 20 } else { bad.len() };
+                    let at = r.below(most.min(bad.len()) as u32) as usize;
+                    bad[at] = r.next() as u8;
+                    let mut outs = [(); 2].map(|_| vec![0; src.len()]);
+                    let [a, b] = &mut outs;
+                    let ok = decoders[0].decode(typ, &bad, a);
+                    assert_eq!(decoders[1].decode(typ, &bad, b), ok, "{what}");
+                    assert!(ok.is_err() || a == b, "{what}");
+                }
+            }
+        }
+        for typ in [
+            BLOCK_LZ | AFTER_DICT,
+            BLOCK_MIX | AFTER_DICT,
+            BLOCK_DEEP,
+            BLOCK_BWT,
+        ] {
+            assert!(seen[typ as usize] > 3, "type {typ}: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn only_some_blocks_follow_the_dictionary() {
+        let header = |typ: u8, raw: usize| parse_block_header(&[typ, 5, 0, 0, 0, 0], raw);
+        for typ in [BLOCK_LZ | AFTER_DICT, BLOCK_MIX | AFTER_DICT] {
+            assert!(header(typ, dict::MOST).is_ok());
+            assert!(header(typ, dict::MOST + 1).is_err());
+            assert!(header(typ | FILTERED, dict::MOST).is_err());
+        }
+        for typ in [BLOCK_MIX, BLOCK_MIX | FILTERED] {
+            assert!(header(typ, 100).is_err());
+        }
+        for typ in [BLOCK_RAW, BLOCK_BWT, BLOCK_DEEP] {
+            assert!(header(typ | AFTER_DICT, 100).is_err());
+        }
+    }
+
+    /// Frames must stay readable, so the dictionary can never change.
+    #[test]
+    fn the_dictionary_is_what_it_was() {
+        assert_eq!(dict::text().len(), dict::LEN);
+        assert_eq!(crc32c::crc32c(dict::text()), 3_949_982_435);
+        // And these do with what is known from it.
+        let text = r#"{"id": 7, "name": "pressa", "created_at": "2027-01-02T10:14:59Z"}"#;
+        let frames = [
+            "504143dd412434043b01032c31d8162020efd3799c6ea5c3d93acee6d1e17430\
+             f7b03d3ffa7b7e0e31d7b0a9f56712730ffb715ecc350f0fcc3f7e5d79b2fc",
+            "504143e9412624fefe5805c0acce7a06ad0399e9755fe54aeeb0b9ed5b0a87cf\
+             759c274351b35c45c94b875d79b2fc",
+        ];
+        for frame in frames {
+            let digits: Vec<_> = frame
+                .chars()
+                .map(|c| c.to_digit(16).unwrap() as u8)
+                .collect();
+            let frame: Vec<_> = digits.chunks(2).map(|c| c[0] << 4 | c[1]).collect();
+            let back = decompress(&frame, &Options::default()).unwrap();
+            assert!(back == text.as_bytes());
         }
     }
 }

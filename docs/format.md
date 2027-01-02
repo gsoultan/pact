@@ -19,7 +19,7 @@ A frame that says its content size ends when its blocks add up to that.
 
 | Field    | Size | Meaning                                            |
 |----------|------|----------------------------------------------------|
-| type     | 1    | `0` raw, `3` bwt, `4` lz, `5` deep (`1` and `2` are retired and refused); 8 more for a bwt, lz or deep block that is filtered; 16 more if there is a raw len |
+| type     | 1    | `0` raw, `3` bwt, `4` lz, `5` deep (`1` and `2` are retired and refused); `36` lz and `38` mix, both after the dictionary; 8 more for a bwt, lz or deep block that is filtered; 16 more if there is a raw len |
 | raw len  | 0-4  | varint, bytes this block expands to, not 0         |
 | body len | 1-4  | varint, bytes of body, not 0 and less than the raw length; not there for a raw block |
 | body     | ...  | raw bytes, or a body of the block's type; in a filtered block, the filter's side information comes first |
@@ -32,6 +32,9 @@ not be more than that.
 Blocks are independent: no match reaches into an earlier block. Encoders and
 decoders may process blocks in parallel.
 
+Blocks of types 36 and 38 come after the [dictionary](#dictionary). They have at
+most 65,536 raw bytes and are never filtered.
+
 A streaming encoder that does not know the total in advance sets bit 1 of the
 descriptor; the content size is then the sum of the raw lengths. Any block may be shorter than `1 << blocklog`, so a streaming
 encoder can end a block early to flush what it has. A decoder may stop
@@ -39,6 +42,29 @@ reading at the end of a frame, so frames can be sent back to back on one stream.
 
 The body of a filtered block expands to other bytes than the block's own, and
 maybe to fewer. See [Filtered blocks](#filtered-blocks).
+
+## Dictionary
+
+The dictionary is a text of 32,768 bytes that every decoder has, for messages too
+short to have much to refer to. In a block of type 36 or 38, everything works as if
+the block had begun with the dictionary and that part had been decoded already:
+offsets may reach into it, and the bytes before the block's first are its last.
+
+It is kept in `src/dict.bin`, as the body of a deep block. Its CRC-32C is
+`eb6ff2e3`. It can never change, since frames could not be read without it.
+
+Most of it was chosen by a program from text that was published as open source:
+source files, data and documentation of npm packages, Python packages, Rust
+crates and Go modules, the Python standard library, and the documentation of
+PostgreSQL, SQLite, Rust and Python. Lines with names, addresses or licences were
+left out first, and only strings that occur in at least three unrelated packages
+were kept. About the last 4 KB were written by hand: common headers of HTTP, fields
+of logs and JSON, HTML, SQL and English words.
+
+None of the files that the benchmarks use were among the sources. Three of the npm
+packages, `eslint`, `next` and `react`, are also in the JSON benchmark, which has
+what the npm registry says about them. What the dictionary saves there is the same
+as for packages that it was not made from.
 
 ## lz body
 
@@ -170,7 +196,8 @@ extra bits. With flag bit 5, the symbol is `(t - 3) * 8` plus the three bits bel
 the top one, and the `t - 3` bits below those are the extra bits. Symbols above 191 are not valid. The extra bits are packed LSB
 first, from the first byte on, and must need exactly `n` bytes.
 
-An offset of 0, or one that reaches before the block, is not valid. The
+An offset of 0, or one that reaches before the block, or before the dictionary if
+the block comes after that, is not valid. The
 commands must use up the length bytes, new offsets and long length bytes
 exactly, and must not take more literals than there are.
 
@@ -234,7 +261,9 @@ lengths of symbols 0 to `max` in that code: 0 to 11 are a length, 12 means 2 to
 They must end exactly at `max`.
 
 **Fixed codes.** There is one for each of the kinds literals, commands, length
-bytes and offset symbols, but none for length bytes of literals. Their code lengths are in `src/fixed.rs`.
+bytes and offset symbols, but none for length bytes of literals. Blocks after the
+dictionary have a set of their own. The code lengths of both sets are in
+`src/fixed.rs`.
 
 ## deep body
 
@@ -395,6 +424,92 @@ or 0 at the start of a lane. `hi(x)` and `lo(x)` are the halves of `x`.
 - `p` is the last byte of the output if the literal is the first of its run, and
   else the one before that. `r` is the one at the most recent offset, as for
   delta literals. They are 0 where that is before the block.
+
+## mix body
+
+```
+u32        the state
+u16 x n    words, up to the end of the body
+```
+
+Every byte is predicted from eight contexts at once. The model learns as it goes
+and mixes what they say with weights that it learns, too. Before the first byte of
+a block it is what it becomes by going through the dictionary in the same way, from
+its first byte on. A decoder can do that once and keep the result.
+
+**Halves.** A byte is coded as two halves, the high one first. The model gives each
+of the 16 symbols `s` of a half a count `of[s]`, at least 1, and all counts add up
+to 2^15. `f[s]` is the sum of those before `s`. To read a half from the state `x`,
+take `v`, the low 15 bits of `x`, find the `s` with `f[s] <= v < f[s] + of[s]`, and
+set `x` to `of[s] * (x >> 15) + v - f[s]`. If that is below 2^16, shift it up 16
+bits and add the next word. The state must be at least 2^16 in the body, and be
+exactly 2^16 after the last half, when there must be no words left.
+
+**Contexts.** Each is a number of 32 bits. `H(v)` is the high half of the low 64
+bits of `v * 0x9E3779B97F4A7C15`. `B(n)` is a number of 64 bits with the last byte
+at the top, the one before it below that, and so on for `n` bytes, and 0 in the
+other bits. Bytes before the dictionary are 0.
+
+| `i` | Context | `log` |
+|---|---|---:|
+| 0 | 0 | 7 |
+| 1 | the last byte, `<< 24` | 13 |
+| 2, 3, 4, 5 | `H(B(n) + n)`, where `n` is 2, 3, 4, 6 | 14 |
+| 6 | `H((word << 32) + 9)` | 14 |
+| 7 | `H((like << 32) + 13)` | 14 |
+
+- `word` starts as 0 in front of the dictionary and in front of the block. Before
+  each byte it takes in the last byte `b`: if that is an ASCII letter or digit or
+  above 127, `word` becomes `(word + (b | 32) + 1) * 0x2F0B4C47`, modulo 2^32, and
+  otherwise 0.
+- `like` is 0 if there is no match, and else the byte that the match says comes
+  next, plus 256, or plus 512 if the match is longer than 7 bytes.
+
+**Matches.** There is no match in front of the dictionary and in front of the block.
+Before each byte, a match goes on and gets one byte longer if the last byte was what
+it said, and otherwise it ends. There is a table of 2^16 places, all 0 at first.
+At each position `p` from 5 on, slot `H(the last five bytes) >> 16` is read and
+then set to `p`; the last of the five bytes is at the top of their 40 bits. If there
+is no match and the slot had a place other than 0, the bytes before that are compared
+with those before `p`, backwards, up to 32. If 4 or more agree, they are the length
+of a match, and it says that what comes next is what came at that place.
+
+**Rows.** Each context has a table of `1 << log` rows. A row is a tag and a count of
+use of 8 bits each, and 15 signed numbers `q[1]` to `q[15]` of 16 bits. All are 0 at
+first. `q[0]` is always 0. For a half, `k` is 0 for a high one, and for a low one the
+high one plus 1. For contexts `c` 0 and 1 the row is number `(c >> (32 - log)) ^ k`
+and its tag should be `(c + 37 * k) & 255`. For the others the row is number
+`(c >> (32 - log)) ^ ((29 * k) & 127)` and the tag `((c >> (24 - log)) + 37 * k) &
+255`. If the tag is another one, the row counts as new: all `q` and the count of
+use are 0.
+
+**Mixing.** There are eight sets of eight weights, all 2^13 at first. The set is
+number `2 * m` for a high half and `2 * m + 1` for a low one, where `m` is 0 without
+a match, 1 if it is shorter than 16, 2 if it is shorter than 32, and else 3. In what
+follows, `times(a, b)` is `(a * b + 2^14) >> 15`, shifts round down, and sums marked
+with `+|` stop at -2^15 and 2^15 - 1. With `w[i]` the weights of the set and
+`t[i] = times(q_i[s], w[i])`, the sum for a symbol is
+
+`x[s] = ((t[0] +| t[1]) +| (t[2] +| t[3])) +| ((t[4] +| t[5]) +| (t[6] +| t[7]))`
+
+With `most` the largest of these, and `E0` and `E1` the two lists `EXP` in
+`src/mix.rs`, which are `exp(-i)` and `exp(-i / 16)` out of 65,535:
+
+```
+d     = min(min(most - x[s], 2^15 - 1) + 16, 2^13 - 1) >> 5
+o[s]  = (E0[d >> 4] * E1[d & 15]) >> 16
+scale = floor(((2^15 - 16) * 2^16 - 1) / (o[0] + ... + o[15]))
+of[s] = ((o[s] * scale) >> 16) + 1
+```
+
+`of[15]` is then raised so that all add up to 2^15.
+
+**Learning.** When the half `h` is known, with `of[15]` as it was before it was
+raised, `e[s] = ((32767 if s = h, else 0) - of[s]) >> 1`. Each weight becomes
+`w[i] +| ((sum over s of e[s] * q_i[s]) + 2^17 >> 18)`, or 0 if that is negative.
+Each row gets the tag it should have, a count of use one higher, up to 255, and
+`q_i[s] = q_i[s] +| times(e[s] - e[0], r)`, with `r = 409 + floor(20480 / (5 + 4 *
+n))` and `n` the count of use before.
 
 ## bwt body
 

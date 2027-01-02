@@ -16,6 +16,7 @@
 //! each.
 
 use crate::bwt::{DEPTH, Sorter, ask, prefetch};
+use crate::dict;
 
 /// Lengths are kept in the bits above those of positions; longer matches are
 /// measured when they are found.
@@ -69,6 +70,8 @@ pub(crate) struct Finder {
     /// How far back the last of them are that were found for the positions from
     /// the next one on, or 0.
     found: [usize; FAR_STEP],
+    /// Where the block starts in what it is given: behind nothing or the dictionary.
+    from: usize,
     /// How many positions the window has at most. It moves on by half of that.
     window: usize,
     /// Where the window starts in the block.
@@ -102,9 +105,16 @@ const RING: usize = 32;
 const ALIKE: usize = 1 << 22;
 
 impl Finder {
-    /// Prepares for the positions of `s`, from 0, with a window of at most
-    /// `window` positions. Matches shorter than `min` are left out.
-    pub(crate) fn start(&mut self, s: &[u8], min: u32, window: usize) {
+    /// Prepares for the positions of `s` from `from` on, with a window of at most
+    /// `window` positions, or all of them if the dictionary is before those.
+    /// Matches shorter than `min` are left out.
+    pub(crate) fn start(&mut self, s: &[u8], from: usize, min: u32, window: usize) {
+        self.from = from;
+        let s = &s[from..];
+        let window = match from {
+            0 => window,
+            _ => window.max(s.len()),
+        };
         assert!(s.len() <= 1 << POS_BITS);
         self.window = window;
         let window = window.min(s.len());
@@ -207,6 +217,18 @@ impl Finder {
         let at = self.base + self.next;
         // SAFETY: as the caller promises, and there is a next position.
         let mut n = unsafe { self.visit(out) };
+        if self.from > 0 {
+            let longest = if n > 0 { out[0].len() } else { 0 };
+            let index = dict::Index::get();
+            let least = (longest + 1).max(min) as usize;
+            if let Some([len, off]) = index.find(s, self.from + at, least, MAX_LEN as usize) {
+                // SAFETY: there is room for a match of each length, and none
+                // yet is as long as this one.
+                unsafe { put_first(out, n, Match::new(len as u32, off as u32)) };
+                n += 1;
+            }
+            return n;
+        }
         if self.base > 0 && at + 64 <= s.len() {
             if at + 64 + 16 <= s.len() {
                 let h = self.far_slot(s, at + 16);
@@ -235,11 +257,7 @@ impl Finder {
                 if best_off > 0 {
                     // SAFETY: there is room for a match of each length, and
                     // none found yet is as long as this one.
-                    unsafe {
-                        let o = out.as_mut_ptr();
-                        std::ptr::copy(o, o.add(1), n);
-                        *o = Match::new(best, best_off as u32);
-                    }
+                    unsafe { put_first(out, n, Match::new(best, best_off as u32)) };
                     n += 1;
                 }
             }
@@ -254,7 +272,7 @@ impl Finder {
         if let Some(m) = found.first()
             && m.len() == MAX_LEN
         {
-            let at = self.base + self.next - 1;
+            let at = self.from + self.base + self.next - 1;
             let slot = at & (self.alike.len() - 1);
             self.alike[slot] = [at as u32, m.off()];
         }
@@ -349,6 +367,21 @@ impl Finder {
                 from = *iv.get_unchecked((here & POS) as usize);
             }
         }
+    }
+}
+
+/// Puts `m` in front of the first `n` of `out`.
+///
+/// # Safety
+/// There must be room for one more.
+#[inline(always)]
+unsafe fn put_first(out: &mut [Match], n: usize, m: Match) {
+    debug_assert!(n < out.len());
+    // SAFETY: as the caller promises.
+    unsafe {
+        let o = out.as_mut_ptr();
+        std::ptr::copy(o, o.add(1), n);
+        *o = m;
     }
 }
 
@@ -464,7 +497,7 @@ mod tests {
             let mut s: Vec<u8> = (0..n).map(|_| r.below(alpha) as u8).collect();
             let k = r.below(n as u32 / 2) as usize;
             s.copy_within(..k, n - k);
-            f.start(&s, 3, 1 << POS_BITS);
+            f.start(&s, 0, 3, 1 << POS_BITS);
             let mut out = [Match::default(); MAX_LEN as usize + 1];
             for i in 0..n {
                 // SAFETY: one visit a position, and room for every length.
@@ -489,7 +522,7 @@ mod tests {
             let k = r.below(n as u32 / 2) as usize;
             s.copy_within(..k, n - k);
             let window = 2 * (1 + r.below(150) as usize);
-            f.start(&s, 3, window);
+            f.start(&s, 0, 3, window);
             let mut out = [Match::default(); MAX_LEN as usize + 1];
             for i in 0..n {
                 // SAFETY: one visit a position, and room for every length.

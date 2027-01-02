@@ -1,5 +1,6 @@
 //! Match finders and parsers for the LZ engine, one style per level from 2 to 8.
 
+use crate::dict;
 use crate::fast::Fast;
 use crate::lz::{MAX_LITS, MAX_SEQS};
 use crate::lzenc::{Sink, Style};
@@ -247,6 +248,25 @@ fn fresh(t: &mut Vec<u32>, log: u32, len: usize) -> (u32, Table<'_>) {
     (log, Table(t))
 }
 
+/// Tables of these sizes for blocks after the dictionary, and how they start.
+const AFTER_LOG: [u32; 2] = [14, 13];
+static AFTER: [dict::Table<u32>; 2] = [dict::Table::new(), dict::Table::new()];
+
+/// Makes `t` what it is after the dictionary. `BYTES` go into its hashes.
+fn after<const BYTES: u32>(t: &mut Vec<u32>, k: usize) -> (u32, Table<'_>) {
+    let log = AFTER_LOG[k];
+    t.clear();
+    t.extend_from_slice(AFTER[k].get(|text| {
+        let mut slots = vec![0; 1 << log];
+        for i in 1..text.len() - 8 {
+            // SAFETY: there are 8 bytes at `i`, and the hash is for this size.
+            unsafe { Table(&mut slots).swap(hash::<BYTES>(Bytes(text).u64(i), log), i) };
+        }
+        slots
+    }));
+    (log, Table(t))
+}
+
 impl Parser {
     pub(crate) fn new(level: u32) -> Self {
         Parser {
@@ -290,10 +310,20 @@ impl Parser {
     #[inline(always)]
     fn double(&mut self, out: &mut Sink, long: u32, short: u32) {
         let s = Bytes(out.src);
-        let (ll, mut tl) = fresh(&mut self.long, long, s.0.len());
-        let (sl, mut ts) = fresh(&mut self.short, short, s.0.len());
+        let from = out.at();
+        let ((ll, mut tl), (sl, mut ts)) = if from > 0 {
+            (
+                after::<8>(&mut self.long, 0),
+                after::<5>(&mut self.short, 1),
+            )
+        } else {
+            (
+                fresh(&mut self.long, long, s.0.len()),
+                fresh(&mut self.short, short, s.0.len()),
+            )
+        };
         let limit = s.0.len() - END;
-        let mut i = 1usize;
+        let mut i = from.max(1);
         // SAFETY: every read below is at a position under `limit` plus at most
         // 8, or at most the position before one, and every hash is for the
         // table it is used with.

@@ -7,6 +7,7 @@
 //! What can make a match better sits behind branches that are rarely taken:
 //! the CPU then goes on with the next search before it knows the answer.
 
+use crate::dict;
 use crate::lz::FIRST_REPS;
 use crate::lzenc::Sink;
 use crate::parse::Bytes;
@@ -25,6 +26,9 @@ const OF: u32 = 56;
 /// The same for inputs of up to [`PIECE`] bytes, which have fewer long matches.
 const OF_PIECE: u32 = 40;
 const PIECE: usize = 1 << 17;
+/// The table for blocks after the dictionary, and how it starts.
+const AFTER_LOG: u32 = 13;
+static AFTER: dict::Table<u32> = dict::Table::new();
 /// Pairs move one byte further apart for every so many without a match.
 const SKIP: usize = 128;
 /// The search stops this far from the end of the block, where it can still
@@ -87,7 +91,20 @@ impl Fast {
 
     /// The input must have at least 64 bytes.
     pub(crate) fn run(&mut self, out: &mut Sink) {
-        if out.src.len() <= SHORT {
+        if out.at() > 0 {
+            self.slots.clear();
+            self.slots.extend_from_slice(AFTER.get(|text| {
+                let mut slots = vec![FIRST as u32; 1 << AFTER_LOG];
+                let mut t = Table::<AFTER_LOG, OF_PIECE> { slots: &mut slots };
+                for i in FIRST..text.len() - 8 {
+                    // SAFETY: there are 8 bytes at `i`, and the hash goes to
+                    // the table that made it.
+                    unsafe { t.set(t.hash(Bytes(text).u64(i)), i) };
+                }
+                slots
+            }));
+            self.go::<AFTER_LOG, OF_PIECE>(out);
+        } else if out.src.len() <= SHORT {
             self.run_with::<SHORT_LOG, OF_PIECE>(out);
         } else if out.src.len() <= PIECE {
             self.run_with::<LOG, OF_PIECE>(out);
@@ -100,6 +117,11 @@ impl Fast {
     fn run_with<const LOG: u32, const OF: u32>(&mut self, out: &mut Sink) {
         self.slots.clear();
         self.slots.resize(1 << LOG, FIRST as u32);
+        self.go::<LOG, OF>(out);
+    }
+
+    #[inline(always)]
+    fn go<const LOG: u32, const OF: u32>(&mut self, out: &mut Sink) {
         let mut t = Table::<LOG, OF> {
             slots: &mut self.slots,
         };
@@ -178,8 +200,8 @@ unsafe fn search<const LOG: u32, const OF: u32, const V3: bool>(
     let stop_at = |i: usize, more: usize| limit.min(i + more - 1);
     let (mut r0, mut r1) = (FIRST_REPS[0] as usize, FIRST_REPS[1] as usize);
     // The end of the last match.
-    let mut anchor = 0;
-    let mut i = FIRST + 1;
+    let mut anchor = out.at();
+    let mut i = anchor.max(FIRST + 1);
     // SAFETY: `i` and `i + 1` are below `stop`, and `j` is at most `stop`,
     // which is at most `limit`. So there are END bytes to read from each. The
     // most that is read are 32 at `at + 1`, where `at` is one of them, and 4
@@ -193,8 +215,9 @@ unsafe fn search<const LOG: u32, const OF: u32, const V3: bool>(
     // latest, so its literals are within what was allowed, too.
     unsafe {
         let w = out.cursor();
-        let (mut w, more) = out.more_at(w, &mut anchor, 0);
-        let mut stop = stop_at(0, more);
+        let from = anchor;
+        let (mut w, more) = out.more_at(w, &mut anchor, from);
+        let mut stop = stop_at(from, more);
         'block: while i + 2 < stop {
             let mut step = 2;
             let mut next = (i + SKIP).min(stop - 2);
@@ -358,15 +381,15 @@ mod tests {
         /// coded size.
         fn check(&mut self, src: &[u8], what: &str) -> usize {
             let (mut a, mut b) = (Vec::new(), Vec::new());
-            let shrank = self.0.encode(&mut a, src, src.len());
-            assert_eq!(self.1.encode(&mut b, src, src.len()), shrank, "{what}");
+            let shrank = self.0.encode(&mut a, src, 0, src.len());
+            assert_eq!(self.1.encode(&mut b, src, 0, src.len()), shrank, "{what}");
             assert!(a == b, "{what}");
             if !shrank {
                 return src.len();
             }
             let mut out = vec![0; src.len()];
             self.2
-                .decode(&mut out, &a)
+                .decode(&mut out, 0, &a)
                 .unwrap_or_else(|_| panic!("{what}"));
             assert!(out == src, "{what}");
             a.len()

@@ -905,7 +905,7 @@ mod tests {
             }
             assert!(same.len() < src.len());
             let mut out = vec![0; src.len()];
-            self.dec.decode(&mut out, &same).expect("decode");
+            self.dec.decode(&mut out, 0, &same).expect("decode");
             assert!(out == src);
             Some(same.len())
         }
@@ -1131,10 +1131,10 @@ mod tests {
                     want.resize(want.len() + ML + 200, *want.last().unwrap());
                     for d in &mut decoders {
                         let mut out = vec![0; want.len()];
-                        d.decode(&mut out, &src).expect("valid");
+                        d.decode(&mut out, 0, &src).expect("valid");
                         assert!(out == want, "{before} {n} {ll}");
                         // The same with the end of the input even nearer.
-                        d.decode(&mut out, &src[..alone]).expect_err("too short");
+                        d.decode(&mut out, 0, &src[..alone]).expect_err("too short");
                     }
                 }
             }
