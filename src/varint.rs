@@ -8,6 +8,22 @@ pub(crate) fn put(dst: &mut Vec<u8>, mut v: u64) {
     dst.push(v as u8);
 }
 
+/// Writes `v` at `dst[at..]` and returns where it ends.
+pub(crate) fn set(dst: &mut [u8], mut at: usize, mut v: u64) -> usize {
+    while v >= 0x80 {
+        dst[at] = v as u8 | 0x80;
+        v >>= 7;
+        at += 1;
+    }
+    dst[at] = v as u8;
+    at + 1
+}
+
+/// How many bytes `v` takes.
+pub(crate) fn len(v: u64) -> usize {
+    (64 - (v | 1).leading_zeros()).div_ceil(7) as usize
+}
+
 /// Returns the value and the bytes it used, or None if `src` ends first or
 /// the value overflows 64 bits.
 pub(crate) fn get(src: &[u8]) -> Option<(u64, usize)> {

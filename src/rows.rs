@@ -22,6 +22,9 @@ pub(crate) struct Rows(Vec<u32>);
 /// Bytes that go into a hash.
 const HASHED: u32 = 5;
 
+/// Positions in a cache line.
+const LINE: usize = 16;
+
 /// How many positions ahead rows are asked for.
 const AHEAD: usize = 8;
 
@@ -42,8 +45,7 @@ struct Found {
 
 impl Found {
     /// Becomes the match of the text at `i` with that at `p` if it is better.
-    /// `cost` is what its offset takes off its score. Which candidate wins is
-    /// hard to predict, so there is no branch on it.
+    /// `cost` is what its offset takes off its score.
     ///
     /// # Safety
     /// `p <= i` and `i + 32 <= len`.
@@ -74,10 +76,20 @@ struct Finder<'a, const WAYS: usize> {
     next: usize,
 }
 
-/// What a matched byte is worth in a score, and how much better a match that
-/// starts later must be: both in rough quarters of the bits a literal takes.
-const WEIGHT: i32 = 4;
-const LATER: i32 = 4;
+/// What a matched byte is worth in a score. That is about a literal, whose
+/// bits count for a little less since what comes after may match all the same.
+const WEIGHT: i32 = 16;
+/// What the recent offsets take off a score.
+const RECENT: [i32; 3] = [0, 4, 8];
+/// How much better a match must be that starts one byte later than the best so
+/// far, or two or more.
+const LATER: [i32; 2] = [12, 16];
+
+/// What a new offset takes off a score, which grows with its extra bits.
+#[inline(always)]
+fn far(off: usize) -> i32 {
+    8 + 4 * off.ilog2() as i32
+}
 
 /// The shortest match taken.
 const MIN_LEN: usize = 4;
@@ -116,7 +128,11 @@ impl<const WAYS: usize> Finder<'_, WAYS> {
 
     #[inline(always)]
     fn ask(&self, h: Hash) {
-        prefetch(self.rows, h.row as usize);
+        let rows = self.rows.as_flattened();
+        prefetch(rows, h.row as usize * WAYS);
+        if WAYS > LINE {
+            prefetch(rows, h.row as usize * WAYS + LINE);
+        }
     }
 
     /// The hash of `next`; asks for the row of a later position.
@@ -183,9 +199,9 @@ impl<const WAYS: usize> Finder<'_, WAYS> {
             let [a, b, c] = reps.map(|r| i - r as usize);
             let v = s.u32(i);
             if (s.u32(a) == v) | (s.u32(b) == v) | (s.u32(c) == v) {
-                best.offer(s, i, a, 0);
-                best.offer(s, i, b, 0);
-                best.offer(s, i, c, 0);
+                best.offer(s, i, a, RECENT[0]);
+                best.offer(s, i, b, RECENT[1]);
+                best.offer(s, i, c, RECENT[2]);
             }
             let h = self.step();
             let row = self.rows.get_unchecked(h.row as usize);
@@ -197,10 +213,31 @@ impl<const WAYS: usize> Finder<'_, WAYS> {
                 same |= ((picks[k] >> self.pos_bits == 0) as u32) << k;
             }
             self.insert(h);
-            while same != 0 {
-                let p = picks[same.trailing_zeros() as usize & (WAYS - 1)] as usize;
-                same &= same - 1;
-                best.offer(s, i, p, (i - p).ilog2() as i32);
+            let pick = |same: u32| picks[same.trailing_zeros() as usize & (WAYS - 1)] as usize;
+            if same == 0 {
+                return best;
+            }
+            // How long a match must be to be better, if it is no nearer than
+            // the nearest. Most are not, and differ in the last four bytes of
+            // that length.
+            let near = far(i - pick(same));
+            let least = |best: &Found| ((best.score + near) / WEIGHT + 1).max(MIN_LEN as i32);
+            let mut need = least(&best) as usize;
+            while i + need <= s.0.len() {
+                let end = s.u32(i + need - 4);
+                // The next one that is worth a full comparison.
+                let p = loop {
+                    if same == 0 {
+                        return best;
+                    }
+                    let p = pick(same);
+                    same &= same - 1;
+                    if s.u32(p + need - 4) == end {
+                        break p;
+                    }
+                };
+                best.offer(s, i, p, far(i - p));
+                need = least(&best) as usize;
             }
         }
         best
@@ -227,11 +264,13 @@ impl Rows {
         let pos_bits = usize::BITS - (n - 1).leading_zeros();
         // Fewer rows for a short block, so that clearing them stays cheap.
         let log = log.min(pos_bits.saturating_sub(WAYS.ilog2()).max(4));
+        // Rows start where cache lines do.
         self.0.clear();
-        self.0.resize(WAYS << log, 0);
+        self.0.resize((WAYS << log) + LINE, 0);
+        let start = self.0.as_ptr().align_offset(4 * LINE).min(LINE);
         let mut f = Finder::<WAYS> {
             s,
-            rows: self.0.as_chunks_mut().0,
+            rows: &mut self.0[start..].as_chunks_mut().0[..1 << log],
             log,
             pos_bits,
             ahead: Default::default(),
@@ -256,7 +295,7 @@ impl Rows {
                 // Each that is better may lead to one more, up to the last.
                 while j < at + lazy && j < limit + lazy {
                     j += 1;
-                    let later = f.find(j, reps, best.score + LATER);
+                    let later = f.find(j, reps, best.score + LATER[(j > at + 1) as usize]);
                     if later.len > 0 {
                         best = later;
                         at = j;

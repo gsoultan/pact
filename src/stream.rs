@@ -32,9 +32,9 @@
 use std::io::{self, Read, Write};
 
 use crate::{
-    BLOCK_HEADER_LEN, BlockRef, Dec, END_MARK, Engine, Error, FLAG_CHECKSUM, HEADER_LEN,
-    MAX_BLOCK_LOG, block_log_for, block_size, decode_block, level_or_default, parse_block_header,
-    parse_header, write_block, write_header,
+    BLOCK_HEADER_LEN, BlockInfo, BlockRef, Dec, END_MARK, Engine, Error, HEAD, HEADER_LEN, Header,
+    MAX_BLOCK_LOG, block_log_for, decode_block, lengths, level_or_default, parse_block_header,
+    write_blocks,
 };
 
 fn invalid(e: Error) -> io::Error {
@@ -132,6 +132,14 @@ impl<W: Write> Encoder<W> {
         self.consumed
     }
 
+    fn header(&self) -> Header {
+        Header {
+            checksum: self.checksum,
+            block_log: self.block_log,
+            size: self.pledged,
+        }
+    }
+
     fn start(&mut self) -> io::Result<()> {
         if self.broken {
             return Err(io::Error::other("pressa: the writer failed before"));
@@ -139,7 +147,7 @@ impl<W: Write> Encoder<W> {
         if !self.started {
             self.started = true;
             self.out.clear();
-            write_header(&mut self.out, self.checksum, self.block_log, self.pledged);
+            self.header().write(&mut self.out);
             self.send()?;
         }
         Ok(())
@@ -152,10 +160,14 @@ impl<W: Write> Encoder<W> {
         res
     }
 
-    /// Compresses `raw` as one block and writes it.
-    fn emit(&mut self, raw: &[u8]) -> io::Result<()> {
+    /// Compresses `raw`, which comes after `done` bytes of content, as one block
+    /// and writes it.
+    fn emit(&mut self, raw: &[u8], done: u64) -> io::Result<()> {
         self.out.clear();
-        write_block(&mut self.enc, raw, &mut self.out, self.checksum);
+        let h = self.header();
+        write_blocks(&mut self.enc, raw, &mut self.out, self.checksum, |p| {
+            h.block(done + p as u64)
+        });
         self.send()
     }
 
@@ -164,7 +176,7 @@ impl<W: Write> Encoder<W> {
             return Ok(());
         }
         let buf = std::mem::take(&mut self.buf);
-        let res = self.emit(&buf);
+        let res = self.emit(&buf, self.consumed - buf.len() as u64);
         self.buf = buf;
         self.buf.clear();
         res
@@ -193,9 +205,11 @@ impl<W: Write> Encoder<W> {
                 "pressa: fewer bytes written than pledged",
             ));
         }
-        self.out.clear();
-        self.out.push(END_MARK);
-        self.send()?;
+        if self.pledged.is_none() {
+            self.out.clear();
+            self.out.push(END_MARK);
+            self.send()?;
+        }
         self.pledged = None;
         self.started = false;
         self.consumed = 0;
@@ -214,10 +228,10 @@ impl<W: Write> Write for Encoder<W> {
                 "pressa: more bytes written than pledged",
             ));
         }
-        let block = block_size(self.level, self.block_log);
+        let block = 1 << self.block_log;
         if self.buf.is_empty() && data.len() >= block {
             // A whole block is at hand: compress it without copying.
-            self.emit(&data[..block])?;
+            self.emit(&data[..block], self.consumed)?;
             self.consumed += block as u64;
             return Ok(block);
         }
@@ -242,9 +256,6 @@ impl<W: Write> Write for Encoder<W> {
     }
 }
 
-/// A block's type, raw length, body length and checksum.
-type BlockInfo = (u8, usize, usize, Option<u32>);
-
 /// Decompresses one pressa frame read from `R`, a block at a time.
 ///
 /// Reads stop at the frame's end mark, and the reader is left just past it,
@@ -255,7 +266,7 @@ type BlockInfo = (u8, usize, usize, Option<u32>);
 /// After an error inside a frame, all further reads fail: what follows would
 /// have a hole in front of it.
 ///
-/// The reader is read in small pieces (block headers are 9 bytes); wrap an
+/// The reader is read in small pieces (headers byte by byte); wrap an
 /// unbuffered source such as a socket in a [`std::io::BufReader`].
 pub struct Decoder<R: Read> {
     r: R,
@@ -265,9 +276,7 @@ pub struct Decoder<R: Read> {
     done: bool,
     /// Something went wrong inside the frame, so there is no going on.
     broken: bool,
-    checksum: bool,
-    max_raw: usize,
-    size: Option<u64>,
+    header: Header,
     produced: u64,
     body: Vec<u8>,
     out: Vec<u8>,
@@ -286,9 +295,7 @@ impl<R: Read> Decoder<R> {
             started: false,
             done: false,
             broken: false,
-            checksum: false,
-            max_raw: 0,
-            size: None,
+            header: Header::default(),
             produced: 0,
             body: Vec::new(),
             out: Vec::new(),
@@ -308,7 +315,7 @@ impl<R: Read> Decoder<R> {
     /// The content size stored in the frame header, if the sender stored
     /// one. Known once the first read has returned.
     pub fn content_size(&self) -> Option<u64> {
-        self.size
+        self.header.size
     }
 
     /// The reader underneath.
@@ -331,7 +338,7 @@ impl<R: Read> Decoder<R> {
         self.started = false;
         self.done = false;
         self.produced = 0;
-        self.size = None;
+        self.header.size = None;
         true
     }
 
@@ -341,54 +348,71 @@ impl<R: Read> Decoder<R> {
         self.r
     }
 
+    /// Reads a number a byte at a time. Returns the end of `buf` after it.
+    fn number(r: &mut R, buf: &mut [u8], mut at: usize) -> io::Result<usize> {
+        loop {
+            let b = buf.get_mut(at..at + 1).ok_or(invalid(Error::Corrupt))?;
+            r.read_exact(b)?;
+            at += 1;
+            if b[0] < 0x80 {
+                return Ok(at);
+            }
+        }
+    }
+
     fn start(&mut self) -> io::Result<()> {
         let mut h = [0u8; HEADER_LEN];
         self.r.read_exact(&mut h[..1])?;
         self.broken = true;
-        self.r.read_exact(&mut h[1..])?;
-        let (flags, block_log, size) = parse_header(&h).map_err(invalid)?;
-        if block_log > self.max_block_log {
+        self.r.read_exact(&mut h[1..HEAD])?;
+        let head = Header::parse_head(h.first_chunk().unwrap()).map_err(invalid)?;
+        if head.size.is_some() {
+            Self::number(&mut self.r, &mut h, HEAD)?;
+        }
+        let (header, _) = Header::parse(&h).map_err(invalid)?;
+        if header.block_log > self.max_block_log {
             return Err(invalid(Error::Corrupt));
         }
-        self.checksum = flags & FLAG_CHECKSUM != 0;
-        self.max_raw = 1 << block_log;
-        self.size = size;
+        self.header = header;
         self.started = true;
         self.broken = false;
         Ok(())
     }
 
-    /// Reads the next block header and body. Returns `None` at the end mark.
-    /// The frame counts as broken until the block is decoded.
-    fn next_block(&mut self) -> io::Result<Option<BlockInfo>> {
-        let mut h = [0u8; BLOCK_HEADER_LEN];
+    /// Reads the next block's header, body and checksum. Returns `None` at the
+    /// end of the frame, which counts as broken until the block is decoded.
+    fn next_block(&mut self) -> io::Result<Option<(BlockInfo, Option<u32>)>> {
+        if self.header.size == Some(self.produced) {
+            self.done = true;
+            return Ok(None);
+        }
+        let mut h = [0u8; BLOCK_HEADER_LEN + 2];
         self.r.read_exact(&mut h[..1])?;
         self.broken = true;
-        if h[0] == END_MARK {
-            if self.size.is_some_and(|s| s != self.produced) {
-                return Err(invalid(Error::Corrupt));
-            }
+        if h[0] == END_MARK && self.header.size.is_none() {
             self.done = true;
             self.broken = false;
             return Ok(None);
         }
-        self.r.read_exact(&mut h[1..])?;
-        let (typ, raw, cl) = parse_block_header(&h, self.max_raw).map_err(invalid)?;
-        if self.size.is_some_and(|s| raw as u64 > s - self.produced) {
-            return Err(invalid(Error::Corrupt));
+        let mut at = 1;
+        for _ in 0..lengths(h[0]) {
+            at = Self::number(&mut self.r, &mut h, at)?;
         }
+        let expected = self.header.block(self.produced);
+        let (info, _) = parse_block_header(&h[..at], expected).map_err(invalid)?;
+        let (_, _, cl) = info;
         if self.body.len() < cl {
             self.body.resize(cl, 0);
         }
         self.r.read_exact(&mut self.body[..cl])?;
-        let crc = if self.checksum {
+        let crc = if self.header.checksum {
             let mut c = [0u8; 4];
             self.r.read_exact(&mut c)?;
             Some(u32::from_le_bytes(c))
         } else {
             None
         };
-        Ok(Some((typ, raw, cl, crc)))
+        Ok(Some((info, crc)))
     }
 }
 
@@ -413,7 +437,7 @@ impl<R: Read> Read for Decoder<R> {
             if !self.started {
                 self.start()?;
             }
-            let Some((typ, raw, cl, crc)) = self.next_block()? else {
+            let Some(((typ, raw, cl), crc)) = self.next_block()? else {
                 return Ok(0);
             };
             let b = BlockRef {

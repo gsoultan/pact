@@ -4,13 +4,16 @@
 //!
 //! Blocks, chunks, sequences, recent offsets and long lengths are those of
 //! `lz`, except that a match may be as short as two bytes. What differs is how
-//! they are coded. The coder of `lz` sends a fixed code with every chunk. This
+//! they are coded. The coder of `lz` sends fixed codes with every chunk. This
 //! one learns as it goes: everything but the extra bits of offsets is a stream
-//! of bytes, and each byte is predicted from what was coded before it.
+//! of bytes, and each byte is predicted from what was coded before it. Where
+//! that does not save enough for the time it takes, a chunk may have fixed codes
+//! as well.
 //!
 //! ```text
 //! u8      flags: bit 0 plain literals are deltas, bit 1 new weights follow,
-//!         bit 2 a start for literals follows
+//!         bit 2 a start for literals follows, bits 3 to 5 commands, length
+//!         bytes and offset symbols have fixed codes
 //! u8      how long a run of literals must be to be plain, or 0 for never
 //! varint  sequences, varint literals after the last one
 //! varint  plain literals
@@ -19,6 +22,10 @@
 //! if flag bit 2: a section with a start                 (see `huff`)
 //! 4 u64   the coder's states
 //! the words, u32 each
+//! if flag bit 3: a section with the commands
+//! if flag bit 4: a section with the length bytes of runs, and one with those
+//!                of matches
+//! if flag bit 5: a section with the offset symbols
 //! if plain literals > 0: a section with them
 //! the extra bits, then the long length bytes
 //! ```
@@ -26,7 +33,8 @@
 //! The words hold four streams, one after the other: a command for each
 //! sequence, the length bytes, the symbols of new offsets, and the literals
 //! that are not plain. Those are the ones in short runs: long runs gain the
-//! least from prediction and take the longest to decode.
+//! least from prediction and take the longest to decode. Streams with fixed
+//! codes are left out, and the model learns nothing from them.
 //!
 //! # Prediction
 //!
@@ -39,6 +47,12 @@
 //!
 //! The low halves of literals are different in one way: how much each of
 //! their rows counts depends on the high half and is sent with the chunk.
+//!
+//! What predicts a literal is above all the byte at the most recent offset. The
+//! one right before it would tell more about text, but if that is a literal as
+//! well, the decoder would have to finish it first. So only the first literal of
+//! a run knows it. The others know the one before that, and of these only the
+//! high half.
 //!
 //! # Starts
 //!
@@ -69,6 +83,12 @@ pub(crate) const MIN_MATCH: usize = 2;
 pub(crate) const FLAG_DELTA: u8 = 1;
 pub(crate) const FLAG_WEIGHTS: u8 = 2;
 pub(crate) const FLAG_START: u8 = 4;
+/// The commands, the length bytes and the offset symbols have codes of their
+/// own instead of being predicted.
+pub(crate) const FLAG_FIXED: [u8; 3] = [8, 16, 32];
+/// Length bytes have two codes then. The second is for those of matches, which
+/// have contexts from here on in the list that [`list_contexts`] makes.
+pub(crate) const OF_MATCH: u8 = 16;
 
 /// Counts are out of `1 << F_BITS`.
 pub(crate) const F_BITS: u32 = 15;
@@ -302,13 +322,20 @@ const LEN_HI: [usize; 2] = [4864, 4896];
 const LEN_LO: [usize; 2] = [4928, 5952];
 const OFF_HI: [usize; 2] = [6464, 6496];
 const OFF_LO: [usize; 2] = [6624, 6752];
-pub(crate) const LIT_HI: [usize; 2] = [6880, 15072];
+pub(crate) const LIT_HI: [usize; 2] = [6880, 7392];
 /// The tables from here on are bare.
-pub(crate) const LIT_LO: [usize; 2] = [15584, 19680];
-pub(crate) const ROWS: usize = 27872;
+pub(crate) const LIT_LO: [usize; 2] = [7904, 8416];
+pub(crate) const ROWS: usize = 16608;
 /// Rows after those, for the fast decoder to keep things in that it wants to
 /// find near them.
 pub(crate) const SPARE: usize = 12;
+
+/// Which rows belong to commands, length bytes and offset symbols.
+pub(crate) const PARTS: [std::ops::Range<usize>; 3] = [
+    CMD_HI[0]..LEN_HI[0],
+    LEN_HI[0]..OFF_HI[0],
+    OFF_HI[0]..LIT_HI[0],
+];
 
 /// Every row there is.
 pub(crate) struct Rows(Vec<Row>);
@@ -361,6 +388,11 @@ impl Rows {
         &mut self.0[LIT_HI[0]..ROWS]
     }
 
+    /// The rows before those, which it may have to put back too.
+    pub(crate) fn others(&mut self) -> &mut [Row] {
+        &mut self.0[..LIT_HI[0]]
+    }
+
     /// The rows that predict nothing.
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn spare(&mut self) -> &mut [Row] {
@@ -406,31 +438,28 @@ impl Half for usize {
     }
 }
 
-/// The high halves of the two bytes before a literal: that of the last one in
-/// bits 8 to 11, that of the other in bits 4 to 7.
+/// The rows for the high half of a literal: given the byte `like` at the most
+/// recent offset, whether it is the first of its run, and another byte, `near`.
+/// That is the one right before the first of a run. For the others it is the
+/// one before that: having to wait for each literal before the next can start
+/// takes the decoder much longer.
 #[inline(always)]
-pub(crate) fn highs(p1: u8, p2: u8) -> usize {
-    (p1 as usize) << 4 & 0xf00 | p2 as usize & 0xf0
-}
-
-/// The rows for the high half of a literal, given the [`highs`] before it, the
-/// byte at the most recent offset, and whether it starts its run.
-#[inline(always)]
-pub(crate) fn literal_high(highs: usize, like: u8, first: bool) -> [usize; 2] {
-    let f = first as usize;
+pub(crate) fn literal_high(near: u8, like: u8, first: bool) -> [usize; 2] {
+    let (f, like) = (first as usize, like as usize);
     [
-        LIT_HI[0] + (f << 12) + highs + (like as usize >> 4),
-        LIT_HI[1] + (f << 8) + like as usize,
+        LIT_HI[0] + (f << 8) + (near as usize & 0xf0) + (like >> 4),
+        LIT_HI[1] + (f << 8) + like,
     ]
 }
 
-/// The rows for its low half, given the byte before it and the high half too.
+/// The rows for its low half, given the high half too. These do without the
+/// other byte, also for the decoder's sake.
 #[inline(always)]
-pub(crate) fn literal_low(p1: u8, like: u8, first: bool, high: impl Half) -> [usize; 2] {
-    let f = first as usize;
+pub(crate) fn literal_low(like: u8, first: bool, high: impl Half) -> [usize; 2] {
+    let (f, like) = (first as usize, like as usize);
     [
-        LIT_LO[0] + ((p1 as usize) << 4) + high.shl(0),
-        LIT_LO[1] + (f << 12) + ((like as usize) << 4) + high.shl(0),
+        LIT_LO[0] + (f << 8) + (like & 0xf0) + high.shl(0),
+        LIT_LO[1] + (f << 12) + (like << 4) + high.shl(0),
     ]
 }
 
@@ -608,6 +637,8 @@ mod tests {
     use crate::lz::tests::{corpus, noise};
     use crate::testrng::Rng;
 
+    const FIXED: u8 = FLAG_FIXED[0] | FLAG_FIXED[1] | FLAG_FIXED[2];
+
     /// The coded form of `src`, if it got smaller. Both encoders must agree,
     /// and both decoders give `src` back, but only if the length is right.
     fn check(
@@ -654,9 +685,18 @@ mod tests {
     #[test]
     fn round_trips() {
         let (mut e, mut d) = (encoders(), decoders());
+        let (mut some, mut all) = (0, !0);
         for (i, src) in corpus().iter().enumerate() {
-            check(&mut e, &mut d, src, &format!("case {i}"));
+            if let Some(enc) = check(&mut e, &mut d, src, &format!("case {i}")) {
+                (some, all) = (some | enc[0], all & enc[0]);
+            }
         }
+        assert_eq!(
+            some & FIXED,
+            FIXED,
+            "every stream has a fixed code at times"
+        );
+        assert_eq!(all & FIXED, 0, "and is predicted at others");
         let text = include_bytes!("deepdec.rs");
         for n in (0..100).chain([1000, 2000, 5000]) {
             check(&mut e, &mut d, &text[..n], &format!("{n} bytes"));
@@ -720,23 +760,18 @@ mod tests {
     }
 
     /// Lines with a run of literals that are easy to predict and a longer one
-    /// of noise, which had better be plain. The low halves of the former depend
-    /// on the byte before, not on the one at the last offset, so their weights
-    /// matter.
+    /// of noise, which had better be plain. With few low halves a start pays, and
+    /// with many weights do, as the byte at the last offset tells nothing.
     #[test]
     fn plain_literals_start_at_any_limit() {
         let mut r = Rng::new(23);
         let (mut e, mut d) = (encoders(), decoders());
         let mut flags = 0;
-        for limit in [8, 16, 32, 64] {
+        for (limit, lows) in [8, 16, 32, 64].into_iter().flat_map(|n| [(n, 10), (n, 16)]) {
             let mut src = Vec::new();
             while src.len() < 60_000 {
                 src.extend(b"\nkey: ");
-                for _ in 0..limit / 2 - 1 {
-                    let digit = r.below(10) as u8;
-                    src.push(b'0' + digit);
-                    src.push(b'a' + 2 * digit + r.below(3) as u8);
-                }
+                src.extend((2..limit).map(|i| i % 8 * 16 + r.below(lows) as u8));
                 src.extend(b" = ");
                 let n = (limit as u32 + r.below(4)) as usize;
                 src.extend(noise(&mut r, n));
@@ -745,7 +780,7 @@ mod tests {
             assert_eq!(enc[1], limit);
             flags |= enc[0];
         }
-        assert_eq!(flags, FLAG_WEIGHTS | FLAG_START);
+        assert_eq!(flags & !FIXED, FLAG_WEIGHTS | FLAG_START);
     }
 
     /// Digits, each with a letter that depends on it: few matches, and literals
@@ -787,7 +822,8 @@ mod tests {
             }
             src.extend(digits(&mut r, 50_000));
             let enc = check(&mut e, &mut d, &src, &format!("copy: {copy}")).unwrap();
-            assert_eq!(enc[..2], [0, 1], "all of the noise is plain");
+            assert_eq!(enc[0] & !FIXED, 0);
+            assert_eq!(enc[1], 1, "all of the noise is plain");
         }
     }
 
@@ -935,9 +971,9 @@ mod tests {
         check(&Commands, 1, CMD_HI, CMD_LO, LEN_HI[0]);
         check(&Lengths(&all), 256, LEN_HI, LEN_LO, OFF_HI[0]);
         check(&Offsets(&all), 256, OFF_HI, OFF_LO, LIT_HI[0]);
-        let most = literal_high(highs(255, 255), 255, true);
+        let most = literal_high(255, 255, true);
         assert!(most[0] < LIT_HI[1] && most[1] < LIT_LO[0]);
-        let most = literal_low(255, 255, true, 15);
+        let most = literal_low(255, true, 15);
         assert!(most[0] < LIT_LO[1] && most[1] < ROWS);
     }
 }

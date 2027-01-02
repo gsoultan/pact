@@ -285,11 +285,24 @@ fn is_near(rel: u32) -> bool {
     rel.wrapping_add(1 << 15) < 1 << 16
 }
 
-/// The most bytes a block of `n` may have when it is filtered. The streams of
-/// jumps can take more than the jumps did.
-fn most_filtered(n: usize) -> usize {
-    n + n / 8
+// Limits on a block of `n` bytes. They let the decoder restore a block where it
+// was decoded, with little more memory than what the operands take. A filtered
+// block is never larger than the block either.
+
+/// The most bytes of operands that may leave a block. In programs it is about a
+/// quarter.
+fn most_operands(n: usize) -> usize {
+    n / 2
 }
+
+/// The most bytes of operands and of relocations in one run, of which [`APART`]
+/// bytes each count.
+fn most_apart(n: usize) -> usize {
+    n / 4 * 3
+}
+
+/// Bytes of a relocation that the decoder has to keep apart.
+const APART: usize = 16;
 
 /// What a run holds: machine code, or a table of numbers that comes with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +366,16 @@ pub(crate) struct Run {
     /// Where the addresses in code count from, at or before its start. Where
     /// the first record of a table is.
     pub base: usize,
+}
+
+impl Run {
+    /// Bytes of it that the decoder has to keep apart.
+    fn apart(&self) -> usize {
+        match self.kind {
+            Kind::Relocations => self.to.saturating_sub(self.base) / 24 * APART,
+            _ => 0,
+        }
+    }
 }
 
 /// What an opcode says for or against machine code: a few make up half of what
@@ -687,10 +710,15 @@ unsafe fn store<T: Copy>(p: *mut u8, v: T) {
 /// reuse its buffers.
 pub(crate) struct Encoder {
     /// The filtered block. There is room for the other streams before the main
-    /// one.
+    /// one. Until the end, pages of those are there as they fill up.
     buf: Vec<u8>,
-    /// Operands, big-endian, in an area for each kind.
-    ops: Vec<u32>,
+    at: std::ops::Range<usize>,
+    /// The operands that do not fill a page yet, a window for each kind.
+    windows: Vec<u8>,
+    /// The stream of each page.
+    pages: Vec<u8>,
+    /// Where each page goes.
+    places: Vec<u32>,
     runs: Vec<Run>,
     fast_x86: bool,
 }
@@ -699,7 +727,10 @@ impl Encoder {
     pub(crate) fn new() -> Self {
         Encoder {
             buf: Vec::new(),
-            ops: Vec::new(),
+            at: 0..0,
+            windows: Vec::new(),
+            pages: Vec::new(),
+            places: Vec::new(),
             runs: Vec::new(),
             fast_x86: crate::cpu::fast_x86(),
         }
@@ -723,40 +754,52 @@ impl Encoder {
         if found <= raw.len() / 128 {
             return None;
         }
-        self.apply(raw, info)
+        if self.apply(raw, info, false).is_none() && self.apply(raw, info, true).is_none() {
+            // This much of a block is never operands, so it is no code. There
+            // can still be tables.
+            self.runs.retain(|r| !r.kind.is_x86());
+            if self.runs.is_empty() {
+                return None;
+            }
+            self.apply(raw, info, true)?;
+        }
+        Some(&self.buf[self.at.clone()])
     }
 
-    /// Filters `raw`, which has code and tables where `self.runs` says.
-    fn apply(&mut self, raw: &[u8], info: &mut Vec<u8>) -> Option<&[u8]> {
+    /// Filters `raw`, which has code and tables where `self.runs` says. Gives up
+    /// if that makes it longer, which it cannot if `far` says to store the
+    /// targets of all jumps.
+    fn apply(&mut self, raw: &[u8], info: &mut Vec<u8>, far: bool) -> Option<()> {
         let n = raw.len();
-        // Fresh zeroed memory takes no space until it is used, and most of
-        // this never is.
-        if self.buf.len() < 2 * n + SLACK {
-            self.buf = vec![0; 2 * n + SLACK];
+        let most = most_operands(n);
+        if self.buf.len() < most + n + SLACK {
+            self.buf = vec![0; most + n + SLACK];
+            self.pages = Vec::with_capacity(most / PAGE);
+            self.places = Vec::with_capacity(most / PAGE);
         }
-        // There is an opcode for each operand. Jumps and 64-bit immediates take
-        // two words, but the latter have ten bytes.
-        let most = n / 5 + 4;
-        if self.ops.len() < 8 * most {
-            self.ops = vec![0; 8 * most];
-        }
-        // By kind of operand; the first is for instructions without one.
-        let areas = [7, 0, 1, 2, 3, 4, 6, 7].map(|i| i * most);
-        let ops = self.ops.as_mut_ptr();
-        let start = areas.map(|i| ops.wrapping_add(i).cast::<u8>());
+        self.windows.resize(WINDOWS * WINDOW, 0);
+        self.pages.clear();
+        let (room, main) = self.buf.split_at_mut(most);
         let mut e = Fold {
             raw,
-            main: &mut self.buf[n..],
+            main,
             mp: 0,
-            cur: start,
+            windows: &mut self.windows,
+            cur: std::array::from_fn(|k| k * WINDOW),
+            last: 0,
+            far,
+            room,
+            pages: &mut self.pages,
+            full: false,
             relative: [0; 8],
             base: 0,
         };
-        let mut p = 0;
+        let (mut p, mut apart) = (0, 0);
         for r in &self.runs {
             e.plain(p, r.from);
             p = r.to;
             if !r.kind.is_x86() {
+                apart = apart.max(r.apart());
                 e.in_place(r);
                 continue;
             }
@@ -774,54 +817,23 @@ impl Encoder {
             }
         }
         e.plain(p, n);
-        let n_main = e.mp;
-        let mut used = [0; 8];
-        for (k, u) in used.iter_mut().enumerate() {
-            *u = (e.cur[k] as usize - start[k] as usize) / 4;
+        let (n_main, full) = (e.mp, e.full);
+        let rest = e.cur;
+        let mut sizes: [usize; STREAMS] =
+            std::array::from_fn(|s| rest[WINDOW_OF[s]] - WINDOW_OF[s] * WINDOW);
+        for &s in &self.pages {
+            sizes[s as usize] += PAGE;
         }
-        let area = |k: usize| areas[k]..areas[k] + used[k];
-
-        // Jump units go right before the main stream. The far targets stay at
-        // the front of the words they are made from.
-        let jumps = used[JUMP] / 2;
-        let mut at = n.checked_sub(2 * jumps)?;
-        let mut fars = 0;
-        let mut last = 0u32;
-        let ops = &mut self.ops[area(JUMP)];
-        for (i, u) in self.buf[at..n].as_chunks_mut().0.iter_mut().enumerate() {
-            let (be, near) = (ops[2 * i], u32::from_be(ops[2 * i + 1]));
-            let to = u32::from_be(be);
-            let v = to.wrapping_sub(last).wrapping_add(NEAR);
-            let far = v >= FAR;
-            ops[fars] = be;
-            fars += far as usize;
-            last = if far && near == 0 { last } else { to };
-            *u = (if far { 0xFFFE | near as u16 } else { v as u16 }).to_be_bytes();
-        }
-        let mut counts = [0; STREAMS];
-        counts[JUMPS] = jumps;
-        let streams = [
-            (FARS, areas[JUMP]..areas[JUMP] + fars),
-            (CALLS, area(CALL)),
-            (ADDRS, area(ADDR)),
-            (DISPS, area(DISP32)),
-            (IMMS, area(IMMED)),
-            (WIDES, area(WIDE)),
-        ];
-        for (s, ops) in streams {
-            let from = at.checked_sub(4 * ops.len())?;
-            counts[s] = 4 * ops.len() / UNITS[s];
-            let to = self.buf[from..at].as_chunks_mut().0;
-            for (t, v) in to.iter_mut().zip(&self.ops[ops]) {
-                *t = v.to_ne_bytes();
-            }
-            at = from;
-        }
-        let out = &self.buf[at..n + n_main];
-        if out.len() > most_filtered(n) {
+        // What has left the block, and what has come of that.
+        let total = sizes.iter().sum::<usize>();
+        let gone = n - n_main;
+        if full || gone > most || gone + apart > most_apart(n) || total > gone {
             return None;
         }
+        self.gather(&sizes, most);
+        self.at = most - total..most + n_main;
 
+        let counts: [usize; STREAMS] = std::array::from_fn(|s| sizes[s] / UNITS[s]);
         for c in counts {
             varint::put(info, c as u64);
         }
@@ -834,16 +846,74 @@ impl Encoder {
             varint::put(info, r.from.abs_diff(r.base) as u64);
             p = r.from + len * UNIT;
         }
-        Some(out)
+        Some(())
     }
 }
 
+impl Encoder {
+    /// Puts the pages in order and the streams, which have these sizes, right
+    /// before `end`.
+    fn gather(&mut self, sizes: &[usize; STREAMS], end: usize) {
+        let mut next = [0u32; STREAMS];
+        for &s in &self.pages {
+            next[s as usize] += 1;
+        }
+        let mut at = 0;
+        let whole = next.map(|n| n as usize * PAGE);
+        for n in &mut next {
+            at += std::mem::replace(n, at);
+        }
+        self.places.clear();
+        for &s in &self.pages {
+            self.places.push(next[s as usize]);
+            next[s as usize] += 1;
+        }
+        // Each swap brings at least one page to its place.
+        let pages = self.buf.as_chunks_mut::<PAGE>().0;
+        for i in 0..self.places.len() {
+            while self.places[i] as usize != i {
+                let to = self.places[i] as usize;
+                let [a, b] = pages.get_disjoint_mut([i, to]).expect("two places");
+                a.swap_with_slice(b);
+                self.places.swap(i, to);
+            }
+        }
+        let (mut from, mut to) = (self.pages.len() * PAGE, end);
+        for s in (0..STREAMS).rev() {
+            let rest = sizes[s] - whole[s];
+            let window = WINDOW_OF[s] * WINDOW;
+            to -= rest;
+            self.buf[to..to + rest].copy_from_slice(&self.windows[window..window + rest]);
+            from -= whole[s];
+            to -= whole[s];
+            self.buf.copy_within(from..from + whole[s], to);
+        }
+    }
+}
+
+/// Operands leave their windows a page at a time.
+const PAGE: usize = 1 << 12;
+/// The size of a window. After a page, it has room for what [`AHEAD`] and a few
+/// more bytes of code can have: an operand of up to eight bytes for every five.
+const WINDOW: usize = 2 * PAGE;
+/// There is a window for each kind of operand. Those for `NONE` and `REST` are
+/// for no operand and for units of jumps, and the last is for far targets.
+const WINDOWS: usize = 9;
+const UNITS_WINDOW: usize = REST;
+const FARS_WINDOW: usize = 8;
+/// The window of each stream.
+const WINDOW_OF: [usize; STREAMS] = [WIDE, IMMED, DISP32, ADDR, CALL, FARS_WINDOW, UNITS_WINDOW];
+
 /// Restores filtered blocks. Keep one per thread to reuse its buffers.
+///
+/// A filtered block is decoded to the end of the output. Then the operands move
+/// out of there. What has been restored can never get ahead of the main stream,
+/// because all that it can gain is the size of the operands, and it starts that
+/// far behind.
 pub(crate) struct Decoder {
-    /// The filtered block.
-    buf: Vec<u8>,
-    /// Targets of jumps, big-endian.
-    targets: Vec<u32>,
+    /// Operands by kind, with targets in place of jumps, and then room for a
+    /// run of relocations.
+    ops: Vec<u32>,
     runs: Vec<Run>,
     /// Bytes in the block, in the filtered block and in its streams.
     raw: usize,
@@ -855,8 +925,7 @@ pub(crate) struct Decoder {
 impl Default for Decoder {
     fn default() -> Self {
         Decoder {
-            buf: Vec::new(),
-            targets: Vec::new(),
+            ops: Vec::new(),
             runs: Vec::new(),
             raw: 0,
             filtered: 0,
@@ -895,8 +964,12 @@ impl Decoder {
             let raw = [8, 4, 4, 4, 4, 0, 4][s];
             main = main.checked_sub(raw * c).ok_or(Error::Corrupt)?;
         }
+        if self.sizes[JUMPS] == 0 {
+            // That is, unless no jump has a unit.
+            main = main.checked_sub(self.sizes[FARS]).ok_or(Error::Corrupt)?;
+        }
         total += main;
-        if total > most_filtered(n) {
+        if total > n || n - main > most_operands(n) {
             return Err(Error::Corrupt);
         }
 
@@ -928,65 +1001,93 @@ impl Decoder {
                 None => from - number(from)?,
                 Some(size) => from + number(size - 1)?,
             };
-            self.runs.push(Run {
+            let run = Run {
                 from,
                 to,
                 kind,
                 base,
-            });
+            };
+            if n - main + run.apart() > most_apart(n) {
+                return Err(Error::Corrupt);
+            }
+            self.runs.push(run);
         }
 
         // As much as any block of this size needs.
-        if self.buf.len() < most_filtered(n) + SLACK {
-            self.buf = vec![0; most_filtered(n) + SLACK];
-        }
-        if self.targets.len() < n / 5 + SLACK {
-            self.targets = vec![0; n / 5 + SLACK];
+        let most = (most_apart(n) + SLACK).div_ceil(4);
+        if self.ops.len() < most {
+            self.ops = vec![0; most];
         }
         (self.raw, self.filtered) = (n, total);
         Ok(p)
     }
 
-    /// Where the filtered block has to go after [`begin`](Self::begin).
-    pub(crate) fn filtered(&mut self) -> &mut [u8] {
-        &mut self.buf[..self.filtered]
+    /// Where the filtered block has to go after [`begin`](Self::begin). `out`
+    /// must have the size that `begin` was told.
+    pub(crate) fn filtered<'a>(&self, out: &'a mut [u8]) -> &'a mut [u8] {
+        assert_eq!(out.len(), self.raw);
+        &mut out[self.raw - self.filtered..]
     }
 
-    /// Restores the block from the filtered one. `out` must have the size that
-    /// `begin` was told.
+    /// Restores the block from the filtered one, which is where
+    /// [`filtered`](Self::filtered) says.
     pub(crate) fn inverse(&mut self, out: &mut [u8]) -> Result<(), Error> {
         assert_eq!(out.len(), self.raw);
-        let src = &self.buf[..self.filtered + SLACK];
-        let ptr = |i: usize| src.as_ptr().wrapping_add(i);
-        let mut at = 0;
+        let mut at = self.raw - self.filtered;
         let streams = self.sizes.map(|s| {
             at += s;
-            [ptr(at - s), ptr(at)]
+            at - s..at
         });
-        let jumps = self.sizes[JUMPS] / UNITS[JUMPS];
-        let targets = &mut self.targets[..jumps + AHEAD + 16];
-        // SAFETY: both streams are in the buffer and SLACK bytes follow.
-        unsafe { read_jumps(&mut targets[..jumps], streams[JUMPS][0], streams[FARS])? };
-        let targets = targets.as_ptr_range();
+        let plain = streams[FARS].start - streams[0].start;
+        let (jumps, copied) = match self.sizes[JUMPS] {
+            0 => (self.sizes[FARS] / 4, plain + self.sizes[FARS]),
+            units => (units / UNITS[JUMPS], plain),
+        };
+        // Everything is a multiple of four bytes.
+        let (ops, scratch) = (self.ops).split_at_mut(plain / 4 + jumps + SLACK / 4);
+        for (o, b) in ops
+            .iter_mut()
+            .zip(out[streams[0].start..][..copied].as_chunks().0)
+        {
+            *o = u32::from_ne_bytes(*b);
+        }
+        let all = out.as_ptr_range();
+        let ptr = |i: usize| all.start.wrapping_add(i);
+        let fars = [ptr(streams[FARS].start), ptr(streams[FARS].end)];
+        // SAFETY: both streams are in the output. After them is the main stream,
+        // which is at least as long as all operands: if there is a jump, that
+        // is four bytes or more.
+        unsafe {
+            if copied == plain {
+                let targets = &mut ops[plain / 4..][..jumps];
+                read_jumps(targets, ptr(streams[JUMPS].start), fars)?
+            }
+        };
+        let ptr = |i: usize| ops.as_ptr().wrapping_add(i).cast::<u8>();
+        let cursor = |s: usize| {
+            let from = (streams[s].start - streams[0].start) / 4;
+            [ptr(from), ptr(from + streams[s].len() / 4)]
+        };
         // By kind of operand.
         let cur_end = [
             [ptr(0); 2],
-            streams[CALLS],
-            streams[DISPS],
-            streams[ADDRS],
-            streams[IMMS],
-            [
-                targets.start.cast(),
-                targets.start.wrapping_add(jumps).cast(),
-            ],
-            streams[WIDES],
-            [ptr(at), ptr(self.filtered)],
+            cursor(CALLS),
+            cursor(DISPS),
+            cursor(ADDRS),
+            cursor(IMMS),
+            [ptr(plain / 4), ptr(plain / 4 + jumps)],
+            cursor(WIDES),
+            [ptr(0); 2],
         ];
         let mut u = Unfold {
-            src,
+            window: &mut [0; AHEAD + PAST],
+            lo: 0,
+            hi: 0,
             cur: cur_end.map(|c| c[0]),
             end: cur_end.map(|c| c[1]),
+            mp: at,
             out,
+            scratch,
             relative: [0; 8],
             base: 0,
         };
@@ -1012,12 +1113,19 @@ impl Decoder {
             }?;
         }
         u.plain(p, self.raw)?;
-        if u.cur != u.end {
+        u.cur[REST] = u.end[REST];
+        if u.cur != u.end || u.lo != u.hi || u.mp != u.out.len() {
             return Err(Error::Corrupt);
         }
         Ok(())
     }
 }
+
+/// Bytes after those that the decoder parses ahead in its window of the main
+/// stream. What has been restored can end right where the next main byte is, and
+/// copies write a few bytes more. So main bytes are read from the output only
+/// when this far ahead.
+const PAST: usize = 128;
 
 /// Turns jump units into big-endian targets.
 ///
@@ -1071,20 +1179,28 @@ fn split(raw: &[u8], out: &mut [u8]) {
     }
 }
 
-/// Undoes [`split`].
-fn unsplit(src: &[u8], out: &mut [u8]) {
-    let n = src.len() / 24 * 8;
-    let (places, rest) = src.split_at(n);
-    let (types, addends) = rest.split_at(n);
-    let columns = (places.as_chunks().0.iter())
-        .zip(types.as_chunks::<8>().0)
-        .zip(addends.as_chunks::<8>().0);
+/// Undoes [`split`] in place. `scratch` must have room for [`APART`] bytes of
+/// each record.
+fn unsplit(out: &mut [u8], scratch: &mut [u32]) {
+    let n = out.len() / 24;
+    let scratch = &mut scratch[..n * APART / 4];
+    for (s, b) in scratch.iter_mut().zip(out.as_chunks().0) {
+        *s = u32::from_le_bytes(*b);
+    }
+    let (places, types) = scratch.split_at(2 * n);
+    let columns = (places.as_chunks::<2>().0.iter()).zip(types.as_chunks::<2>().0);
+    let bytes = |w: &[u32; 2]| (w[0] as u64 | (w[1] as u64) << 32).to_le_bytes();
     let mut last = 0u64;
-    for (r, ((p, t), a)) in out.as_chunks_mut::<24>().0.iter_mut().zip(columns) {
-        last = last.wrapping_add(u64::from_le_bytes(*p));
-        r[..8].copy_from_slice(&last.to_le_bytes());
-        r[8..16].copy_from_slice(t);
-        r[16..].copy_from_slice(a);
+    for (i, (place, typ)) in columns.enumerate() {
+        // Record `i` ends before the next addend, and those are all that is
+        // still read from here.
+        let at = n * APART + 8 * i;
+        let addend: [u8; 8] = out[at..at + 8].try_into().unwrap();
+        last = last.wrapping_add(u64::from_le_bytes(bytes(place)));
+        let record = &mut out[24 * i..24 * i + 24];
+        record[..8].copy_from_slice(&last.to_le_bytes());
+        record[8..16].copy_from_slice(&bytes(typ));
+        record[16..].copy_from_slice(&addend);
     }
 }
 
@@ -1172,8 +1288,18 @@ struct Fold<'a> {
     raw: &'a [u8],
     main: &'a mut [u8],
     mp: usize,
-    /// Where the next operand of each kind goes.
-    cur: [*mut u8; 8],
+    windows: &'a mut [u8],
+    /// Where in those the next operand of each kind goes.
+    cur: [usize; WINDOWS],
+    /// The jump that the next one counts from.
+    last: u32,
+    /// Whether all jumps are stored as far ones, and then without units.
+    far: bool,
+    /// Room for pages, and the stream of each.
+    room: &'a mut [u8],
+    pages: &'a mut Vec<u8>,
+    /// Whether that was not enough.
+    full: bool,
     /// See [`Kind::relative`].
     relative: [usize; 8],
     base: usize,
@@ -1212,21 +1338,72 @@ impl Fold<'_> {
     }
 
     /// # Safety
-    /// There must have been five bytes of code for each operand so far.
+    /// [`flush`](Self::flush) must have been called since no more than [`AHEAD`]
+    /// and 64 bytes of code, and there must have been five of them for each
+    /// operand.
     #[inline(always)]
     unsafe fn put(&mut self, kind: usize, v: u64) {
-        // SAFETY: there is room for that many, and for a word more.
-        unsafe {
-            store(self.cur[kind], v);
-            self.cur[kind] = self.cur[kind].add(KEPT[kind]);
+        debug_assert!(self.cur[kind] + 8 <= (kind + 1) * WINDOW);
+        // SAFETY: less than a page was in each window after the flush, and since
+        // then came less than another.
+        unsafe { store(self.windows.as_mut_ptr().add(self.cur[kind]), v) };
+        self.cur[kind] += KEPT[kind];
+    }
+
+    /// Turns jumps into units and far targets, and takes full pages out of the
+    /// windows.
+    fn flush(&mut self) {
+        let (jumps, rest) = self.windows.split_at_mut(UNITS_WINDOW * WINDOW);
+        let jumps = &jumps[JUMP * WINDOW..self.cur[JUMP]];
+        self.cur[JUMP] = JUMP * WINDOW;
+        for j in jumps.as_chunks::<8>().0 {
+            let j = u64::from_be_bytes(*j);
+            let (to, near) = ((j >> 32) as u32, j as u16);
+            if self.far {
+                let fars = self.cur[FARS_WINDOW] - UNITS_WINDOW * WINDOW;
+                rest[fars..fars + 4].copy_from_slice(&to.to_be_bytes());
+                self.cur[FARS_WINDOW] += 4;
+                continue;
+            }
+            let v = to.wrapping_sub(self.last).wrapping_add(NEAR);
+            let far = v >= FAR;
+            let [units, fars] =
+                [UNITS_WINDOW, FARS_WINDOW].map(|w| self.cur[w] - UNITS_WINDOW * WINDOW);
+            let unit = if far { 0xFFFE | near } else { v as u16 };
+            rest[units..units + 2].copy_from_slice(&unit.to_be_bytes());
+            rest[fars..fars + 4].copy_from_slice(&to.to_be_bytes());
+            self.cur[UNITS_WINDOW] += 2;
+            self.cur[FARS_WINDOW] += 4 * far as usize;
+            self.last = if far && near == 0 { self.last } else { to };
+        }
+        for (s, w) in WINDOW_OF.into_iter().enumerate() {
+            let start = w * WINDOW;
+            if self.cur[w] - start < PAGE {
+                continue;
+            }
+            let at = self.pages.len() * PAGE;
+            match self.room.get_mut(at..at + PAGE) {
+                Some(page) => {
+                    page.copy_from_slice(&self.windows[start..start + PAGE]);
+                    self.pages.push(s as u8);
+                }
+                None => self.full = true,
+            }
+            self.windows.copy_within(start + PAGE..self.cur[w], start);
+            self.cur[w] -= PAGE;
         }
     }
 
     fn run<const LONG: bool>(&mut self, from: usize, to: usize) {
         let mut p = from;
         while to - p >= TAIL {
-            // SAFETY: 32 bytes are left in the run.
-            p += unsafe { self.one::<LONG>(p) };
+            let end = (p + AHEAD).min(to - TAIL + 1);
+            while p < end {
+                // SAFETY: 32 bytes are left in the run, and this is less than
+                // `AHEAD` after a flush.
+                p += unsafe { self.one::<LONG>(p) };
+            }
+            self.flush();
         }
         self.plain(p, to);
     }
@@ -1234,7 +1411,7 @@ impl Fold<'_> {
     /// Takes the operands out of the instruction at `p` and returns its length.
     ///
     /// # Safety
-    /// 32 bytes must be left.
+    /// 32 bytes must be left, and [`put`](Self::put) must be allowed.
     #[inline(always)]
     unsafe fn one<const LONG: bool>(&mut self, p: usize) -> usize {
         // SAFETY: 32 bytes are left in the run and the main stream is no
@@ -1264,45 +1441,83 @@ impl Fold<'_> {
 
 /// Where the decoder has got to.
 struct Unfold<'a> {
-    /// The filtered block.
-    src: &'a [u8],
-    /// The next unit of each kind in it, and the end of its stream.
+    /// The next main bytes are here from `lo` to `hi`, and the others in `out`
+    /// from `mp` on. `lo` is past `hi` if more were used than there are.
+    window: &'a mut [u8; AHEAD + PAST],
+    lo: usize,
+    hi: usize,
+    mp: usize,
+    /// The next unit of each kind, and the end of its stream. For main bytes
+    /// that is in the window, and there is no end.
     cur: [*const u8; 8],
     end: [*const u8; 8],
     out: &'a mut [u8],
+    scratch: &'a mut [u32],
     /// See [`Kind::relative`].
     relative: [usize; 8],
     base: usize,
 }
 
-impl<'a> Unfold<'a> {
-    /// The next `n` bytes of the main stream.
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        self.check()?;
-        let ip = self.cur[REST];
-        if n > self.end[REST] as usize - ip as usize {
-            return Err(Error::Corrupt);
-        }
-        self.cur[REST] = ip.wrapping_add(n);
-        let at = ip as usize - self.src.as_ptr() as usize;
-        Ok(&self.src[at..at + n])
-    }
-
+impl Unfold<'_> {
     /// Copies bytes as they are.
     fn plain(&mut self, from: usize, to: usize) -> Result<(), Error> {
-        let src = self.take(to - from)?;
-        self.out[from..to].copy_from_slice(src);
+        self.check()?;
+        let k = (to - from).min(self.hi - self.lo);
+        self.out[from..from + k].copy_from_slice(&self.window[self.lo..self.lo + k]);
+        self.lo += k;
+        let n = to - from - k;
+        if n > self.out.len() - self.mp {
+            return Err(Error::Corrupt);
+        }
+        self.out.copy_within(self.mp..self.mp + n, from + k);
+        self.mp += n;
         Ok(())
+    }
+
+    /// Returns where the next `n` main bytes are, with [`PAST`] more. If there
+    /// are not as many, the others can be anything. They last until the block is
+    /// restored up to `5 * n + PAST` bytes from `op`.
+    #[inline(always)]
+    fn look_ahead(&mut self, n: usize, op: usize) -> Result<*const u8, Error> {
+        self.check()?;
+        let have = self.hi - self.lo;
+        // Most of the time they can stay where they are. What is in the window
+        // is still there, too: nothing was written this far ahead.
+        let at = self.mp - have;
+        if at > op + 5 * n + 2 * PAST && self.out.len() - at >= n + PAST {
+            (self.lo, self.hi, self.mp) = (0, 0, at);
+            self.cur[REST] = self.out[at..].as_ptr();
+            return Ok(self.cur[REST]);
+        }
+        self.window.copy_within(self.lo..self.hi, 0);
+        let more = (n + PAST).saturating_sub(have);
+        let more = more.min(self.out.len() - self.mp);
+        let from = &self.out[self.mp..self.mp + more];
+        self.window[have..have + more].copy_from_slice(from);
+        self.mp += more;
+        (self.lo, self.hi) = (0, have + more);
+        self.cur[REST] = self.window.as_ptr();
+        Ok(self.cur[REST])
+    }
+
+    /// Goes past `n` of the bytes that `look_ahead` found, which is no more than
+    /// it was asked for and `PAST`.
+    #[inline(always)]
+    fn skip(&mut self, n: usize) {
+        if self.hi == 0 {
+            self.mp += n;
+        } else {
+            self.lo = n;
+        }
     }
 
     /// Restores a run that stayed in one piece.
     fn in_place(&mut self, r: &Run) -> Result<(), Error> {
         let first = r.base.clamp(r.from, r.to);
-        let src = self.take(r.to - r.from)?;
-        self.out[r.from..r.to].copy_from_slice(src);
+        self.plain(r.from, r.to)?;
         let out = &mut self.out[first..r.to];
         match r.kind {
-            Kind::Relocations => unsplit(&src[first - r.from..], out),
+            Kind::Relocations => unsplit(out, self.scratch),
             Kind::Pairs => pairs(out, true),
             Kind::Unwind => unwind(out, true),
             _ => arm64(out, first - r.base, true),
@@ -1313,7 +1528,9 @@ impl<'a> Unfold<'a> {
     /// Makes sure that no stream has been read past its end.
     #[inline(always)]
     fn check(&self) -> Result<(), Error> {
-        if self.cur.iter().zip(&self.end).any(|(c, e)| c > e) {
+        let past = |k: usize| self.cur[k] > self.end[k];
+        let over = self.lo > self.hi || self.mp > self.out.len();
+        if over || (0..REST).any(past) {
             return Err(Error::Corrupt);
         }
         Ok(())
@@ -1322,9 +1539,16 @@ impl<'a> Unfold<'a> {
     fn run<const LONG: bool>(&mut self, from: usize, to: usize) -> Result<(), Error> {
         let mut op = from;
         while to - op >= TAIL {
-            self.check()?;
-            // SAFETY: as checked, and 32 bytes are left in the run.
-            op += unsafe { self.one::<LONG>(op) };
+            let base = self.look_ahead(AHEAD, op)?;
+            let mut ip = 0;
+            while ip < AHEAD && to - op >= TAIL {
+                self.check()?;
+                // SAFETY: as checked, and 32 bytes are left in the run. The
+                // window has more bytes than an instruction after this place.
+                op += unsafe { self.one::<LONG>(op) };
+                ip = self.cur[REST] as usize - base as usize;
+            }
+            self.skip(ip);
         }
         self.plain(op, to)
     }
@@ -1332,8 +1556,8 @@ impl<'a> Unfold<'a> {
     /// Restores the instruction at `op` and returns its length.
     ///
     /// # Safety
-    /// 32 bytes must be left at `op`, and no cursor may be more than SLACK - 16
-    /// bytes past its end.
+    /// 32 bytes must be left at `op` and in the window, and no other cursor may be
+    /// more than SLACK - 16 bytes past its end.
     #[inline(always)]
     unsafe fn one<const LONG: bool>(&mut self, op: usize) -> usize {
         // SAFETY: as the caller promises.
@@ -1807,9 +2031,8 @@ mod x86 {
             if n == 0 {
                 break;
             }
-            u.check()?;
-            let base = u.cur[REST];
-            // SAFETY: the main stream is not over and SLACK bytes follow it.
+            let base = u.look_ahead(n, op)?;
+            // SAFETY: `PAST` bytes follow the `n`.
             unsafe { parse::<LONG, false>(base, n, &mut steps) };
             let mut ip = 0;
             loop {
@@ -1822,7 +2045,7 @@ mod x86 {
                     if ip >= n {
                         break;
                     }
-                    // SAFETY: as below.
+                    // SAFETY: as below. `ip` is in the window.
                     unsafe {
                         u.cur[REST] = base.add(ip);
                         op += u.one::<LONG>(op);
@@ -1850,8 +2073,7 @@ mod x86 {
                 }
                 ip += main as usize;
             }
-            // SAFETY: as the steps ended there.
-            u.cur[REST] = unsafe { base.add(ip) };
+            u.skip(ip);
         }
         u.run::<LONG>(op, to)
     }
@@ -1897,6 +2119,7 @@ mod x86 {
                     e.mp += main;
                 }
             }
+            e.flush();
         }
         e.run::<LONG>(p, to);
     }
@@ -1924,10 +2147,16 @@ mod tests {
         /// Filters `raw` with code in `runs`. Returns the side information and
         /// the filtered block.
         fn filter(&mut self, raw: &[u8], runs: &[Run]) -> Option<(Vec<u8>, Vec<u8>)> {
+            self.filter_as(raw, runs, false)
+        }
+
+        /// The same with all jumps stored as far ones if `far` says so.
+        fn filter_as(&mut self, raw: &[u8], runs: &[Run], far: bool) -> Option<(Vec<u8>, Vec<u8>)> {
             let [a, b] = self.e.each_mut().map(|e| {
                 e.runs = runs.to_vec();
                 let mut info = Vec::new();
-                let x = e.apply(raw, &mut info)?.to_vec();
+                e.apply(raw, &mut info, far)?;
+                let x = e.buf[e.at.clone()].to_vec();
                 Some((info, x))
             });
             assert!(a == b, "fast and plain encoders differ");
@@ -1937,12 +2166,13 @@ mod tests {
         fn restore(&mut self, info: &[u8], x: &[u8], n: usize) -> Option<Vec<u8>> {
             let [a, b] = self.d.each_mut().map(|d| {
                 d.begin(info, n).ok()?;
-                let to = d.filtered();
+                // What was there does not matter.
+                let mut out = vec![0xA5; n];
+                let to = d.filtered(&mut out);
                 // Bytes past the end must not matter.
                 let k = x.len().min(to.len());
                 to[..k].copy_from_slice(&x[..k]);
                 to[k..].fill(0);
-                let mut out = vec![0; n];
                 d.inverse(&mut out).ok()?;
                 Some(out)
             });
@@ -1951,13 +2181,16 @@ mod tests {
         }
 
         fn round_trip(&mut self, raw: &[u8], runs: &[Run]) {
-            let Some((info, x)) = self.filter(raw, runs) else {
-                return;
-            };
-            assert_eq!(self.d[0].begin(&info, raw.len()), Ok(info.len()));
-            assert_eq!(self.d[0].filtered().len(), x.len());
-            let out = self.restore(&info, &x, raw.len());
-            assert!(out.as_deref() == Some(raw), "{} bytes", raw.len());
+            for far in [false, true] {
+                let Some((info, x)) = self.filter_as(raw, runs, far) else {
+                    continue;
+                };
+                assert_eq!(self.d[0].begin(&info, raw.len()), Ok(info.len()));
+                let mut out = vec![0; raw.len()];
+                assert_eq!(self.d[0].filtered(&mut out).len(), x.len());
+                let out = self.restore(&info, &x, raw.len());
+                assert!(out.as_deref() == Some(raw), "{} bytes", raw.len());
+            }
         }
     }
 
@@ -2407,7 +2640,8 @@ mod tests {
                 0 => sample(&mut r, n, kind),
                 k => bytes(&mut r, n, k == 1),
             };
-            let Some((mut info, mut x)) = both.filter(&raw, &whole(n, kind)) else {
+            let far = r.below(4) == 0;
+            let Some((mut info, mut x)) = both.filter_as(&raw, &whole(n, kind), far) else {
                 continue;
             };
             for _ in 0..r.below(4) {
@@ -2438,15 +2672,32 @@ mod tests {
         assert!((300..2700).contains(&fine), "{fine}");
         // One stream as long as it may be, and the same byte all over.
         let n = 16 * UNIT;
-        for (s, per) in [10, 5, 5, 5, 5, 40, 5].into_iter().enumerate() {
+        for (s, units) in (0..STREAMS).map(|s| (s, true)).chain([(FARS, false)]) {
             for kind in CODE {
-                let mut info = vec![0; s];
-                varint::put(&mut info, (n / per) as u64);
-                info.resize(info.len() + STREAMS - 1 - s, 0);
+                let mut counts = [0; STREAMS];
+                counts[s] = n / [16, 8, 8, 8, 8, 16, 8][s];
+                if !units {
+                    counts[s] = n / 8;
+                } else if s == FARS {
+                    // These take room that only jumps can leave.
+                    counts[JUMPS] = n / 8;
+                }
+                let mut info = Vec::new();
+                for c in counts {
+                    varint::put(&mut info, c as u64);
+                }
                 info.extend_from_slice(&[1, 0]);
                 varint::put(&mut info, 16 << 3 | kind as u64);
                 info.push(0);
                 assert_eq!(both.d[0].begin(&info, n), Ok(info.len()));
+                // One more is too many.
+                let mut more = Vec::new();
+                counts[s] += 1;
+                for c in counts {
+                    varint::put(&mut more, c as u64);
+                }
+                more.extend_from_slice(&info[info.len() - 5..]);
+                assert_eq!(both.d[0].begin(&more, n), Err(Error::Corrupt));
                 for byte in [0, 0x48, 0x81, 0xE8, 0xE9, 0xFF] {
                     both.restore(&info, &vec![byte; 2 * n], n);
                 }
@@ -2622,11 +2873,13 @@ mod tests {
             let mut info = Vec::with_capacity(1000);
             let x = e.forward(&raw, &mut info).unwrap();
             d.begin(&info, n).unwrap();
-            d.filtered().copy_from_slice(x);
-            d.inverse(&mut vec![0; n]).unwrap();
+            let mut out = vec![0; n];
+            d.filtered(&mut out).copy_from_slice(x);
+            d.inverse(&mut out).unwrap();
+            assert!(out == raw);
             let now = (
-                [e.buf.as_ptr(), d.buf.as_ptr()],
-                [e.ops.as_ptr(), d.targets.as_ptr()],
+                [e.buf.as_ptr(), e.windows.as_ptr(), e.pages.as_ptr()],
+                [e.places.as_ptr(), d.ops.as_ptr()],
                 [e.runs.as_ptr(), d.runs.as_ptr()],
             );
             assert_eq!(*seen.get_or_insert(now), now);

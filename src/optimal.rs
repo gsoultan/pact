@@ -4,14 +4,33 @@
 //! position and what each symbol costs, the cheapest way to write the text up
 //! to each position follows from the cheapest ways to earlier ones. Costs
 //! come from the parse before, so each pass over a chunk improves on the last.
+//!
+//! Which offsets are recent depends on the way taken, so the cheapest way to a
+//! position is not always the start of the cheapest way on. The cheapest that
+//! leaves another offset in front is kept as well, and goes on with literals and
+//! recent offsets only.
 
 use crate::lz::*;
 use crate::lzenc::Sink;
 use crate::parse::Bytes;
 use crate::suffix::{Finder, MAX_LEN, Match};
 
-/// Matches from this length on are taken without weighing alternatives.
+/// Positions searched for matches of every length. Before those, only the
+/// last place with the same few bytes is known.
+const WINDOW: usize = (6 << 20) >> (2 * SMALLER);
+/// Inside matches from this length on only the recent offsets are tried.
 const NICE: usize = 256;
+/// A longer match than [`MAX_LEN`] can also end that many bytes early, less
+/// one: with at least [`NICE`] bytes, and with fewer.
+const LAST: usize = 64;
+const FEW: usize = 8;
+/// What another match may cost at most to be tried inside a long one, over
+/// what that costs in full.
+const NEW_START: u32 = 30 << 8;
+/// How much dearer the second way to a position may be than the first.
+const APART: u32 = 12 << 8;
+/// How often a chunk is parsed.
+const PASSES: u32 = 2;
 /// How many positions with the same [`MAX_LEN`] bytes are compared to find
 /// the longest match.
 const OLDER: usize = 4;
@@ -21,13 +40,10 @@ const MOST: usize = MAX_LEN as usize + 1;
 const LENS: usize = MAX_LEN as usize + 1;
 const STEP: usize = 8;
 
-/// Prices that come from a parse with many short matches make those cheap and
-/// the literals they stand for dear, so the next parse has many too. In text
-/// with random parts, such as hashes in JSON, that costs 5%. So every few
-/// chunks a parse that starts from much dearer offsets is tried as well, and
-/// the winner's start is used until the next trial.
-const TRIAL: usize = 8;
-/// How much dearer, in 1/256 of a bit.
+/// How much dearer new offsets are in the first pass over a chunk, in 1/256 of a
+/// bit. Prices that come from a parse with many short matches make those cheap
+/// and the literals they stand for dear, so the next parse has many too. In text
+/// with random parts, such as hashes in JSON, that costs 5%.
 const WARY: u32 = 8 << 8;
 /// What new offsets always cost extra: where a match saves next to nothing,
 /// literals are faster to decode.
@@ -51,9 +67,6 @@ pub(crate) struct Optimal {
     seqs: Vec<Seq>,
     counts: Counts,
     prices: Prices,
-    /// The other prices and parse while two are compared.
-    start: Prices,
-    other: Vec<Seq>,
 }
 
 /// What to parse: `from..to` of `s`, after `reps`.
@@ -64,36 +77,68 @@ struct Part<'a> {
     reps: [u32; 3],
 }
 
-/// The cheapest way found to each position of the chunk.
+/// The ways found to each position of the chunk.
 #[derive(Default)]
 struct Path {
-    cost: Vec<u32>,
-    /// The match that ends there. A literal has length 1; length 0 means
-    /// that the length is in `long`.
-    last: Vec<Match>,
-    long: Vec<u32>,
-    state: Vec<State>,
+    /// The cheapest match that ends at each, and the cheapest that has another
+    /// offset. The lowest bit of a cost says which way to its start the match
+    /// goes on from. A match of length 0 stands for an item of `longs`.
+    cost: [Vec<u32>; 2],
+    last: [Vec<Match>; 2],
+    /// Matches longer than [`MAX_LEN`].
+    longs: Vec<Long>,
+    /// How the two ways to each position end, two bits for each: 0 and 1 with
+    /// that match, and 2 and 3 with a literal after the first or second way to
+    /// the position before. The first way is the cheapest, and the second the
+    /// cheapest that leaves another offset in front: what comes next may make
+    /// up for its cost.
+    ends: Vec<u8>,
+    /// The recent offsets of both ways to the last positions.
+    reps: Vec<[[u32; 3]; 2]>,
 }
 
-/// What the text before a position means for what comes next.
-#[derive(Clone, Copy, Default)]
-#[repr(align(16))]
-struct State {
-    /// The recent offsets.
+/// No match in `Path::last` starts further back.
+const RING: usize = 64;
+const _: () = assert!(MAX_LEN as usize <= RING);
+
+/// A long match: where it starts, its offset and the recent ones after it.
+#[derive(Clone, Copy)]
+struct Long {
+    start: u32,
+    off: u32,
     reps: [u32; 3],
+}
+
+/// The end of one way to a position.
+#[derive(Clone, Copy, Default)]
+struct Tip {
+    cost: u32,
     /// Literals since the last match.
     run: u32,
+    /// The length of the match it ends with, or 1.
+    len: u32,
+    /// See `Path::ends`.
+    end: u8,
+    reps: [u32; 3],
 }
+
+/// No way at all.
+const NONE: u32 = u32::MAX;
+/// Most matches in `Path::longs`. Others are cut to [`MAX_LEN`].
+const MOST_LONGS: usize = 1 << 16;
 
 struct Counts {
     lits: [u32; 256],
     deltas: [u32; 256],
     cmds: [u32; 256],
     lens: [u32; 256],
+    /// Length bytes of matches; `lens` has those of literals.
+    match_lens: [u32; 256],
     offs: [u32; 256],
+    high_offs: [u32; 256],
 }
 
-/// What things cost, in 1/256 of a bit.
+/// What things cost, in 1/256 of a bit. All are even.
 #[derive(Clone)]
 struct Prices {
     lits: [u32; 256],
@@ -102,8 +147,11 @@ struct Prices {
     seqs: [[[u32; LENS + STEP]; 4]; 4],
     cmds: [u32; 256],
     lens: [u32; 256],
+    match_lens: [u32; 256],
     /// By offset symbol, with its extra bits.
     offs: [u32; 256],
+    /// Whether offset symbols hold the high bits.
+    high: bool,
     delta: bool,
     steps: [i32; 512],
 }
@@ -115,7 +163,9 @@ impl Default for Counts {
             deltas: [0; 256],
             cmds: [0; 256],
             lens: [0; 256],
+            match_lens: [0; 256],
             offs: [0; 256],
+            high_offs: [0; 256],
         }
     }
 }
@@ -126,7 +176,9 @@ impl Default for Prices {
             seqs: [[[0; LENS + STEP]; 4]; 4],
             cmds: [0; 256],
             lens: [0; 256],
+            match_lens: [0; 256],
             offs: [0; 256],
+            high: false,
             delta: false,
             steps: [0; 512],
         }
@@ -167,7 +219,8 @@ fn price(counts: &[u32; 256], out: &mut [u32; 256]) {
     let all = log2(2 * total + 1);
     for (p, &c) in out.iter_mut().zip(counts) {
         // One bit is the least a symbol takes.
-        *p = (all - log2(2 * c + (c == 0) as u32)).clamp(256, 12 << 8);
+        // The lowest bit is free for the parser.
+        *p = (all - log2(2 * c + (c == 0) as u32)).clamp(256, 12 << 8) & !1;
     }
 }
 
@@ -196,9 +249,12 @@ fn length_byte(v: u32) -> (u8, u32) {
 }
 
 impl Prices {
-    fn length(&self, v: u32) -> u32 {
-        let (b, extra) = length_byte(v);
-        self.lens[b as usize] + extra
+    fn offset(&self, off: u32) -> u32 {
+        let sym = match self.high {
+            true => split_offset_high(off).0,
+            false => split_offset(off).0,
+        };
+        self.offs[sym as usize]
     }
 
     /// The match part of a sequence, for any length.
@@ -207,7 +263,8 @@ impl Prices {
         let more = MIN_MATCH as u32 + ML_MORE;
         self.cmds[command(run as u32, ml, kind as u32) as usize]
             + if ml >= more {
-                self.length(ml - more)
+                let (b, extra) = length_byte(ml - more);
+                self.match_lens[b as usize] + extra
             } else {
                 0
             }
@@ -217,7 +274,8 @@ impl Prices {
         if n < LL_MORE {
             0
         } else {
-            self.length(n - LL_MORE)
+            let (b, extra) = length_byte(n - LL_MORE);
+            self.lens[b as usize] + extra
         }
     }
 
@@ -233,9 +291,8 @@ impl Prices {
         }
     }
 
-    /// Sets the prices to what `c` implies, and returns what all of `c` costs
-    /// at those.
-    fn update(&mut self, c: &Counts) -> u64 {
+    /// Sets the prices to what `c` implies.
+    fn update(&mut self, c: &Counts) {
         let bits = |c: &[u32; 256], p: &[u32; 256]| -> u64 {
             c.iter().zip(p).map(|(&c, &p)| c as u64 * p as u64).sum()
         };
@@ -248,7 +305,13 @@ impl Prices {
         }
         price(&c.cmds, &mut self.cmds);
         price(&c.lens, &mut self.lens);
+        price(&c.match_lens, &mut self.match_lens);
         price(&c.offs, &mut self.offs);
+        price(&c.high_offs, &mut deltas);
+        self.high = bits(&c.high_offs, &deltas) < bits(&c.offs, &self.offs);
+        if self.high {
+            self.offs = deltas;
+        }
         for (s, p) in self.offs.iter_mut().enumerate() {
             *p += (OFFSETS[s] >> 32) as u32 * 256;
         }
@@ -262,28 +325,56 @@ impl Prices {
                 }
             }
         }
-        let lits = if self.delta { &c.deltas } else { &c.lits };
-        bits(lits, &self.lits)
-            + bits(&c.cmds, &self.cmds)
-            + bits(&c.lens, &self.lens)
-            + bits(&c.offs, &self.offs)
     }
 }
 
+/// Keeps the cheapest two of a new match and the ones there so far, unless
+/// those have the same offset.
+#[inline(always)]
+fn keep(c: [&mut u32; 2], m: [&mut u32; 2], new: u32, this: u32) {
+    let first = new < *c[0];
+    let (low, low_m) = if first { (new, this) } else { (*c[0], *m[0]) };
+    let (high, high_m) = if first { (*c[0], *m[0]) } else { (new, this) };
+    let second = (high < *c[1]) & ((high_m ^ low_m) & OFF != 0);
+    (*c[0], *m[0]) = (low, low_m);
+    *c[1] = if second { high } else { *c[1] };
+    *m[1] = if second { high_m } else { *m[1] };
+}
+
+/// The bits of a match that hold its offset.
+const OFF: u32 = Match::new(1, 0).0 - 1;
+
 impl Path {
-    /// Offers a match of `len` bytes that ends at `to`.
+    /// Offers a match at `i` that is longer than [`MAX_LEN`] cut to each of
+    /// its last `tail` lengths, and returns how far the parser may skip: all
+    /// that ends before those.
     #[inline(always)]
-    fn offer(&mut self, to: usize, cost: u32, len: usize, off: u32) {
-        if cost < self.cost[to] {
-            self.cost[to] = cost;
-            self.long[to] = len as u32;
-            let len = if len <= MAX_LEN as usize {
-                len as u32
-            } else {
-                0
-            };
-            self.last[to] = Match::new(len, off);
+    fn offer_long(
+        &mut self,
+        i: usize,
+        len: usize,
+        off: u32,
+        reps: [u32; 3],
+        cost: impl Fn(usize) -> u32,
+    ) -> usize {
+        if self.longs.len() == MOST_LONGS {
+            return 0;
         }
+        let m = Match::new(0, self.longs.len() as u32);
+        self.longs.push(Long {
+            start: i as u32,
+            off,
+            reps: use_offset(reps, off).0,
+        });
+        let long = len >= NICE;
+        let tail = if long { LAST } else { FEW };
+        let ([c0, c1], [m0, m1]) = (&mut self.cost, &mut self.last);
+        for l in (len - tail + 1).max(LENS)..=len {
+            let at = i + l;
+            let (c, old) = ([&mut c0[at], &mut c1[at]], [&mut m0[at].0, &mut m1[at].0]);
+            keep(c, old, cost(l), m.0);
+        }
+        if long { len - tail + 1 } else { 0 }
     }
 
     /// Offers what `at` gives for each length from `a` to `b`: the cost of a
@@ -295,24 +386,70 @@ impl Path {
     unsafe fn offer_all(&mut self, i: usize, a: usize, b: usize, at: impl Lengths) {
         let mut l = a;
         while l <= b {
-            debug_assert!(i + l + STEP <= self.cost.len());
+            debug_assert!(i + l + STEP <= self.cost[0].len());
             let (c, m) = at.eight(l);
-            // SAFETY: as the caller promises. `last` is as long as `cost`,
-            // and a `Match` is a u32.
-            let (cost, last) = unsafe {
+            let [c0, c1] = &mut self.cost;
+            let [m0, m1] = &mut self.last;
+            let of = |v: *mut u32| v.wrapping_add(i + l).cast::<[u32; STEP]>();
+            // SAFETY: as the caller promises. All four are equally long, and
+            // a `Match` is a u32.
+            let (c0, c1, m0, m1) = unsafe {
                 (
-                    &mut *self.cost.as_mut_ptr().add(i + l).cast::<[u32; STEP]>(),
-                    &mut *self.last.as_mut_ptr().add(i + l).cast::<[u32; STEP]>(),
+                    &mut *of(c0.as_mut_ptr()),
+                    &mut *of(c1.as_mut_ptr()),
+                    &mut *of(m0.as_mut_ptr().cast()),
+                    &mut *of(m1.as_mut_ptr().cast()),
                 )
             };
             let left = (b - l) as u32;
             for k in 0..STEP {
-                let better = (c[k] < cost[k]) & (k as u32 <= left);
-                cost[k] = if better { c[k] } else { cost[k] };
-                last[k] = if better { m[k] } else { last[k] };
+                let new = if k as u32 <= left { c[k] } else { NONE };
+                keep(
+                    [&mut c0[k], &mut c1[k]],
+                    [&mut m0[k], &mut m1[k]],
+                    new,
+                    m[k],
+                );
             }
             l += STEP;
         }
+    }
+
+    /// Match `k` of those that end at `i`, as its length and offset.
+    #[inline(always)]
+    fn ending(&self, i: usize, k: usize) -> [u32; 2] {
+        let m = self.last[k][i];
+        match m.len() {
+            0 => {
+                let long = &self.longs[m.off() as usize];
+                [i as u32 - long.start, long.off]
+            }
+            len => [len, m.off()],
+        }
+    }
+
+    /// The way that ends with that match.
+    #[inline(always)]
+    fn arrive(&self, i: usize, k: usize) -> Tip {
+        let cost = self.cost[k][i];
+        let mut tip = Tip {
+            cost,
+            ..Tip::default()
+        };
+        if cost == NONE {
+            return tip;
+        }
+        tip.cost &= !1;
+        tip.end = k as u8;
+        let m = self.last[k][i];
+        (tip.len, tip.reps) = match m.len() {
+            0 => (MAX_LEN + 1, self.longs[m.off() as usize].reps),
+            len => {
+                let before = self.reps[(i - len as usize) % RING][cost as usize & 1];
+                (len, use_offset(before, m.off()).0)
+            }
+        };
+        tip
     }
 }
 
@@ -387,21 +524,22 @@ impl Optimal {
     #[inline(always)]
     pub(crate) fn run(&mut self, out: &mut Sink) {
         let s = out.src;
-        self.finder.start(s, MIN_MATCH as u32);
+        self.finder.start(s, MIN_MATCH as u32, WINDOW);
         let longest = s.len().min(CHUNK);
-        let most = longest * 8 + MOST;
+        let most = longest * 5 + MOST;
         if self.ends.len() < longest {
             self.matches.resize(most, Match::default());
             self.ends.resize(longest, 0);
             let nodes = longest + LENS + 2 * STEP;
-            self.path.cost.resize(nodes, 0);
-            self.path.last.resize(nodes, Match::default());
-            self.path.long.resize(nodes, 0);
-            self.path.state.resize(nodes, State::default());
+            for k in 0..2 {
+                self.path.cost[k].resize(nodes, 0);
+                self.path.last[k].resize(nodes, Match::default());
+            }
+            self.path.longs.reserve(MOST_LONGS);
+            self.path.ends.resize(longest + 1, 0);
+            self.path.reps.resize(RING, [[0; 3]; 2]);
         }
         let mut from = 0;
-        let mut chunk = 0;
-        let mut wary = false;
         while from < s.len() {
             let mut to = (from + CHUNK).min(s.len());
             let mut n = 0;
@@ -412,10 +550,11 @@ impl Optimal {
                 }
                 // SAFETY: `p` is in the block; there is room for the most
                 // matches one position can have.
-                let more = unsafe { self.finder.visit(&mut self.matches[n..]) };
-                let longest = self.matches[n];
-                let alike = more > 0 && longest.len() == MAX_LEN;
-                self.finder.alike[p] = if alike { longest.off() } else { 0 };
+                let more = unsafe {
+                    self.finder
+                        .matches(s, &mut self.matches[n..], MIN_MATCH as u32)
+                };
+                self.finder.note(&self.matches[n..n + more]);
                 n += more;
                 self.ends[p - from] = n as u32;
             }
@@ -430,23 +569,7 @@ impl Optimal {
                 to,
                 reps: out.reps(),
             };
-            let passes = 1 + (from == 0) as u32;
-            if chunk % TRIAL == 0 {
-                self.start.clone_from(&self.prices);
-                let bold = self.passes(&part, SHY, passes);
-                std::mem::swap(&mut self.start, &mut self.prices);
-                std::mem::swap(&mut self.other, &mut self.seqs);
-                wary = self.passes(&part, WARY, 2) < bold;
-                if !wary {
-                    std::mem::swap(&mut self.start, &mut self.prices);
-                    std::mem::swap(&mut self.other, &mut self.seqs);
-                }
-            } else if wary {
-                self.passes(&part, WARY, 2);
-            } else {
-                self.passes(&part, SHY, passes);
-            }
-            chunk += 1;
+            self.passes(&part);
             for q in &self.seqs {
                 out.seq(q.pos as usize, q.len as usize, q.off);
             }
@@ -455,19 +578,15 @@ impl Optimal {
         }
     }
 
-    /// Parses and prices a chunk a few times over. New offsets cost `first`
-    /// more than they should in the first pass and [`SHY`] more in the
-    /// others. Returns what the last parse costs.
+    /// Parses and prices a chunk a few times over.
     #[inline(always)]
-    fn passes(&mut self, part: &Part, first: u32, n: u32) -> u64 {
-        let mut total = 0;
-        for k in 0..n {
-            self.prices.raise_offsets(if k == 0 { first } else { SHY });
+    fn passes(&mut self, part: &Part) {
+        for k in 0..PASSES {
+            self.prices.raise_offsets(if k == 0 { WARY } else { SHY });
             self.parse(part);
-            self.count(part);
-            total = self.prices.update(&self.counts);
+            count(&self.seqs, part, &mut self.counts);
+            self.prices.update(&self.counts);
         }
-        total
     }
 
     /// Prices for the first pass.
@@ -488,6 +607,7 @@ impl Optimal {
         }
         for v in 0..256u32 {
             c.lens[v as usize] = 4096 / (v + 4);
+            c.match_lens[v as usize] = 4096 / (v + 4);
             c.offs[v as usize] = if v < 184 { 16 } else { 0 };
         }
         self.prices.update(c);
@@ -505,46 +625,94 @@ impl Optimal {
         // time in proportion to the block for each.
         let in_chunk = Bytes(&s[..to]);
         let (path, p) = (&mut self.path, &self.prices);
-        assert!(path.cost.len() >= n + LENS + 2 * STEP && self.ends.len() >= n);
-        assert!(path.last.len() == path.cost.len() && path.state.len() == path.cost.len());
-        path.cost[..n + LENS + STEP].fill(u32::MAX);
-        path.cost[0] = 0;
-        path.state[0] = State { reps, run: 0 };
+        let nodes = n + LENS + 2 * STEP;
+        assert!(path.cost.iter().all(|c| c.len() >= nodes));
+        assert!(path.last.iter().all(|c| c.len() >= nodes));
+        assert!(path.ends.len() > n && self.ends.len() >= n);
+        for c in &mut path.cost {
+            c[..n + LENS + STEP].fill(NONE);
+        }
+        path.longs.clear();
+        // The cheapest way to here, and the cheapest that leaves another
+        // offset in front.
+        let none = Tip {
+            cost: NONE,
+            ..Tip::default()
+        };
+        let mut tips = [none; 2];
+        tips[0] = Tip {
+            cost: 0,
+            reps,
+            ..Tip::default()
+        };
         // The nearest offset for each length, and the cost up to and with it.
         let (mut near, mut near_cost): (ByLen, ByLen) =
             ([0; LENS + 2 * STEP], [0; LENS + 2 * STEP]);
+        // Where the long match that `i` is in ends, and the most that is worth
+        // paying before that.
+        let (mut quiet, mut landing) = (0, 0);
         let mut i = 0;
-        while i < n {
-            let at = from + i;
+        loop {
             if i > 0 {
-                let m = path.last[i];
-                path.state[i] = if m.len() == 1 {
-                    let mut state = path.state[i - 1];
-                    state.run += 1;
-                    state
-                } else {
-                    let len = if m.len() == 0 { path.long[i] } else { m.len() };
-                    let before = path.state[i - len as usize].reps;
-                    State {
-                        reps: use_offset(before, m.off()).0,
-                        run: 0,
+                // Ways that end with a match, and those that go on with a
+                // literal.
+                let b = s[from + i - 1];
+                let more = |k: usize| {
+                    let t = tips[k];
+                    if t.cost == NONE {
+                        return t;
+                    }
+                    let last = t.reps[0] as usize;
+                    let mut b = b;
+                    if p.delta && from + i > last {
+                        b = b.wrapping_sub(s[from + i - 1 - last]);
+                    }
+                    Tip {
+                        cost: (t.cost + p.lits[b as usize]).wrapping_add(p.step(t.run)),
+                        run: t.run + 1,
+                        len: 1,
+                        end: 2 | k as u8,
+                        reps: t.reps,
                     }
                 };
+                let found = [path.arrive(i, 0), path.arrive(i, 1), more(0), more(1)];
+                let mut first = found[0];
+                for t in &found[1..] {
+                    if t.cost < first.cost {
+                        first = *t;
+                    }
+                }
+                let mut second = none;
+                for t in &found {
+                    if t.cost < second.cost && t.reps[0] != first.reps[0] {
+                        second = *t;
+                    }
+                }
+                if second.cost != NONE && second.cost - first.cost > APART {
+                    second = none;
+                }
+                tips = [first, second];
             }
-            let cost = path.cost[i];
-            let State { reps, run } = path.state[i];
-            // A literal.
-            let mut b = s[at];
-            if p.delta && at >= reps[0] as usize {
-                b = b.wrapping_sub(s[at - reps[0] as usize]);
+            path.ends[i] = tips[0].end | tips[1].end << 2;
+            path.reps[i % RING] = [tips[0].reps, tips[1].reps];
+            if i == n {
+                break;
             }
-            let c = (cost + p.lits[b as usize]).wrapping_add(p.step(run));
-            if c < path.cost[i + 1] {
-                path.cost[i + 1] = c;
-                path.last[i + 1] = Match::new(1, 0);
+            let at = from + i;
+            let Tip {
+                cost, run, reps, ..
+            } = tips[0];
+            // Inside a long match only offsets used before are looked at, as
+            // one may go on after a difference, and where that came too late
+            // to pay nothing is.
+            let inside = i < quiet;
+            if inside && cost > landing {
+                tips = [none; 2];
+                i = quiet;
+                continue;
             }
             // Where a match already passes for no more, nothing good starts.
-            if n - i < 4 || path.cost[i + 1] <= cost {
+            if n - i < 4 || path.cost[0][i + 1] <= cost {
                 i += 1;
                 continue;
             }
@@ -552,11 +720,20 @@ impl Optimal {
             let rows = &p.seqs[ll];
             // Longer matches than `known` are still to be offered.
             let mut known = MIN_MATCH - 1;
-            let mut jump = 1;
+            let mut jump = 0;
+            let mut end_cost = cost;
             for (kind, &off) in reps.iter().enumerate() {
                 let o = off as usize;
+                if at < o {
+                    continue;
+                }
                 // SAFETY: four bytes are left, and `o <= at`.
-                if at < o || unsafe { text.u32(at) ^ text.u32(at - o) } << 8 != 0 {
+                let differs = unsafe { text.u32(at) ^ text.u32(at - o) } << 8 != 0;
+                if differs
+                    || (inside || (kind == 0 && run == 0 && tips[0].len < MAX_LEN))
+                        && o < at
+                        && s[at - 1] == s[at - 1 - o]
+                {
                     continue;
                 }
                 let len = in_chunk.common(at - o, at);
@@ -565,23 +742,53 @@ impl Optimal {
                 // SAFETY: the path has room for all lengths past the chunk.
                 unsafe { path.offer_all(i, MIN_MATCH, short, Same { cost, off, row }) };
                 if len > MAX_LEN as usize {
-                    path.offer(i + len, cost + p.seq(ll, kind, len), len, off);
-                    if len >= NICE {
-                        jump = jump.max(len);
+                    let skip = path.offer_long(i, len, off, reps, |l| cost + p.seq(ll, kind, l));
+                    if skip > jump {
+                        (jump, end_cost) = (skip, path.cost[0][i + len]);
                     }
                 }
                 known = known.max(len);
             }
+            // The other way can only be of use for its offsets.
+            let other = tips[1];
+            if other.cost != NONE {
+                let ll = other.run.min(LL_MORE) as usize;
+                let cost = other.cost | 1;
+                for (kind, &off) in other.reps.iter().enumerate() {
+                    let o = off as usize;
+                    if at < o || reps.contains(&off) {
+                        continue;
+                    }
+                    // SAFETY: as above.
+                    let differs = unsafe { text.u32(at) ^ text.u32(at - o) } << 8 != 0;
+                    if differs
+                        || (inside || (kind == 0 && other.run == 0 && other.len < MAX_LEN))
+                            && o < at
+                            && s[at - 1] == s[at - 1 - o]
+                    {
+                        continue;
+                    }
+                    let len = in_chunk.common(at - o, at);
+                    let row = &p.seqs[ll][kind];
+                    let short = len.min(MAX_LEN as usize);
+                    // SAFETY: as above.
+                    unsafe { path.offer_all(i, MIN_MATCH, short, Same { cost, off, row }) };
+                    if len > MAX_LEN as usize {
+                        path.offer_long(i, len, off, other.reps, |l| cost + p.seq(ll, kind, l));
+                    }
+                }
+            }
             let first = if i == 0 { 0 } else { self.ends[i - 1] } as usize;
             let list = &self.matches[first..self.ends[i] as usize];
-            if let Some(&longest) = list.first()
+            if !inside
+                && let Some(&longest) = list.first()
                 && longest.len() as usize > known
             {
                 let start = known + 1;
                 for m in list.iter().rev() {
                     let len = m.len() as usize;
                     let mut l = known + 1;
-                    let c = cost + p.offs[split_offset(m.off()).0 as usize];
+                    let c = cost + p.offset(m.off());
                     // Whole vectors: the next match writes over the excess.
                     while l <= len {
                         near[l..l + STEP].fill(m.off());
@@ -612,82 +819,87 @@ impl Optimal {
                             let len = in_chunk.common(at - off, at);
                             if len > best {
                                 best = len;
-                                let c = cost
-                                    + p.offs[split_offset(off as u32).0 as usize]
-                                    + p.seq(ll, 3, len);
-                                path.offer(i + len, c, len, off as u32);
+                                let cost = cost + p.offset(off as u32);
+                                let skip = path.offer_long(i, len, off as u32, reps, |l| {
+                                    cost + p.seq(ll, 3, l)
+                                });
+                                if skip > jump {
+                                    (jump, end_cost) = (skip, path.cost[0][i + len]);
+                                }
                             }
                         }
-                        let next = self.finder.alike[at - off] as usize;
+                        let next = self.finder.older(at - off);
                         if next == 0 {
                             break;
                         }
                         off += next;
                     }
-                    if best >= NICE {
-                        jump = jump.max(best);
-                    }
                 }
             }
-            i += jump;
+            if i + jump > quiet {
+                quiet = i + jump;
+                landing = end_cost + NEW_START;
+            }
+            i += 1;
         }
         // Walk back along the cheapest path.
         self.seqs.clear();
         self.seqs.reserve(CHUNK / MIN_MATCH + 1);
-        let mut i = n;
+        let (mut i, mut k) = (n, 0);
         while i > 0 {
-            let m = path.last[i];
-            let len = if m.len() == 0 { path.long[i] } else { m.len() };
-            if len > 1 {
-                self.seqs.push(Seq {
-                    pos: (from + i) as u32 - len,
-                    len,
-                    off: m.off(),
-                });
+            let end = path.ends[i] as usize >> (2 * k) & 3;
+            k = end & 1;
+            if end & 2 != 0 {
+                i -= 1;
+                continue;
             }
+            let [len, off] = path.ending(i, k);
+            k = path.cost[k][i] as usize & 1;
             i -= len as usize;
+            let pos = (from + i) as u32;
+            self.seqs.push(Seq { pos, len, off });
         }
         self.seqs.reverse();
     }
+}
 
-    /// Counts the symbols of the parse.
-    fn count(&mut self, part: &Part) {
-        let &Part { s, from, to, .. } = part;
-        let mut reps = part.reps;
-        let c = &mut self.counts;
-        *c = Counts::default();
-        let mut at = from;
-        let lits = |c: &mut Counts, at: usize, end: usize, off: usize| {
-            for p in at..end {
-                let b = s[p];
-                c.lits[b as usize] += 1;
-                let d = if p >= off {
-                    b.wrapping_sub(s[p - off])
-                } else {
-                    b
-                };
-                c.deltas[d as usize] += 1;
-            }
-        };
-        for q in &self.seqs {
-            let pos = q.pos as usize;
-            lits(c, at, pos, reps[0] as usize);
-            let run = (pos - at) as u32;
-            let (next, kind) = use_offset(reps, q.off);
-            reps = next;
-            c.cmds[command(run, q.len, kind) as usize] += 1;
-            if run >= LL_MORE {
-                c.lens[length_byte(run - LL_MORE).0 as usize] += 1;
-            }
-            let more = MIN_MATCH as u32 + ML_MORE;
-            if q.len >= more {
-                c.lens[length_byte(q.len - more).0 as usize] += 1;
-            }
-            if kind == 3 {
-                c.offs[split_offset(q.off).0 as usize] += 1;
-            }
-            at = pos + q.len as usize;
+/// Counts the symbols of a parse.
+fn count(seqs: &[Seq], part: &Part, c: &mut Counts) {
+    let &Part { s, from, to, .. } = part;
+    let mut reps = part.reps;
+    let mut at = from;
+    let lits = |c: &mut Counts, at: usize, end: usize, off: usize| {
+        for p in at..end {
+            let b = s[p];
+            c.lits[b as usize] += 1;
+            let d = if p >= off {
+                b.wrapping_sub(s[p - off])
+            } else {
+                b
+            };
+            c.deltas[d as usize] += 1;
         }
-        lits(c, at, to, reps[0] as usize);
+    };
+    *c = Counts::default();
+    for q in seqs {
+        let pos = q.pos as usize;
+        lits(c, at, pos, reps[0] as usize);
+        let run = (pos - at) as u32;
+        let (next, kind) = use_offset(reps, q.off);
+        reps = next;
+        c.cmds[command(run, q.len, kind) as usize] += 1;
+        if run >= LL_MORE {
+            c.lens[length_byte(run - LL_MORE).0 as usize] += 1;
+        }
+        let more = MIN_MATCH as u32 + ML_MORE;
+        if q.len >= more {
+            c.match_lens[length_byte(q.len - more).0 as usize] += 1;
+        }
+        if kind == 3 {
+            c.offs[split_offset(q.off).0 as usize] += 1;
+            c.high_offs[split_offset_high(q.off).0 as usize] += 1;
+        }
+        at = pos + q.len as usize;
     }
+    lits(c, at, to, reps[0] as usize);
 }

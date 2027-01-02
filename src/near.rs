@@ -9,20 +9,49 @@
 //! Positions count from a base that moves along with the search. They fit 16
 //! bits, which keeps the table within the first-level cache, and a table entry
 //! says where its candidate is with nothing to work out.
+//!
+//! A chunk is laid out for its decoder, `neardec`, and for writing literals
+//! straight to where they belong:
+//!
+//! ```text
+//! u8   flags: bit 1, and bit 2 or not
+//! u32  literals
+//! u24  length bytes, u24 new offsets, u24 long length bytes, u24 sequences
+//!      or, with bit 2, a varint each for these five numbers
+//! the literals
+//! the length bytes
+//! the new offsets, less 1, a u16 each
+//! the long length bytes
+//! the commands, one byte a sequence
+//! ```
+//!
+//! A command packs three fields: bits 0-2 the literal count (7 means 7 plus a
+//! length byte), bits 3-6 the match length less 4 (15 means 19 plus a length
+//! byte), and bit 7 whether the match takes the next new offset or the last one
+//! again. The first match of a chunk has a new one. Length bytes are as in the
+//! chunks of other levels.
 
-use crate::lz::*;
+use crate::lz::{FIRST_REPS, FLAG_NEAR, FLAG_SMALL, LONG, SMALLER, copy32, split_long};
 use crate::parse::Bytes;
-use crate::{huff, varint};
+use crate::varint;
+use std::mem::MaybeUninit;
 
 /// The table has `1 << LOG` entries.
 const LOG: u32 = 14;
 /// Inputs of up to `SHORT` bytes use only `1 << SHORT_LOG` of them. Clearing
 /// all would take longer than the rest.
-const SHORT_LOG: u32 = 11;
+const SHORT_LOG: u32 = 12;
 const SHORT: usize = 1 << 12;
+/// How many bits of the text go into a hash: seven bytes and a bit of the
+/// next. With fewer there would be more matches, but short ones that save
+/// little and take as long as any.
+const OF: u32 = 57;
+/// The same for inputs of up to [`PIECE`] bytes, which have fewer long matches.
+const OF_PIECE: u32 = 40;
+const PIECE: usize = 1 << 17;
 /// The fast search stops this far before the end of the input, because it
 /// reads past the position it is at.
-const PAST: usize = 72;
+const PAST: usize = 96;
 /// The base moves when positions reach this. Those that are looked at from
 /// just below it still fit 16 bits.
 const LIMIT: isize = (1 << 16) - PAST as isize;
@@ -37,21 +66,60 @@ const WINDOW: u32 = 29;
 /// A match at the last offset is preferred to one that starts up to this many
 /// bytes earlier: it takes no offset, and it is known without a lookup.
 const LEAD: isize = 2;
-/// Input bytes after which a chunk ends. The last search may go on for a
-/// window more, so a chunk's literals stay below their limit.
-const STOP: usize = MAX_LITS - 64;
-/// Bytes that a copy may write past the end of the literals.
-const SLACK: usize = 32;
+/// Input bytes after which a chunk ends. Short chunks keep what they gather in
+/// the nearest caches, and cost under 0.03%.
+const STOP: usize = 1 << (16 - SMALLER);
+/// The most sequences a chunk can have. A match has at least four bytes, and
+/// the last starts less than a window after the chunk should end.
+const MAX_SEQS: usize = (STOP + WINDOW as usize) / MIN + 1;
 
+/// The shortest match.
+const MIN: usize = 4;
 /// Lengths from these on take a length byte.
-const LL: usize = LL_MORE as usize;
-const ML: usize = ML_MORE as usize + MIN_MATCH;
+pub(crate) const LL: usize = 7;
+pub(crate) const ML: usize = 15 + MIN;
+/// Commands from here on take a new offset.
+pub(crate) const NEW: u8 = 1 << 7;
+/// The most bytes in front of a chunk's literals.
+pub(crate) const HEAD: usize = 17;
+/// Chunks with fewer literals than this have a shorter head. They are written
+/// where a long one would leave them, and moved once it is known.
+const SHORT_HEAD: usize = 1 << 12;
 
-/// Hashes seven bytes and a bit of the next. With fewer there would be more
-/// matches, but short ones that save little and take as long as any.
+/// The head of a chunk with so many literals, length bytes, new offsets, long
+/// length bytes and sequences, and how many bytes of it count.
+fn head(counts: [usize; 5]) -> ([u8; HEAD], usize) {
+    let mut b = [0; HEAD];
+    b[0] = FLAG_NEAR;
+    if counts[0] < SHORT_HEAD {
+        b[0] |= FLAG_SMALL;
+        // Two bytes and then at most three each.
+        let n = (counts.iter()).fold(1, |at, &n| varint::set(&mut b, at, n as u64));
+        return (b, n);
+    }
+    b[1..5].copy_from_slice(&(counts[0] as u32).to_le_bytes());
+    for (b, n) in b[5..].chunks_mut(3).zip(&counts[1..]) {
+        b.copy_from_slice(&(*n as u32).to_le_bytes()[..3]);
+    }
+    (b, HEAD)
+}
+
 #[inline(always)]
-fn hash<const BITS: u32>(v: u64) -> usize {
-    (v.wrapping_mul(0x9E37_79B1_85EB_CA87 << 7) >> (64 - BITS)) as usize
+fn command(ll: usize, ml: usize, new: bool) -> u8 {
+    ll.min(LL) as u8 | ((ml - MIN).min(ML - MIN) as u8) << 3 | (new as u8) << 7
+}
+
+/// A command's literal count, its match length, both without their length
+/// bytes, and whether it takes a new offset.
+#[inline(always)]
+pub(crate) fn fields(cmd: u8) -> (u8, u8, bool) {
+    (cmd & 7, (cmd >> 3 & 15) + MIN as u8, cmd >= NEW)
+}
+
+/// Hashes the low `OF` bits of `v` for a table of `1 << BITS` entries.
+#[inline(always)]
+fn hash<const BITS: u32, const OF: u32>(v: u64) -> usize {
+    (v.wrapping_mul(0x9E37_79B1_85EB_CA87 << (64 - OF)) >> (64 - BITS)) as usize
 }
 
 /// The last position with each hash. Aligned because moving the base goes
@@ -66,18 +134,14 @@ pub(crate) struct Encoder {
     fast_x86: bool,
 }
 
-/// The chunk being gathered. Its buffers never grow.
-///
-/// A match has at least four bytes and starts less than [`STOP`] and a window
-/// after the chunk does, so there are fewer than [`MAX_LITS`] literals and
-/// [`MAX_SEQS`] sequences.
+/// The chunk being gathered, but for its literals. Its buffers never grow.
 struct Chunk {
-    lits: Box<[u8]>,
     n_lits: usize,
     cmds: Box<[u8]>,
     n_seqs: usize,
     lens: Box<[u8]>,
     n_lens: usize,
+    /// The first is the last offset of the chunk before.
     offs: Box<[[u8; 2]]>,
     n_offs: usize,
     longs: Vec<u8>,
@@ -101,17 +165,16 @@ impl Encoder {
         Encoder {
             table: Box::new(Table([0; 1 << LOG])),
             chunk: Chunk {
-                lits: vec![0; MAX_LITS + SLACK].into(),
                 n_lits: 0,
                 cmds: vec![0; MAX_SEQS].into(),
                 n_seqs: 0,
                 lens: vec![0; 2 * MAX_SEQS].into(),
                 n_lens: 0,
-                offs: vec![[0; 2]; MAX_SEQS].into(),
+                offs: vec![[0; 2]; MAX_SEQS + 1].into(),
                 n_offs: 0,
                 // Each takes up to four bytes and stands for over 224 of the
                 // chunk, or is the last match, which may go on past its end.
-                longs: Vec::with_capacity(4 * (CHUNK / LONG as usize + 2)),
+                longs: Vec::with_capacity(4 * (STOP / LONG as usize + 2)),
             },
             fast_x86: crate::cpu::fast_x86(),
         }
@@ -127,15 +190,25 @@ impl Encoder {
     /// Appends the coded block for `src` to `dst`. Returns false, leaving
     /// `dst` as it was, if the block does not shrink.
     pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
-        match (self.fast_x86, src.len() <= SHORT) {
+        if src.len() <= SHORT {
+            self.encode_with::<SHORT_LOG, OF_PIECE>(dst, src)
+        } else if src.len() <= PIECE {
+            self.encode_with::<LOG, OF_PIECE>(dst, src)
+        } else {
+            self.encode_with::<LOG, OF>(dst, src)
+        }
+    }
+
+    fn encode_with<const BITS: u32, const OF: u32>(
+        &mut self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+    ) -> bool {
+        match self.fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
-            (true, true) => unsafe { self.encode_x86::<SHORT_LOG>(dst, src) },
-            // SAFETY: as above.
-            #[cfg(target_arch = "x86_64")]
-            (true, false) => unsafe { self.encode_x86::<LOG>(dst, src) },
-            (_, true) => self.encode_any::<Plain, SHORT_LOG>(dst, src),
-            (_, false) => self.encode_any::<Plain, LOG>(dst, src),
+            true => unsafe { self.encode_x86::<BITS, OF>(dst, src) },
+            _ => self.encode_any::<Plain, BITS, OF>(dst, src),
         }
     }
 
@@ -145,13 +218,21 @@ impl Encoder {
     /// The CPU must have AVX2, BMI1, BMI2 and LZCNT.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-    unsafe fn encode_x86<const BITS: u32>(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
-        self.encode_any::<x86::V3, BITS>(dst, src)
+    unsafe fn encode_x86<const BITS: u32, const OF: u32>(
+        &mut self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+    ) -> bool {
+        self.encode_any::<x86::V3, BITS, OF>(dst, src)
     }
 
-    /// The coder, for a table of `1 << BITS` entries.
+    /// The coder, for a table of `1 << BITS` entries and hashes of `OF` bits.
     #[inline(always)]
-    fn encode_any<K: Kernel, const BITS: u32>(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
+    fn encode_any<K: Kernel, const BITS: u32, const OF: u32>(
+        &mut self,
+        dst: &mut Vec<u8>,
+        src: &[u8],
+    ) -> bool {
         if src.len() < 64 {
             return false;
         }
@@ -163,6 +244,9 @@ impl Encoder {
             last: -(FIRST_REPS[0] as isize),
             second: -(FIRST_REPS[1] as isize),
         };
+        // The blocks that shrink are never longer than `src`, and literals are
+        // written before it is known that they stay below that.
+        dst.reserve(src.len());
         let start = dst.len();
         // The input up to here is in `dst`. Always in fewer bytes, so `dst`
         // needs no more room than the input takes.
@@ -170,27 +254,36 @@ impl Encoder {
         let mut chunk = 0;
         while chunk < src.len() {
             let mut end = (chunk + STOP).min(src.len());
-            let (last, second) = (at.last, at.second);
-            self.chunk.clear();
-            self.search::<K, BITS>(src, &mut at, end.min(src.len().saturating_sub(PAST)));
+            self.chunk.clear(at.last);
+            // Where the literals go if the chunk is worth it. That is up to
+            // two heads further on than they are in the input.
+            let ahead = plain_size(chunk - done) + HEAD;
+            debug_assert!(dst.len() - start + ahead <= chunk + 2 * HEAD);
+            let room = (start + src.len() - dst.len()).saturating_sub(ahead);
+            let lits = dst.as_mut_ptr().wrapping_add(dst.len() + ahead);
+            let stop = end.min(src.len().saturating_sub(PAST));
+            // SAFETY: `dst` has room for as many bytes as the input takes, and
+            // the literals start at most two heads later in it than in the
+            // input.
+            unsafe { self.search::<K, BITS, OF>(src, &mut at, stop, lits) };
             if end == src.len() {
-                self.search_end::<BITS>(src, &mut at);
+                let lits = dst.spare_capacity_mut().get_mut(ahead..ahead + room);
+                self.search_end::<BITS, OF>(src, &mut at, lits.unwrap_or(&mut []));
             }
             let from = (at.base as isize + at.from) as usize;
             // The last match may have gone past the end.
             end = end.max(from);
             let rest = &src[from..end];
             if self.chunk.n_seqs > 0
-                && plain_size(chunk - done) + self.chunk.size() + rest.len() < end - done
+                && plain_size(chunk - done) + self.chunk.size(rest.len()) < end - done
             {
+                let at = dst.len() + ahead;
                 put_plain(dst, &src[done..chunk]);
-                self.chunk.write(dst, rest);
+                self.chunk.write(dst, at, rest);
                 done = end;
-            } else {
-                // Not worth it. The bytes become literals, which are not
-                // copied until a later chunk is worth it: often none is.
-                (at.last, at.second) = (last, second);
             }
+            // Otherwise it is not worth it. The bytes become literals, which
+            // are not copied until a later chunk is worth it: often none is.
             at.from = end as isize - at.base as isize;
             at.pos = at.pos.max(at.from);
             chunk = end;
@@ -205,16 +298,27 @@ impl Encoder {
     }
 
     /// Finds matches from `at` on until input position `end`, which must be
-    /// at least [`PAST`] before the end of the input, or 0.
+    /// at least [`PAST`] before the end of the input, or 0. The literals go to
+    /// `lits`.
+    ///
+    /// # Safety
+    /// From `lits` on there must be as much room as from `at.from` to the end
+    /// of the input, less two [`HEAD`]s.
     #[inline(always)]
-    fn search<K: Kernel, const BITS: u32>(&mut self, src: &[u8], at: &mut Place, end: usize) {
+    unsafe fn search<K: Kernel, const BITS: u32, const OF: u32>(
+        &mut self,
+        src: &[u8],
+        at: &mut Place,
+        end: usize,
+        lits: *mut u8,
+    ) {
         assert!(end == 0 || end + PAST <= src.len());
         let (t, c) = (&mut self.table.0, &mut self.chunk);
         let mut out = Out {
-            lits: c.lits.as_mut_ptr(),
+            lits,
             cmds: c.cmds.as_mut_ptr(),
             lens: c.lens.as_mut_ptr(),
-            offs: c.offs.as_mut_ptr(),
+            offs: c.offs[1..].as_mut_ptr(),
         };
         let Place {
             mut base,
@@ -249,9 +353,11 @@ impl Encoder {
             // bits, but it is still an earlier position, and the base moves
             // before it is used.
             //
-            // The buffers have room: see `Chunk`. All that is written past
-            // the current end is up to 32 bytes of literals and a unit of
-            // each other part.
+            // The buffers have room: see `MAX_SEQS`. All that is written past
+            // the current end is a unit of each. A match starts at least
+            // PAST - WINDOW bytes before the end of the input, so the room
+            // for literals, which ends up to two heads earlier, has 32 bytes
+            // more where the last copy of them starts or ends.
             unsafe {
                 'round: while pos < limit {
                     // Where does the last offset next give four bytes?
@@ -265,7 +371,7 @@ impl Encoder {
                     let (cand, mut n, whole) = 'found: {
                         while pos < stop {
                             let v = text.u64(pos);
-                            let e = &mut t[hash::<BITS>(v)];
+                            let e = &mut t[hash::<BITS, OF>(v)];
                             let cand = *e as isize;
                             *e = pos as u16;
                             debug_assert!(cand < pos && pos < 1 << 16);
@@ -312,11 +418,7 @@ impl Encoder {
                     }
                     let ml = n + back;
                     let moved = d != last;
-                    let new = moved & (d != second);
-                    // 0 for the last offset, 1 for the second, 3 for a new one.
-                    out.cmd(ll, ml, moved as u32 | (new as u32) << 1);
-                    *out.offs = (d as u16).wrapping_neg().to_le_bytes();
-                    out.offs = out.offs.add(new as usize);
+                    out.cmd(ll, ml, d, moved);
                     out.len(ml, ML);
                     if ml >= ML + LONG as usize {
                         *out.lens.sub(1) = long(&mut c.longs, ml - ML);
@@ -326,8 +428,8 @@ impl Encoder {
                     let found = pos;
                     pos += n as isize;
                     from = pos;
-                    t[hash::<BITS>(text.u64(pos - 2))] = (pos - 2) as u16;
-                    t[hash::<BITS>(text.u64(found + 2))] = (found + 2) as u16;
+                    t[hash::<BITS, OF>(text.u64(pos - 2))] = (pos - 2) as u16;
+                    t[hash::<BITS, OF>(text.u64(found + 2))] = (found + 2) as u16;
                     // Text often goes on at the offset before.
                     if text.u32(pos) == text.u32(pos + second) && pos < limit {
                         unlikely();
@@ -336,12 +438,12 @@ impl Encoder {
                         if same == u32::MAX {
                             n = K::more(text, pos, second, n);
                         }
-                        out.cmd(0, n, 1);
+                        out.cmd(0, n, second, true);
                         out.len(n, ML);
                         if n >= ML + LONG as usize {
                             *out.lens.sub(1) = long(&mut c.longs, n - ML);
                         }
-                        t[hash::<BITS>(text.u64(pos))] = pos as u16;
+                        t[hash::<BITS, OF>(text.u64(pos))] = pos as u16;
                         pos += n as isize;
                         from = pos;
                         (last, second) = (second, last);
@@ -359,23 +461,29 @@ impl Encoder {
         // SAFETY: each pointer started in the buffer it is compared with and
         // only moved on within it.
         unsafe {
-            c.n_lits = out.lits.offset_from(c.lits.as_ptr()) as usize;
+            c.n_lits = out.lits.offset_from(lits) as usize;
             c.n_seqs = out.cmds.offset_from(c.cmds.as_ptr()) as usize;
             c.n_lens = out.lens.offset_from(c.lens.as_ptr()) as usize;
-            c.n_offs = out.offs.offset_from(c.offs.as_ptr()) as usize;
+            c.n_offs = out.offs.offset_from(c.offs.as_ptr()) as usize - 1;
         }
-        debug_assert!(c.n_lits <= MAX_LITS && c.n_seqs <= MAX_SEQS);
+        debug_assert!(c.n_seqs <= MAX_SEQS);
     }
 
     /// Finds the last matches, where [`search`](Self::search) has no room.
-    /// Every step is checked.
+    /// Every step is checked. `lits` is where the chunk's literals go. If it
+    /// gets full the chunk is not worth it.
     #[inline(never)]
-    fn search_end<const BITS: u32>(&mut self, src: &[u8], at: &mut Place) {
+    fn search_end<const BITS: u32, const OF: u32>(
+        &mut self,
+        src: &[u8],
+        at: &mut Place,
+        lits: &mut [MaybeUninit<u8>],
+    ) {
         let text = Bytes(src);
         let mut pos = at.base + at.pos as usize;
         let mut from = (at.base as isize + at.from) as usize;
         while let Some(v) = src.get(pos..pos + 8) {
-            let h = hash::<BITS>(u64::from_le_bytes(v.try_into().unwrap()));
+            let h = hash::<BITS, OF>(u64::from_le_bytes(v.try_into().unwrap()));
             let e = &mut self.table.0[h];
             let cand = at.base + *e as usize;
             // This still fits: the search went on until PAST bytes before the
@@ -390,9 +498,15 @@ impl Encoder {
             let off = offs[i];
             let back = text.common_before(pos, off, from);
             let n = text.common(pos - off, pos);
-            let kind = [0, 1, 3][i];
-            self.chunk.push(&src[from..pos - back], back + n, kind, off);
-            if kind != 0 {
+            let some = &src[from..pos - back];
+            let Some(to) = lits.get_mut(self.chunk.n_lits..self.chunk.n_lits + some.len()) else {
+                break;
+            };
+            for (to, &b) in to.iter_mut().zip(some) {
+                to.write(b);
+            }
+            self.chunk.push(some.len(), back + n, i != 0, off);
+            if i != 0 {
                 at.second = at.last;
                 at.last = -(off as isize);
             }
@@ -525,16 +639,18 @@ struct Out {
 }
 
 impl Out {
-    /// Adds a command.
+    /// Adds a command and, if it is `new`, its negated offset `d`.
     ///
     /// # Safety
-    /// There must be room for one.
+    /// There must be room for both.
     #[inline(always)]
-    unsafe fn cmd(&mut self, ll: usize, ml: usize, kind: u32) {
+    unsafe fn cmd(&mut self, ll: usize, ml: usize, d: isize, new: bool) {
         // SAFETY: the caller vouches for the room.
         unsafe {
-            *self.cmds = command(ll as u32, ml as u32, kind);
+            *self.cmds = command(ll, ml, new);
             self.cmds = self.cmds.add(1);
+            *self.offs = less_one(d);
+            self.offs = self.offs.add(new as usize);
         }
     }
 
@@ -553,26 +669,33 @@ impl Out {
     }
 }
 
+/// How the negated offset `d` is written.
+#[inline(always)]
+fn less_one(d: isize) -> [u8; 2] {
+    (!d as u16).to_le_bytes()
+}
+
 impl Chunk {
-    fn clear(&mut self) {
+    /// Starts a chunk. `last` is the last offset before it, negated.
+    fn clear(&mut self, last: isize) {
         self.n_lits = 0;
         self.n_seqs = 0;
         self.n_lens = 0;
         self.n_offs = 0;
+        self.offs[0] = less_one(last);
         self.longs.clear();
     }
 
-    /// Adds a sequence, with every step checked.
-    fn push(&mut self, lits: &[u8], ml: usize, kind: u32, off: usize) {
-        self.lits[self.n_lits..][..lits.len()].copy_from_slice(lits);
-        self.n_lits += lits.len();
-        self.cmds[self.n_seqs] = command(lits.len() as u32, ml as u32, kind);
+    /// Adds a sequence but for its literals, with every step checked.
+    fn push(&mut self, ll: usize, ml: usize, new: bool, off: usize) {
+        self.n_lits += ll;
+        self.cmds[self.n_seqs] = command(ll, ml, new);
         self.n_seqs += 1;
-        if kind == 3 {
-            self.offs[self.n_offs] = (off as u16).to_le_bytes();
+        if new {
             self.n_offs += 1;
+            self.offs[self.n_offs] = less_one(-(off as isize));
         }
-        for (n, min) in [(lits.len(), LL), (ml, ML)] {
+        for (n, min) in [(ll, LL), (ml, ML)] {
             if n >= min {
                 let x = n - min;
                 self.lens[self.n_lens] = if x < LONG as usize {
@@ -585,45 +708,78 @@ impl Chunk {
         }
     }
 
-    /// The most bytes [`write`](Self::write) can take without the literals it
-    /// is given.
-    fn size(&self) -> usize {
-        // The flags, five counts of up to three bytes, and three modes.
-        const HEAD: usize = 19;
-        HEAD + self.n_lits + self.n_seqs + self.n_lens + 2 * self.n_offs + self.longs.len()
+    /// The bytes that [`write`](Self::write) takes with so many literals at the
+    /// end.
+    fn size(&self, rest: usize) -> usize {
+        let (_, parts) = self.parts();
+        let counts = self.counts(rest);
+        head(counts).1 + counts[0] + parts.iter().map(|p| p.len()).sum::<usize>()
     }
 
-    /// Writes the chunk, which has `rest` as its last literals.
-    fn write(&self, dst: &mut Vec<u8>, rest: &[u8]) {
-        dst.push(FLAG_NEAR);
-        varint::put(dst, (self.n_lits + rest.len()) as u64);
-        varint::put(dst, self.n_seqs as u64);
-        huff::raw(dst, &self.lits[..self.n_lits]);
+    /// The new offsets, and all that follows a chunk's literals. The first match
+    /// may have the last offset of the chunk before. The decoder does not know
+    /// it.
+    fn parts(&self) -> (usize, [&[u8]; 4]) {
+        let known = (self.cmds[0] >= NEW) as usize;
+        let offs = &self.offs[known..=self.n_offs];
+        let parts = [
+            &self.lens[..self.n_lens],
+            offs.as_flattened(),
+            &self.longs,
+            &self.cmds[..self.n_seqs],
+        ];
+        (offs.len(), parts)
+    }
+
+    fn counts(&self, rest: usize) -> [usize; 5] {
+        let n_offs = self.parts().0;
+        let lits = self.n_lits + rest;
+        [lits, self.n_lens, n_offs, self.longs.len(), self.n_seqs]
+    }
+
+    /// Writes the chunk, which has `rest` as its last literals. All the others
+    /// are in the spare capacity of `dst`, at index `at`.
+    fn write(&mut self, dst: &mut Vec<u8>, at: usize, rest: &[u8]) {
+        let (head, n) = head(self.counts(rest.len()));
+        dst.extend_from_slice(&head[..n]);
+        let to = dst.len();
+        assert!(self.n_lits == 0 || to <= at && at + self.n_lits <= dst.capacity());
+        // SAFETY: the search wrote these bytes, in the room there is. They move
+        // to where others end, which is not after them.
+        unsafe {
+            if to < at && self.n_lits > 0 {
+                let p = dst.as_mut_ptr();
+                p.add(at).copy_to(p.add(to), self.n_lits);
+            }
+            dst.set_len(to + self.n_lits);
+        }
         dst.extend_from_slice(rest);
-        varint::put(dst, self.n_offs as u64);
-        varint::put(dst, self.n_lens as u64);
-        varint::put(dst, self.longs.len() as u64);
-        huff::raw(dst, &self.cmds[..self.n_seqs]);
-        huff::raw(dst, &self.lens[..self.n_lens]);
-        dst.extend_from_slice(self.offs[..self.n_offs].as_flattened());
-        dst.extend_from_slice(&self.longs);
+        let (known, [lens, offs, longs, cmds]) = self.parts();
+        debug_assert!(known * 2 == offs.len());
+        for part in [lens, offs, longs] {
+            dst.extend_from_slice(part);
+        }
+        dst.push(cmds[0] | NEW);
+        dst.extend_from_slice(&cmds[1..]);
     }
 }
 
-/// Writes literals as chunks with nothing else.
+/// Writes literals as a chunk with nothing else, if there are any.
 fn put_plain(dst: &mut Vec<u8>, lits: &[u8]) {
-    for lits in lits.chunks(MAX_LITS) {
-        dst.push(FLAG_NEAR);
-        varint::put(dst, lits.len() as u64);
-        varint::put(dst, 0);
-        huff::raw(dst, lits);
+    if !lits.is_empty() {
+        let (head, n) = head([lits.len(), 0, 0, 0, 0]);
+        dst.extend_from_slice(&head[..n]);
+        dst.extend_from_slice(lits);
     }
 }
 
-/// The most bytes [`put_plain`] can take for `n` literals.
+/// The bytes [`put_plain`] takes for `n` literals.
 fn plain_size(n: usize) -> usize {
-    // The flags, a count of up to three bytes, one of zero and a mode.
-    n + 6 * n.div_ceil(MAX_LITS)
+    if n > 0 {
+        head([n, 0, 0, 0, 0]).1 + n
+    } else {
+        0
+    }
 }
 
 /// The parts of the encoder that have a version for newer CPUs.
@@ -817,7 +973,7 @@ mod tests {
                 let size = c.run(&src).expect("it has a long run");
                 // What the base leaves in reach at any time is found.
                 if start > 0 && back <= (LIMIT - STEP) as usize {
-                    assert!(size < 60 + 150 + 50, "{start} {back}");
+                    assert!(size < 60 + 150 + 100, "{start} {back}");
                 }
             }
         }
@@ -883,23 +1039,16 @@ mod tests {
         let mut r = Rng::new(5);
         let mut c = Check::new();
         let text = b"the quick brown fox jumps over the lazy dog, ".repeat(200);
-        for n in [
-            0,
-            1,
-            1000,
-            STOP - 1,
-            STOP,
-            STOP + 1,
-            MAX_LITS,
-            3 * MAX_LITS + 5,
-        ] {
+        for n in [0, 1, 1000, STOP - 1, STOP, STOP + 1, 1 << 18, 800_000] {
             let hiss = noise(&mut r, n);
             assert_eq!(c.run(&hiss), None);
-            // At most six bytes for each chunk of it.
-            let most = n + 6 * (n / MAX_LITS + 1) + 200;
+            // At most two heads.
+            let most = n + 2 * HEAD + 200;
             // The search may skip some way into the text.
             let after = [&hiss[..], &text].concat();
-            assert!(c.run(&after).is_some_and(|size| size < most + 1100));
+            let size = c.run(&after).expect("it repeats");
+            // Twice, as it then looks at too few positions in a row to see them repeat.
+            assert!(size < most + 2100, "{n} {size}");
             let before = [&text[..], &hiss].concat();
             assert!(c.run(&before).is_some_and(|size| size < most));
             let between = [&text[..], &hiss, &text].concat();
@@ -944,6 +1093,51 @@ mod tests {
             warm.encode(&mut a, src);
             Encoder::new().encode(&mut b, src);
             assert!(a == b);
+        }
+    }
+
+    /// Chunks with few or no literals, and few bytes of input after those. A
+    /// copy of no literals must not read what is not there either. Debug builds
+    /// check that.
+    #[test]
+    fn little_input_after_the_literals() {
+        let chunk = |lits: &[u8], lens: &[u8], offs: &[u16], longs: &[u8], cmds: &[u8]| {
+            let mut c = vec![FLAG_NEAR];
+            c.extend((lits.len() as u32).to_le_bytes());
+            for n in [lens.len(), offs.len(), longs.len(), cmds.len()] {
+                c.extend(&(n as u32).to_le_bytes()[..3]);
+            }
+            c.extend(lits);
+            c.extend(lens);
+            offs.iter().for_each(|o| c.extend(o.to_le_bytes()));
+            c.extend(longs);
+            c.extend(cmds);
+            c
+        };
+        let mut decoders = [Decoder::default(), Decoder::default().plain()];
+        for before in [1, 1 << 16] {
+            for n in 0..40u8 {
+                for ll in 0..3.min(n as usize + 1) {
+                    let lits: Vec<u8> = (100..100 + n).collect();
+                    let mut src = chunk(&vec![9; before], &[], &[], &[], &[]);
+                    src.extend(chunk(&lits, &[], &[0], &[], &[command(ll, 8, true)]));
+                    let alone = src.len();
+                    src.extend(chunk(&[], &[200], &[0], &[], &[command(0, ML, true)]));
+
+                    let (used, rest) = lits.split_at(ll);
+                    let mut want = [&vec![9; before], used].concat();
+                    want.resize(want.len() + 8, *want.last().unwrap());
+                    want.extend_from_slice(rest);
+                    want.resize(want.len() + ML + 200, *want.last().unwrap());
+                    for d in &mut decoders {
+                        let mut out = vec![0; want.len()];
+                        d.decode(&mut out, &src).expect("valid");
+                        assert!(out == want, "{before} {n} {ll}");
+                        // The same with the end of the input even nearer.
+                        d.decode(&mut out, &src[..alone]).expect_err("too short");
+                    }
+                }
+            }
         }
     }
 }

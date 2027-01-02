@@ -7,17 +7,31 @@
 //! remaining literals are copied.
 //!
 //! ```text
-//! u8      flags: bit 0 literals are deltas, bit 1 offsets are plain u16
+//! u8      flags: bit 0 literals are deltas; bit 1 is for level 1, whose
+//!         chunks are laid out in another way (see `near`); for the others
+//!         see below
 //! varint  literals, varint sequences
 //! section literals                                (see `huff`)
 //! if sequences > 0:
 //!   varint  new offsets, varint lengths, varint long length bytes
 //!   section commands, one byte a sequence
 //!   section lengths, one byte each
-//!   offsets: a section of symbols, varint n, n bytes of extra bits;
-//!            or, with flag bit 1, a u16 each
+//!   offsets: a section of symbols, varint n, n bytes of extra bits
 //!   the long length bytes
 //! ```
+//!
+//! With flag bit 2 a chunk has fewer than 1024 sequences, and at least one, and
+//! says less. A byte with the modes of its sections comes after the number of
+//! sequences: two bits each for literals, commands, lengths and offset symbols,
+//! lowest first. They are what the modes are otherwise, except that 3 stands for
+//! the fixed code. Sections start without theirs. There is no number of new
+//! offsets, lengths and bytes of extra bits, which follow from the commands and
+//! the symbols. And there are long length bytes only with flag bit 3, and then
+//! a varint with their number.
+//!
+//! With flag bit 4 the numbers go on with a varint r. Then the lengths of literals
+//! are in a section of their own, which has r bytes and comes before that of the
+//! others.
 //!
 //! A command packs three fields: bits 0-1 the literal count (3 means 3 plus a
 //! length byte), bits 2-5 the match length less 3 (15 means 18 plus a length
@@ -31,7 +45,8 @@
 //! An offset is sent as `v = off + 7`: a symbol holding the position of the
 //! top bit of `v` and its low three bits, and the bits between as extra bits.
 //! Keeping the low bits in the symbol catches the alignment of tables and
-//! machine code.
+//! machine code. In text they mean nothing. There, with flag bit 5, the symbol has
+//! the three bits below the top one instead, and the rest are the extra bits.
 //!
 //! Delta literals are sent as their difference from the byte at the most
 //! recent offset, or from 0 where that is before the block.
@@ -46,8 +61,24 @@ pub(crate) const SMALLER: u32 = if cfg!(fuzzing) { 6 } else { 0 };
 pub(crate) const MAX_LITS: usize = 1 << 18;
 pub(crate) const MAX_SEQS: usize = 1 << 16;
 
+/// What a decoder keeps to unpack sections in. Those of a chunk that are not
+/// raw may hold more symbols than this only if the block goes on behind the
+/// chunk for as many bytes and [`ROOM`] more. Then they fit in the output that
+/// is still to be written.
+pub(crate) const KEPT: usize = 1 << 15;
+pub(crate) const ROOM: usize = 64;
+
 pub(crate) const FLAG_DELTA: u8 = 1;
 pub(crate) const FLAG_NEAR: u8 = 2;
+pub(crate) const FLAG_SMALL: u8 = 4;
+pub(crate) const FLAG_LONGS: u8 = 8;
+/// The length bytes of literals have a section of their own.
+pub(crate) const FLAG_SPLIT: u8 = 16;
+/// Offset symbols hold the three bits below the top one, not the low three.
+pub(crate) const FLAG_HIGH: u8 = 32;
+
+/// A chunk with [`FLAG_SMALL`] has fewer sequences than this.
+pub(crate) const SMALL: usize = 1024;
 
 /// The recent offsets at the start of a block.
 pub(crate) const FIRST_REPS: [u32; 3] = [1, 4, 8];
@@ -116,6 +147,26 @@ pub(crate) static OFFSETS: [u64; 256] = {
     while s <= MAX_OFF_SYM {
         let n = s as u64 >> 3;
         t[s] = ((8 << n | (s as u64 & 7)) - 7) | n << 32;
+        s += 1;
+    }
+    t
+};
+
+/// The same as [`split_offset`] with [`FLAG_HIGH`].
+#[inline(always)]
+pub(crate) fn split_offset_high(off: u32) -> (u8, u32, u32) {
+    let v = off + 7;
+    let n = 31 - v.leading_zeros() - 3;
+    ((n << 3 | (v >> n & 7)) as u8, v & ((1 << n) - 1), n)
+}
+
+/// [`OFFSETS`] with [`FLAG_HIGH`].
+pub(crate) static OFFSETS_HIGH: [u64; 256] = {
+    let mut t = [64 << 32; 256];
+    let mut s = 0;
+    while s <= MAX_OFF_SYM {
+        let n = s as u64 >> 3;
+        t[s] = (((8 | (s as u64 & 7)) << n) - 7) | n << 32;
         s += 1;
     }
     t
@@ -361,16 +412,18 @@ pub(crate) mod tests {
         let mut decoders = [Decoder::default(), Decoder::default().plain()];
         for n in 0..40 {
             for ll in 0..3.min(n + 1) {
-                let mut src = vec![FLAG_NEAR, 100, 0];
+                let mut src = vec![0, 100, 0];
                 huff::raw(&mut src, &[200; 100]);
                 // Two matches at the offset that blocks start with, 1.
-                src.extend([FLAG_NEAR, n, 2]);
+                src.extend([0, n, 2]);
                 let lits: Vec<u8> = (0..n).collect();
                 huff::raw(&mut src, &lits);
                 // No new offsets, one length byte and no long lengths.
                 src.extend([0, 1, 0]);
                 huff::raw(&mut src, &[command(ll as u32, 17, 0), command(0, 218, 0)]);
                 huff::raw(&mut src, &[218 - 18]);
+                huff::raw(&mut src, &[]);
+                src.push(0);
                 let src = src.into_boxed_slice();
 
                 let (used, rest) = lits.split_at(ll as usize);
@@ -411,6 +464,10 @@ pub(crate) mod tests {
             let t = OFFSETS[sym as usize];
             assert_eq!((t >> 32) as u32, bits);
             assert_eq!(t as u32 + (extra << 3), off);
+            let (sym, extra, bits) = split_offset_high(off);
+            let t = OFFSETS_HIGH[sym as usize];
+            assert_eq!((t >> 32) as u32, bits);
+            assert_eq!(t as u32 + extra, off);
             off += 1 + off / 1000;
         }
         assert!(OFFSETS[255] >> 32 == 64);

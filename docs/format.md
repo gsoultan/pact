@@ -1,4 +1,4 @@
-# pressa frame format, version 2 (draft)
+# pressa frame format, version 3 (draft)
 
 All integers are little-endian. `varint` is unsigned LEB128. This format may
 change before v1.0.
@@ -7,36 +7,38 @@ change before v1.0.
 
 | Field        | Size | Meaning                                             |
 |--------------|------|-----------------------------------------------------|
-| magic        | 4    | `PACT`                                              |
-| version      | 1    | `2`                                                 |
-| flags        | 1    | bit 0: blocks carry a CRC-32C; bit 1: content size unknown; other bits must be 0 |
-| block log    | 1    | log2 of the largest raw block, 16 to 26             |
-| content size | 8    | total bytes the frame decompresses to; 0 when bit 1 is set |
+| magic        | 3    | `PAC`                                               |
+| descriptor   | 1    | bit 0: blocks carry a CRC-32C; bit 1: content size unknown; bits 2-5: log2 of the largest raw block, less 16, at most 10; bits 6-7: `3`, the version |
+| content size | 1-10 | varint, the bytes the frame decompresses to; not there with bit 1 |
 | blocks       | ...  | zero or more blocks                                 |
-| end          | 1    | `0xFF`                                              |
+| end          | 1    | `0xFF`, only with bit 1                             |
+
+A frame that says its content size ends when its blocks add up to that.
 
 ## Block
 
 | Field    | Size | Meaning                                            |
 |----------|------|----------------------------------------------------|
-| type     | 1    | `0` raw, `3` bwt, `4` lz, `5` deep (`1` and `2` are retired and refused); 8 more for a bwt, lz or deep block that is filtered |
-| raw len  | 4    | bytes this block expands to, at most 1<<blocklog   |
-| body len | 4    | bytes of body; equals raw len for a raw block, and is less than raw len for any other |
+| type     | 1    | `0` raw, `3` bwt, `4` lz, `5` deep (`1` and `2` are retired and refused); 8 more for a bwt, lz or deep block that is filtered; 16 more if there is a raw len |
+| raw len  | 0-4  | varint, bytes this block expands to, not 0         |
+| body len | 1-4  | varint, bytes of body, not 0 and less than the raw length; not there for a raw block |
 | body     | ...  | raw bytes, or a body of the block's type; in a filtered block, the filter's side information comes first |
 | crc      | 4    | CRC-32C (Castagnoli) of the raw bytes, if flagged  |
 
-Blocks are independent: no match reaches into an earlier block. Encoders and
-decoders may process blocks in parallel. When the content size is known, the
-raw lengths must sum to it.
+A block without a raw len expands to as much as a block can: `1 << blocklog`
+bytes, or all that is left of the content size if that is less. A raw len may
+not be more than that.
 
-A streaming encoder that does not know the total in advance sets flags bit 1
-and writes 0 as the content size; the content size is then the sum of the
-raw lengths. Any block may be shorter than `1 << blocklog`, so a streaming
+Blocks are independent: no match reaches into an earlier block. Encoders and
+decoders may process blocks in parallel.
+
+A streaming encoder that does not know the total in advance sets bit 1 of the
+descriptor; the content size is then the sum of the raw lengths. Any block may be shorter than `1 << blocklog`, so a streaming
 encoder can end a block early to flush what it has. A decoder may stop
-reading at the end byte, so frames can be sent back to back on one stream.
+reading at the end of a frame, so frames can be sent back to back on one stream.
 
 The body of a filtered block expands to other bytes than the block's own, and
-to a few more or fewer. See [Filtered blocks](#filtered-blocks).
+maybe to fewer. See [Filtered blocks](#filtered-blocks).
 
 ## lz body
 
@@ -46,8 +48,9 @@ last sequence, the literals left in the chunk are copied. A match may reach
 back to the start of the block and may overlap what it writes.
 
 ```
-u8       flags: bit 0 literals are deltas, bit 1 offsets are plain u16;
-         other bits must be 0
+u8       flags: bit 0 literals are deltas, bit 1 near chunk, bit 2 small chunk,
+         bit 3 long length bytes in a small chunk, bit 4 split length bytes,
+         bit 5 high offset symbols; other bits must be 0
 varint   literals, at most 2^18
 varint   sequences, at most 2^16; not 0 when there are no literals either
 section  literals
@@ -55,14 +58,84 @@ if sequences > 0:
     varint   new offsets, at most one a sequence
     varint   length bytes, at most two a sequence
     varint   long length bytes, at most eight a sequence
+    if flag bit 4:
+        varint   those of the length bytes that are for literals, at most one a
+                 sequence
     section  commands, one byte a sequence
-    section  length bytes
+    if flag bit 4:
+        section  length bytes for literals
+    section  length bytes, all or the others
     offsets  see below
     bytes    long length bytes
 ```
 
+Near chunks and small ones have another layout, see below. With flag bit 1, no
+other flag but bit 2 may be set.
+
 The encoder ends a chunk after about 256 KiB of raw data; a decoder must not
 rely on that.
+
+A chunk with sequences takes memory to decode: one byte for each symbol of those
+of its sections that are not raw, and 32 or 8 more for literals and for each
+section of length bytes.
+If those are more than 32,768 symbols, the block must go on behind the chunk for
+as many bytes and 64 more. A decoder can then unpack them in the part of its
+output that is still to be written, and needs no large buffers.
+
+### Near chunks
+
+With flag bit 1 nothing is coded, and a chunk has this layout:
+
+```
+u8       flags
+u32      literals
+u24      length bytes, at most 2^24 as the next three
+u24      new offsets
+u24      long length bytes
+u24      sequences; not 0 when there are no literals either
+bytes    literals
+bytes    length bytes
+u16 x n  new offsets, less 1
+bytes    long length bytes
+bytes    commands, one a sequence
+```
+
+With flag bit 2 the five numbers are a varint each, at most 2^24. That is also
+the limit of the number of literals then. The first sequence of a chunk must
+take a new offset. Near chunks neither use nor change the recent offsets of the
+others.
+
+| Bits | Field        | Meaning                                              |
+|------|--------------|------------------------------------------------------|
+| 0-2  | literals     | 0 to 6: the count; 7: 7 plus a length byte           |
+| 3-6  | match length | 0 to 14: the length less 4; 15: 19 plus a length byte |
+| 7    | offset       | 0: that of the sequence before; 1: the next new offset |
+
+Length bytes work as described [below](#commands-and-lengths). All parts must
+be used up exactly.
+
+### Small chunks
+
+With flag bit 2 a chunk has 1 to 1023 sequences and this layout:
+
+```
+u8       flags
+varint   literals, at most 2^18
+varint   sequences
+u8       modes: bits 0-1 literals, 2-3 commands, 4-5 length bytes, 6-7 offset
+         symbols
+bytes    literals, commands, length bytes and offset symbols: sections without
+         their modes
+bytes    extra bits of the offsets
+if flag bit 3:
+    varint   long length bytes, at most eight a sequence
+    bytes    long length bytes
+```
+
+The modes are those of sections, except that 3 here stands for mode 4. How many
+length bytes and new offsets there are follows from the commands, and how many
+bytes of extra bits from the offset symbols. Flag bit 3 must be 0 in other
+chunks, and flag bit 4 in small ones.
 
 ### Commands and lengths
 
@@ -76,8 +149,8 @@ The offset a sequence uses moves to the front of the recent list and the ones
 that were ahead of it move back by one; a new offset pushes the third out. The
 list starts as 1, 4, 8 in each block and carries over from chunk to chunk.
 
-A sequence takes its literal length byte first, then its match length byte. A
-length byte below 224 is the value. A larger one takes more bytes, little
+A sequence takes its literal length byte first, then its match length byte, from
+the same section or, with flag bit 4, each from its own. A length byte below 224 is the value. A larger one takes more bytes, little
 endian, from the long length bytes:
 
 | Length byte `b` | Long bytes `x` | Value                              |
@@ -89,13 +162,12 @@ endian, from the long length bytes:
 
 ### Offsets
 
-With flag bit 1 set, each new offset is a u16.
-
-Otherwise the offsets are a section of symbols, one a new offset, then a varint
+The new offsets are a section of symbols, one a new offset, then a varint
 `n` and `n` bytes of extra bits. An offset is sent as `v = off + 7`. With `t`
 the position of the top bit of `v`, the symbol is `(t - 3) * 8 + (v & 7)`, and
 the `t - 3` bits of `v` between its top bit and its low three bits are the
-extra bits. Symbols above 191 are not valid. The extra bits are packed LSB
+extra bits. With flag bit 5, the symbol is `(t - 3) * 8` plus the three bits below
+the top one, and the `t - 3` bits below those are the extra bits. Symbols above 191 are not valid. The extra bits are packed LSB
 first, from the first byte on, and must need exactly `n` bytes.
 
 An offset of 0, or one that reaches before the block, is not valid. The
@@ -120,15 +192,20 @@ A section holds a known number of bytes `n`, called symbols here.
 | 1    | one byte, repeated `n` times                                      |
 | 2    | code lengths, then streams                                        |
 | 3    | streams, coded with the code of the last mode 2 section of the same kind in this block |
+| 4    | streams, coded with the fixed code of the kind; not in a deep body |
+| 5    | a map, the lengths of up to four codes, then streams coded with those |
 
 The mode is one byte. The kinds are literals, commands, length bytes and offset
-symbols, and in a deep body the shares count as literals. Modes 2 and 3 need at
-least 32 symbols, and mode 3 needs an earlier mode 2 section. A section of 0
+symbols, and length bytes for literals where those have a section of their own.
+In a deep body the shares count as literals. Modes 2 and 3 need at
+least 32 symbols, mode 4 at least 8, mode 5 at least 1024, and mode 3 needs an earlier mode 2
+section. A section of 0
 symbols still has its mode byte, and in mode 1 the byte after it.
 
-**Streams.** There are `s = 8` streams when `n` is 1024 or more, and otherwise
-2. First come the lengths of all but the last stream, a u16 each, then the
-length of all streams together, 3 bytes, then the streams. With
+**Streams.** There are `s = 8` streams when `n` is 1024 or more, 2 when it is 128
+or more, and otherwise one. With eight, first come the lengths of all but the
+last stream, a u16 each, then the length of all streams together, 3 bytes, then
+the streams. Otherwise the lengths come first as varints, at most 1024 each. With
 `q = ceil(n / s)`, stream `j` holds symbols `j*q` to `min((j+1)*q, n)`.
 
 A stream is backward. The writer appends the last symbol's code first, least
@@ -142,6 +219,12 @@ code. Codes are canonical, with the longer codes at the low values: sort the
 symbols by length, longest first, ties by symbol value, and give each the next
 free value, counted in units of its own length.
 
+**Codes by the symbol before.** In mode 5 the code of a symbol depends on the one
+before it in the same stream, or 0 for the first of a stream. The map is a u16
+with two bits for each value of the top three bits of that symbol, lowest first:
+the number of the code. After it come the code lengths of codes 0 up to the
+highest number in the map. Mode 3 does not refer to these.
+
 **Code lengths.** One byte `max`, the highest symbol present, one byte with the
 number of bytes that follow, then a forward bit stream, LSB first. It starts
 with 14 lengths of 3 bits for a small code of up to 7 bits, built the same way
@@ -149,6 +232,9 @@ and written with the most significant bit of each code first. Then come the
 lengths of symbols 0 to `max` in that code: 0 to 11 are a length, 12 means 2 to
 9 absent symbols (3 more bits), and 13 means 10 to 137 of them (7 more bits).
 They must end exactly at `max`.
+
+**Fixed codes.** There is one for each of the kinds literals, commands, length
+bytes and offset symbols, but none for length bytes of literals. Their code lengths are in `src/fixed.rs`.
 
 ## deep body
 
@@ -159,7 +245,8 @@ coded with the help of a model that learns from what the block has had so far.
 
 ```
 u8        flags: bit 0 plain literals are deltas, bit 1 weights follow, bit 2
-          starts for literals follow; other bits must be 0
+          starts for literals follow, bits 3, 4 and 5 commands, length bytes
+          and offset symbols have fixed codes; other bits must be 0
 u8        s: runs of this many literals or more are plain; 0: none are
 varint    sequences, at most 2^16
 varint    literals after the last sequence, at most 2^18; not 0 when there are
@@ -174,6 +261,13 @@ if flag bit 2:
     section   272 shares, see Starts
 u64 x 4   states, each in 2^31 to 2^63-1
 u32 x n   words
+if flag bit 3:
+    section   commands
+if flag bit 4:
+    section   length bytes for runs
+    section   length bytes for matches
+if flag bit 5:
+    section   offset symbols
 if plain literals > 0:
     section   plain literals
 bytes     extra bits of offsets
@@ -182,10 +276,11 @@ bytes     long length bytes
 
 The states and words hold four lists, one after the other: a command for each
 sequence, the length bytes, the symbols of new offsets, and the literals that
-are not plain. How many length bytes and new offsets there are follows from the
-commands. All literals of a run are plain or none is, and the literals after
-the last sequence are a run, too. Plain literals may be deltas, as in an lz
-body; the others never are.
+are not plain. A list with a fixed code is in its sections instead, and the
+model neither sees nor learns any of it. How many length bytes and new offsets
+there are follows from the commands. All literals of a run are plain or none is,
+and the literals after the last sequence are a run, too. Plain literals may be
+deltas, as in an lz body; the others never are.
 
 | Bits | Field        | Meaning                                              |
 |------|--------------|------------------------------------------------------|
@@ -288,63 +383,86 @@ or 0 at the start of a lane. `hi(x)` and `lo(x)` are the halves of `x`.
 | length byte, low | `m`, `high`, whether `high = hi(c)`, `lo(c)` | `m`, `high`, `k` |
 | offset symbol, high | `e`, `l` | `c >> 3`, the smaller of `e` and 3 |
 | offset symbol, low | `high`, `e` | `high`, `c & 7` |
-| literal, high | `first`, `hi(p1)`, `hi(p2)`, `hi(r)` | `first`, `r` |
-| literal, low | `p1`, `high` | `first`, `r`, `high` |
+| literal, high | `first`, `hi(p)`, `hi(r)` | `first`, `r` |
+| literal, low | `first`, `hi(r)`, `high` | `first`, `r`, `high` |
 
 - `m` is whether the length byte is for a match, and `k` is the high half of
   its command.
 - `l` is bits 4 and 5 of the command that the offset belongs to, and `e` is a
   class for its bits 0 to 3: 0 to 5 are classes of their own, 6 to 13 are class
   6, and 14 and 15 are class 7.
-- `p1` and `p2` are the last byte of the output and the one before it, and `r`
-  is the one at the most recent offset, as for delta literals. They are 0 where
-  that is before the block.
 - `first` is whether the literal is the first of its run.
+- `p` is the last byte of the output if the literal is the first of its run, and
+  else the one before that. `r` is the one at the most recent offset, as for
+  delta literals. They are 0 where that is before the block.
 
 ## bwt body
 
 A bwt block expands to at most 16,777,214 bytes.
 
 ```
-u32 x K  piece rows, little endian, each in 1..=raw len
-chunks   coded transform
+u32      length of the text in the low 24 bits; shortest repeat in the others
+u32 x K  piece rows, little endian, each in 1..=length of the text
+words    coded transform
 ```
 
-The transform is the Burrows-Wheeler transform of the block: the last column
-of its sorted rotations, with the suffixes ordered as if the block ended in a
-symbol smaller than every byte. The block is cut into K pieces: one below
-65,536 bytes, and otherwise 8 pieces of `2 * ceil(raw len / 16)` bytes, the
+If the shortest repeat is 0, the text is the block. Otherwise it is the block
+without its long repeats, see below, and no longer than the block.
+
+The transform is the Burrows-Wheeler transform of the text: the last column
+of its sorted rotations, with the suffixes ordered as if the text ended in a
+symbol smaller than every byte. The text is cut into K pieces: one below
+65,536 bytes, and otherwise 8 pieces of `2 * ceil(length / 16)` bytes, the
 last one shorter. Piece row `i` is the row of the rotation that starts at the
 piece's first byte, so row 0 is the primary index. A decoder may walk the
 pieces side by side.
 
 The transform is coded as a list of runs. Each run is, in order:
 
-1. a yes/no answer: is its byte the one from before the last run?
-2. if not, the byte, as two 16-way symbols, high half first;
-3. its length, as a 16-way symbol and that symbol's plain bits.
+1. its byte, as 8 yes/no answers: the bits, high one first;
+2. the class of its length, as one answer for each class from 0 on, "is it
+   this one?", up to the first yes or class 14;
+3. the plain bits of that class, high one first.
 
-| Length symbol | 0 to 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
+| Class | 0 to 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
 |---|---|---|---|---|---|---|---|---|---|
 | Shortest length | 1 to 8 | 9 | 11 | 15 | 23 | 39 | 71 | 135 | 391 |
 | Plain bits | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 8 | 15 |
 
 A run longer than 33,158 bytes is cut into several.
 
-The runs are coded in chunks of 32,768, the last one shorter. A chunk is a
-u64 rANS state followed by u32 words. The state starts in 2^31 to 2^63-1.
-Probabilities are out of 2^15. To read a span `[start, start + width)`, take
-`v`, the low 15 bits of the state, find the span that holds it, and set the
-state to `width * (state >> 15) + v - start`; if that is below 2^31, shift it
-up 32 bits and add the next word. `n` plain bits are a span of width
-`2^(15-n)`. The state is exactly 2^31 at the end of a chunk, and the last
-chunk ends at the end of the body.
+The answers are coded as one number with a binary arithmetic coder, in u32
+words, high word first. The decoder keeps a `range`, 2^64-1 at first, and
+`code`, the first two words. For an answer with the probability `p` of a yes,
+out of 2^15, it takes `part = (range >> 15) * p`. The answer is yes if `code`
+is below `part`, and then `range` is `part`; otherwise it takes `part` off both.
+If `range` is then below 2^32, it shifts both up 32 bits and adds the next word
+to `code`. A plain bit has `p` at 2^14. The body ends with the word before the
+last that the decoder asked for; that one reads as 0.
 
-The spans come from an adaptive model that the decoder mirrors exactly. Its
-tables, contexts, update rules and constants are part of the format;
-`src/cm.rs` is their definition until the format is frozen. A decoder rejects
-a body shorter than raw len / 32768, a run that passes the end of the block,
-and a chunk that breaks the rules above.
+The probabilities come from an adaptive model that the decoder mirrors exactly.
+Its tables, contexts, update rules and constants are part of the format;
+`src/cm.rs` is their definition until the format is frozen. A decoder rejects a
+body no longer than raw len / 32768, a run that passes the end of the text, and
+a body that is not as long as its answers need.
+
+### Long repeats
+
+The text starts with the first 4 bytes of the block. After that the decoder
+keeps a table of 2^17 places in the block, all 0 at first. Before each step it
+takes the 4 bytes before its place as a little-endian number, multiplies by
+0x9E3779B1 modulo 2^32, and uses the high 17 bits to find an entry. It reads
+that entry and puts its place there. Then it takes a byte from the text:
+
+- Any but F2 is the next byte of the block.
+- F2 FF stands for the byte F2.
+- F2 and a byte `b` below 80 is a copy of `b` plus the shortest repeat bytes
+  from the place the entry had.
+- F2, `b` from 80 to FE and a byte `c` is a copy of
+  `128 + 256 * (b - 128) + c` plus the shortest repeat bytes from there.
+
+A decoder rejects a copy from an entry that was 0 and one that passes the end of
+the block, and the block and the text must end together.
 
 ## Filtered blocks
 
@@ -396,8 +514,12 @@ is in the block, and the first record of a table starts less than one record
 into the run, or less than 4 KiB for unwind entries. With `raw` for the block's
 raw length, the main stream has
 `raw - 8 * wides - 4 * (imms + disps + addrs + calls + jumps)` bytes. A
-filtered block has at most `raw + floor(raw / 8)` bytes, and no count of units
-is above `raw / 5`.
+filtered block has at most `raw` bytes, and no count of units
+is above `raw / 5`. The operands, `raw` less the length of the main stream, take
+at most `floor(raw / 2)` bytes, and together with 16 bytes for each record of any
+one run of relocations at most `floor(raw / 4) * 3`. So a decoder can put the
+filtered block at the end of its output, move the operands out of there, and
+restore the block in place: what it writes never gets ahead of the main stream.
 
 What is between the runs goes to the main stream as it is. The runs must use up
 all streams exactly.
@@ -428,6 +550,9 @@ distance in the code fits in 16 bits, signed, and else 0xFFFE. After 0xFFFE,
 `last` stays what it was: it follows the jumps within a function, not those out
 of it. A decoder takes any unit from 0xFF00 on for one of these two, by its
 lowest bit.
+
+If `jumps` is empty, `fars` has the targets of all jumps. An encoder does that
+where most jumps are far and the filtered block would be longer than the block.
 
 ### Lengths of x86 instructions
 

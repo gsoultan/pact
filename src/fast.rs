@@ -7,7 +7,7 @@
 //! What can make a match better sits behind branches that are rarely taken:
 //! the CPU then goes on with the next search before it knows the answer.
 
-use crate::lz::{CHUNK, FIRST_REPS};
+use crate::lz::FIRST_REPS;
 use crate::lzenc::Sink;
 use crate::parse::Bytes;
 use std::hint::select_unpredictable;
@@ -16,30 +16,34 @@ use std::hint::select_unpredictable;
 const LOG: u32 = 14;
 /// The same for blocks of up to [`SHORT`] bytes, where clearing a large table
 /// would take longer than all the rest.
-const SHORT_LOG: u32 = 11;
+const SHORT_LOG: u32 = 12;
 const SHORT: usize = 1 << 13;
+/// How many bits of the text go into a hash: seven bytes. With fewer there
+/// would be more matches, but short ones that save little and take as long as
+/// any.
+const OF: u32 = 56;
+/// The same for inputs of up to [`PIECE`] bytes, which have fewer long matches.
+const OF_PIECE: u32 = 40;
+const PIECE: usize = 1 << 17;
 /// Pairs move one byte further apart for every so many without a match.
 const SKIP: usize = 128;
 /// The search stops this far from the end of the block, where it can still
 /// read whole vectors.
 const END: usize = 48;
-/// Where a chunk may end at the latest. A match can start one byte later, and
-/// the literals before it have to fit.
-const LAST: usize = CHUNK - 1;
 /// What empty table slots hold. A real position needs no check that there is
 /// one, and from here on eight bytes may be read before it.
 const FIRST: usize = 8;
 
-/// Positions by the hash of the seven bytes there.
-struct Table<'a, const LOG: u32> {
+/// Positions by the hash of the low `OF` bits there.
+struct Table<'a, const LOG: u32, const OF: u32> {
     slots: &'a mut [u32],
 }
 
-impl<const LOG: u32> Table<'_, LOG> {
+impl<const LOG: u32, const OF: u32> Table<'_, LOG, OF> {
     #[inline(always)]
     fn hash(&self, v: u64) -> usize {
-        // Only the low seven bytes of `v` reach the product.
-        (v.wrapping_mul(0x9E37_79B1_85EB_CA87 << 8) >> (64 - LOG)) as usize
+        // Only the low `OF` bits of `v` reach the product.
+        (v.wrapping_mul(0x9E37_79B1_85EB_CA87 << (64 - OF)) >> (64 - LOG)) as usize
     }
 
     /// # Safety
@@ -84,17 +88,19 @@ impl Fast {
     /// The input must have at least 64 bytes.
     pub(crate) fn run(&mut self, out: &mut Sink) {
         if out.src.len() <= SHORT {
-            self.run_with::<SHORT_LOG>(out);
+            self.run_with::<SHORT_LOG, OF_PIECE>(out);
+        } else if out.src.len() <= PIECE {
+            self.run_with::<LOG, OF_PIECE>(out);
         } else {
-            self.run_with::<LOG>(out);
+            self.run_with::<LOG, OF>(out);
         }
     }
 
     #[inline(always)]
-    fn run_with<const LOG: u32>(&mut self, out: &mut Sink) {
+    fn run_with<const LOG: u32, const OF: u32>(&mut self, out: &mut Sink) {
         self.slots.clear();
         self.slots.resize(1 << LOG, FIRST as u32);
-        let mut t = Table::<LOG> {
+        let mut t = Table::<LOG, OF> {
             slots: &mut self.slots,
         };
         let i = match self.fast_x86 {
@@ -102,7 +108,7 @@ impl Fast {
             #[cfg(target_arch = "x86_64")]
             true => unsafe { search_x86(out, &mut t) },
             // SAFETY: this asks nothing of the CPU.
-            _ => unsafe { search::<LOG, false>(out, &mut t) },
+            _ => unsafe { search::<LOG, OF, false>(out, &mut t) },
         };
         rest(out, &mut t, i);
     }
@@ -115,9 +121,12 @@ impl Fast {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 #[inline(never)]
-unsafe fn search_x86<const LOG: u32>(out: &mut Sink, t: &mut Table<LOG>) -> usize {
+unsafe fn search_x86<const LOG: u32, const OF: u32>(
+    out: &mut Sink,
+    t: &mut Table<LOG, OF>,
+) -> usize {
     // SAFETY: as the caller promises.
-    unsafe { search::<LOG, true>(out, t) }
+    unsafe { search::<LOG, OF, true>(out, t) }
 }
 
 /// How many of the 32 bytes at `a` equal those at `b`, up to the first that
@@ -158,14 +167,18 @@ fn longer(s: Bytes, a: usize, b: usize) -> usize {
 /// # Safety
 /// The CPU must have what `V3` says.
 #[inline(always)]
-unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<LOG>) -> usize {
+unsafe fn search<const LOG: u32, const OF: u32, const V3: bool>(
+    out: &mut Sink,
+    t: &mut Table<LOG, OF>,
+) -> usize {
     let s = Bytes(out.src);
     let limit = s.0.len() - END;
-    let mut w = out.cursor();
+    // Where the chunk or the search ends. A match can start one byte later, and
+    // the literals before it have to fit.
+    let stop_at = |i: usize, more: usize| limit.min(i + more - 1);
     let (mut r0, mut r1) = (FIRST_REPS[0] as usize, FIRST_REPS[1] as usize);
-    // The end of the last match, and where the chunk or the search ends.
+    // The end of the last match.
     let mut anchor = 0;
-    let mut stop = limit.min(LAST);
     let mut i = FIRST + 1;
     // SAFETY: `i` and `i + 1` are below `stop`, and `j` is at most `stop`,
     // which is at most `limit`. So there are END bytes to read from each. The
@@ -175,10 +188,13 @@ unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<L
     // to the table that made them.
     //
     // What the cursor asks for: a search starts below `stop - 2`, and at least
-    // 4 bytes after the one before, so a chunk gets at most CHUNK / 4
-    // sequences; and a match starts at `stop + 1` at the latest, so there are
-    // at most LAST + 1 literals before it.
+    // 4 bytes after the one before, so there is at most a sequence for each 4
+    // bytes that `more_at` allowed; and a match starts at `stop + 1` at the
+    // latest, so its literals are within what was allowed, too.
     unsafe {
+        let w = out.cursor();
+        let (mut w, more) = out.more_at(w, &mut anchor, 0);
+        let mut stop = stop_at(0, more);
         'block: while i + 2 < stop {
             let mut step = 2;
             let mut next = (i + SKIP).min(stop - 2);
@@ -226,9 +242,9 @@ unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<L
                 if i + step >= limit {
                     break 'block;
                 }
-                w = out.end_at(w, anchor, i);
-                anchor = i;
-                stop = limit.min(i + LAST);
+                let more;
+                (w, more) = out.more_at(w, &mut anchor, i);
+                stop = stop_at(i, more);
                 next = i;
             };
             let mut len = same::<V3>(s, from, at);
@@ -262,8 +278,9 @@ unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<L
                 if i + 2 >= limit {
                     break;
                 }
-                w = out.end_at(w, i, i);
-                stop = limit.min(i + LAST);
+                let more;
+                (w, more) = out.more_at(w, &mut anchor, i);
+                stop = stop_at(i, more);
             }
             t.set(t.hash(s.u64(at + 2)), at + 2);
             t.set(t.hash(s.u64(i - 2)), i - 2);
@@ -279,8 +296,9 @@ unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<L
                     if i + 2 >= limit {
                         break 'block;
                     }
-                    w = out.end_at(w, i, i);
-                    stop = limit.min(i + LAST);
+                    let more;
+                    (w, more) = out.more_at(w, &mut anchor, i);
+                    stop = stop_at(i, more);
                 }
             }
         }
@@ -291,7 +309,7 @@ unsafe fn search<const LOG: u32, const V3: bool>(out: &mut Sink, t: &mut Table<L
 
 /// The same for the last bytes of the block, one position at a time.
 #[inline(never)]
-fn rest<const LOG: u32>(out: &mut Sink, t: &mut Table<LOG>, mut i: usize) {
+fn rest<const LOG: u32, const OF: u32>(out: &mut Sink, t: &mut Table<LOG, OF>, mut i: usize) {
     let s = Bytes(out.src);
     while i + 8 < s.0.len() {
         let rep = out.reps()[0] as usize;
@@ -324,6 +342,9 @@ mod tests {
     use crate::lzdec::Decoder;
     use crate::lzenc::Encoder;
     use crate::testrng::Rng;
+
+    /// The literals a chunk can hold, and four times its sequences.
+    const CHUNK: usize = crate::lz::CHUNK / 2;
 
     /// Level 2 with and without the code for newer CPUs, and a decoder.
     struct Pair(Encoder, Encoder, Decoder);
