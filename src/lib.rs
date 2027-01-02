@@ -136,6 +136,7 @@ const MAX_HISTORY_LOG: u32 = 22;
 
 /// Why a frame could not be decompressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// The input is not a valid pressa frame, or is larger than allowed.
     Corrupt,

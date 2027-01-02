@@ -5,7 +5,7 @@ Its goal is to beat today's best general-purpose codecs on the ratio and
 speed trade-off, while keeping CPU and memory low. It is also meant to serve
 real-time uses, such as screen sharing in Argus.
 
-**Status: 0.1.0, format version 3.** The format can still change before 1.0, and
+**Status: 0.2.0, format version 3.** The format can still change before 1.0, and
 a new version may not read files made by an older one. Keep the originals, or
 the version that made the files. The numbers below are honest, including the
 ones pressa loses.
@@ -51,7 +51,7 @@ pressa needs Rust 1.88 or newer.
 
 ```toml
 [dependencies]
-pressa = "0.1"
+pressa = "0.2"
 # or the newest code:
 # pressa = { git = "https://github.com/gsoultan/pressa" }
 ```
@@ -638,7 +638,7 @@ to crates.io. It needs a crates.io token in the repository secret
 `CARGO_REGISTRY_TOKEN`:
 
 ```sh
-git tag v0.1.0 && git push origin v0.1.0                              # pressa
+git tag v0.2.0 && git push origin v0.2.0                              # pressa
 git tag pressa-screen-v0.1.0 && git push origin pressa-screen-v0.1.0  # pressa-screen
 ```
 
