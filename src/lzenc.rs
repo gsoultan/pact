@@ -4,9 +4,11 @@
 use crate::dict;
 use crate::fixed::{self, FIXED};
 use crate::huff;
+use crate::learnt;
 use crate::lz::*;
 use crate::parse::{self, Parser};
 use crate::varint;
+use std::ops::Range;
 
 /// Compresses blocks. Keep one per thread to reuse its tables.
 pub(crate) struct Encoder {
@@ -51,11 +53,34 @@ impl Encoder {
         from: usize,
         max: usize,
     ) -> bool {
+        self.encode_block(dst, src, from..src.len(), max)
+    }
+
+    /// The same for a block with what it may refer to, where `text` has at least
+    /// [`parse::ROOM`] bytes more after it. What these are does not matter.
+    pub(crate) fn encode_with_room(
+        &mut self,
+        dst: &mut Vec<u8>,
+        text: &[u8],
+        block: Range<usize>,
+        max: usize,
+    ) -> bool {
+        assert!(text.len() - block.end >= parse::ROOM);
+        self.encode_block(dst, text, block, max)
+    }
+
+    fn encode_block(
+        &mut self,
+        dst: &mut Vec<u8>,
+        text: &[u8],
+        block: Range<usize>,
+        max: usize,
+    ) -> bool {
         match self.fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
-            true => unsafe { self.encode_x86(dst, src, from, max) },
-            _ => self.encode_any(dst, src, from, max),
+            true => unsafe { self.encode_x86(dst, text, block, max) },
+            _ => self.encode_any(dst, text, block, max),
         }
     }
 
@@ -68,20 +93,27 @@ impl Encoder {
     unsafe fn encode_x86(
         &mut self,
         dst: &mut Vec<u8>,
-        src: &[u8],
-        from: usize,
+        text: &[u8],
+        block: Range<usize>,
         max: usize,
     ) -> bool {
-        self.encode_any(dst, src, from, max)
+        self.encode_any(dst, text, block, max)
     }
 
     #[inline(always)]
-    fn encode_any(&mut self, dst: &mut Vec<u8>, src: &[u8], from: usize, max: usize) -> bool {
+    fn encode_any(
+        &mut self,
+        dst: &mut Vec<u8>,
+        text: &[u8],
+        block: Range<usize>,
+        max: usize,
+    ) -> bool {
         let start = dst.len();
-        self.chunks.begin(from, src.len(), start + max);
+        self.chunks.begin(block.start, block.end, start + max);
         let mut out = Sink {
             c: &mut self.chunks,
-            src,
+            src: &text[..block.end],
+            text,
             dst,
         };
         self.parser.run(&mut out);
@@ -148,6 +180,8 @@ pub(crate) struct Chunks {
     /// What the length of the output must stay below, and whether it cannot.
     end: usize,
     full: bool,
+    /// What blocks that follow each other have learnt. Other blocks have none.
+    learnt: Option<Box<learnt::Encoder>>,
     /// The length of the input.
     len: usize,
     reps: [u32; 3],
@@ -197,6 +231,7 @@ impl Chunks {
             runs: vec![0; if style.split { max_seqs + 1 } else { 0 }].into(),
             end: 0,
             full: false,
+            learnt: None,
             len: 0,
             reps: FIRST_REPS,
             borrowed: 0,
@@ -214,6 +249,10 @@ impl Chunks {
         }
         for (c, fixed) in self.codes.iter_mut().zip(fixed::codes(from)) {
             c.use_fixed(fixed);
+        }
+        if let Some(l) = &mut self.learnt {
+            // The block before may have come to nothing.
+            l.forget();
         }
         self.clear();
         (self.len, self.end, self.full) = (len, end, false);
@@ -368,6 +407,10 @@ impl Chunks {
         if lits.len() + cmds.len() == 0 {
             return;
         }
+        if self.learnt.is_some() && cmds.len() < SMALL {
+            // SAFETY: as the caller promises.
+            return unsafe { self.write_linked::<V3>(dst, from, to) };
+        }
         let gain = self.style.min_gain;
         let quick = self.style.quick;
         let mut flags = 0;
@@ -507,6 +550,118 @@ impl Chunks {
             out.bytes(longs);
         }
         self.full = out.full;
+    }
+}
+
+impl Chunks {
+    /// Writes a chunk with few sequences of a block that follows others; see
+    /// `linked`.
+    ///
+    /// # Safety
+    /// With `V3`, the CPU must have AVX2.
+    #[inline(always)]
+    unsafe fn write_linked<const V3: bool>(&mut self, dst: &mut Vec<u8>, from: Mark, to: Mark) {
+        let start = dst.len();
+        let learnt = self.learnt.as_mut().unwrap();
+        let lits = &self.lits[from.lits..to.lits];
+        let cmds = &self.cmds[from.seqs..to.seqs];
+        let offs = &self.offs[from.offs..to.offs];
+        let longs = &self.longs[from.longs..to.longs];
+        let more = self.from + to.raw < self.len;
+        let mut head = FLAG_SMALL;
+        dst.push(0);
+        if more {
+            head |= FLAG_MORE;
+            dst.extend_from_slice(&[0; 3]);
+        }
+        varint::put(dst, cmds.len() as u64);
+        if !cmds.is_empty() {
+            // The length bytes are written once, so they can be moved.
+            let (r, l) =
+                split_lengths(cmds, &mut self.lens[from.lens..to.lens + 1], &mut self.runs);
+            let (runs, lens) = (&self.runs[..r], &self.lens[from.lens..from.lens + l]);
+            self.off_syms.clear();
+            self.off_syms
+                .extend(offs.iter().map(|&off| split_offset(off).0));
+            let all = [
+                (learnt::COMMANDS, cmds),
+                (learnt::RUNS, runs),
+                (learnt::LENGTHS, lens),
+                (learnt::OFFSETS, &self.off_syms),
+            ];
+            if cmds.len() < TWO_FROM {
+                write_symbols::<1>(dst, learnt, all, offs, 0);
+            } else {
+                // The length of the first stream takes two bytes.
+                let at = dst.len();
+                dst.extend_from_slice(&[0; 2]);
+                write_symbols::<2>(dst, learnt, all, offs, 0);
+                let len = (dst.len() - at - 2) as u16;
+                dst[at..at + 2].copy_from_slice(&len.to_le_bytes());
+                write_symbols::<2>(dst, learnt, all, offs, 1);
+            }
+            for (kind, syms) in all {
+                learnt.add(kind, syms);
+            }
+        }
+        if !longs.is_empty() {
+            head |= FLAG_LONGS;
+            varint::put(dst, longs.len() as u64);
+            dst.extend_from_slice(longs);
+        }
+        if head & (FLAG_MORE | FLAG_LONGS) != 0 {
+            varint::put(dst, lits.len() as u64);
+        }
+        let gain = if self.style.quick { 32 } else { 0 };
+        let mut codes = Some(learnt.literals());
+        let mut coded = lits;
+        if self.style.delta && lits.len() >= 64 && !is_text(lits) {
+            let deltas = &self.deltas[from.lits..to.lits];
+            // They have to bring a code of their own.
+            let more = 8 * (40 + lits.len() as u64 / 64);
+            if huff::estimate(deltas) + more < huff::estimate(lits) {
+                head |= FLAG_DELTA;
+                (coded, codes) = (deltas, None);
+            }
+        }
+        // SAFETY: as the caller promises.
+        let mode = unsafe { self.codes[0].encode_open::<V3>(dst, coded, codes, gain) };
+        if head & FLAG_DELTA == 0 && mode != huff::MODE_RLE {
+            learnt.add_literals(lits);
+        }
+        dst[start] = head | mode << MODE_AT;
+        if more {
+            let len = (dst.len() - start - 4) as u32;
+            dst[start + 1..start + 4].copy_from_slice(&len.to_le_bytes()[..3]);
+        }
+        self.full = dst.len() >= self.end;
+    }
+}
+
+impl Encoder {
+    /// Gets ready for blocks that follow each other, the first of which comes
+    /// after the dictionary, or starts over with those.
+    pub(crate) fn link(&mut self, log: u32) {
+        match &mut self.chunks.learnt {
+            Some(l) => l.reset(),
+            l => *l = Some(Box::new(learnt::Encoder::new())),
+        }
+        if self.chunks.runs.is_empty() {
+            self.chunks.runs = vec![0; self.chunks.max_seqs + 1].into();
+        }
+        self.parser.link(log);
+    }
+
+    /// The last block that was encoded counts: the next one may build on it.
+    pub(crate) fn commit(&mut self) {
+        if let Some(l) = &mut self.chunks.learnt {
+            l.commit();
+        }
+    }
+
+    /// What was at `by` in the text before is at its start now.
+    pub(crate) fn slide(&mut self, by: usize) {
+        self.parser.slide(by);
     }
 }
 
@@ -802,6 +957,91 @@ impl LowBits {
     }
 }
 
+/// Appends stream `k` of `S`, which has every `S`th symbol of each kind, and the
+/// offsets' extra bits after their symbols.
+#[inline(always)]
+fn write_symbols<const S: usize>(
+    dst: &mut Vec<u8>,
+    learnt: &learnt::Encoder,
+    all: [(usize, &[u8]); 4],
+    offs: &[u32],
+    k: usize,
+) {
+    // At most 11 bits for a symbol, and 23 more for an offset.
+    dst.reserve(all.iter().map(|a| 2 * a.1.len()).sum::<usize>() + 3 * offs.len() + 16);
+    let of = |kind: usize| learnt.code(kind);
+    // SAFETY: that is room for all of them and a word more. A word is flushed in
+    // time: at most 44 or 34 bits are added to 7.
+    unsafe {
+        let mut w = HighBits {
+            p: dst.as_mut_ptr().add(dst.len()),
+            acc: 0,
+            n: 0,
+        };
+        for &(kind, syms) in &all[..3] {
+            let codes = of(kind);
+            for some in syms.chunks(4 * S) {
+                for &s in some.iter().skip(k).step_by(S) {
+                    w.code(codes[s as usize]);
+                }
+                w.flush();
+            }
+        }
+        let (kind, syms) = all[3];
+        let codes = of(kind);
+        for (&s, &off) in syms.iter().zip(offs).skip(k).step_by(S) {
+            let (_, x, bits) = split_offset(off);
+            w.code(codes[s as usize]);
+            w.push(x as u64, bits);
+            w.flush();
+        }
+        let len = w.p.offset_from(dst.as_ptr()) as usize + (w.n > 0) as usize;
+        dst.set_len(len);
+    }
+}
+
+/// A bit stream being written, first bits highest.
+struct HighBits {
+    p: *mut u8,
+    /// The last `n` bits are not written yet.
+    acc: u64,
+    n: u32,
+}
+
+impl HighBits {
+    /// Adds the `k` bits of `x`. At most 64 may wait.
+    #[inline(always)]
+    fn push(&mut self, x: u64, k: u32) {
+        debug_assert!(k < 64 && x >> k == 0 && self.n + k <= 64);
+        self.acc = self.acc << k | x;
+        self.n += k;
+    }
+
+    /// Adds a code as `huff` has them: in the top bits, with its length in the
+    /// low ones.
+    #[inline(always)]
+    fn code(&mut self, c: u64) {
+        let k = c as u32 & 63;
+        self.push(c >> (64 - k), k);
+    }
+
+    /// Writes all but at most 7 bits.
+    ///
+    /// # Safety
+    /// Eight bytes must be writable at `p`.
+    #[inline(always)]
+    unsafe fn flush(&mut self) {
+        // In two steps, since there may be none.
+        let w = (self.acc << 1) << (63 - self.n);
+        // SAFETY: the caller vouches for the bytes.
+        unsafe {
+            self.p.cast::<[u8; 8]>().write_unaligned(w.to_be_bytes());
+            self.p = self.p.add((self.n >> 3) as usize);
+        }
+        self.n &= 7;
+    }
+}
+
 /// Where the next parts of a chunk go, for a parser that keeps them in
 /// registers.
 #[derive(Clone, Copy)]
@@ -815,11 +1055,19 @@ pub(crate) struct Cursor {
 /// Where a parser sends its sequences.
 pub(crate) struct Sink<'a> {
     c: &'a mut Chunks,
+    /// The block, and what it may refer to.
     pub(crate) src: &'a [u8],
+    /// The same, with [`parse::ROOM`] bytes more or nothing.
+    pub(crate) text: &'a [u8],
     dst: &'a mut Vec<u8>,
 }
 
 impl Sink<'_> {
+    /// What blocks before this one have taught, if they count.
+    pub(crate) fn learnt(&self) -> Option<&learnt::Encoder> {
+        self.c.learnt.as_deref()
+    }
+
     /// Input position after the last sequence: where its literals start.
     #[inline(always)]
     pub(crate) fn at(&self) -> usize {

@@ -9,7 +9,7 @@ use crate::bwt::prefetch;
 use crate::dict;
 use crate::lz::FIRST_REPS;
 use crate::lzenc::Sink;
-use crate::parse::{Bytes, END};
+use crate::parse::{Bytes, END, ROOM, slid};
 use std::hint::select_unpredictable;
 
 /// Positions with the same hash, newest first. The bits above a position hold
@@ -18,7 +18,19 @@ type Row<const WAYS: usize> = [u32; WAYS];
 
 /// The table, kept between blocks.
 #[derive(Default)]
-pub(crate) struct Rows(Vec<u32>);
+pub(crate) struct Rows {
+    table: Vec<u32>,
+    /// For blocks that follow each other. The table then outlasts a block.
+    linked: Option<Linked>,
+}
+
+#[derive(Clone, Copy)]
+struct Linked {
+    log: u32,
+    pos_bits: u32,
+    /// The first position not in the table yet.
+    next: usize,
+}
 
 /// Bytes that go into a hash.
 const HASHED: u32 = 5;
@@ -51,17 +63,19 @@ struct Found {
 
 impl Found {
     /// Becomes the match of the text at `i` with that at `p` if it is better.
-    /// `cost` is what its offset takes off its score.
+    /// `cost` is what its offset takes off its score, and `end` where it ends at the
+    /// latest.
     ///
     /// # Safety
     /// `p <= i` and `i + 32 <= len`.
     #[inline(always)]
-    unsafe fn offer(&mut self, s: Bytes, i: usize, p: usize, cost: i32) {
+    unsafe fn offer(&mut self, (s, end): (Bytes, usize), i: usize, p: usize, cost: i32) {
         // SAFETY: as the caller promises.
         let mut len = unsafe { s.common32(p, i) } as usize;
         if len == 32 {
             len += s.common(p + 32, i + 32);
         }
+        len = len.min(end - i);
         let score = len as i32 * WEIGHT - cost;
         let better = (score > self.score) & (len >= MIN_LEN);
         let off = i - p;
@@ -72,6 +86,8 @@ impl Found {
 /// The table during one block.
 struct Finder<'a, const WAYS: usize> {
     s: Bytes<'a>,
+    /// Where the block ends.
+    end: usize,
     rows: &'a mut [Row<WAYS>],
     log: u32,
     /// Bits a position takes.
@@ -205,6 +221,7 @@ impl<const WAYS: usize> Finder<'_, WAYS> {
             let [a, b, c] = reps.map(|r| i - r as usize);
             let v = s.u32(i);
             if (s.u32(a) == v) | (s.u32(b) == v) | (s.u32(c) == v) {
+                let s = (s, self.end);
                 best.offer(s, i, a, RECENT[0]);
                 best.offer(s, i, b, RECENT[1]);
                 best.offer(s, i, c, RECENT[2]);
@@ -229,7 +246,7 @@ impl<const WAYS: usize> Finder<'_, WAYS> {
             let near = far(i - pick(same));
             let least = |best: &Found| ((best.score + near) / WEIGHT + 1).max(MIN_LEN as i32);
             let mut need = least(&best) as usize;
-            while i + need <= s.0.len() {
+            while i + need <= self.end {
                 let end = s.u32(i + need - 4);
                 // The next one that is worth a full comparison.
                 let p = loop {
@@ -242,7 +259,7 @@ impl<const WAYS: usize> Finder<'_, WAYS> {
                         break p;
                     }
                 };
-                best.offer(s, i, p, far(i - p));
+                best.offer((s, self.end), i, p, far(i - p));
                 need = least(&best) as usize;
             }
         }
@@ -250,18 +267,76 @@ impl<const WAYS: usize> Finder<'_, WAYS> {
     }
 }
 
+/// The part of `table` with `len` entries whose rows start where cache lines do.
+fn aligned(table: &mut Vec<u32>, len: usize) -> &mut [u32] {
+    table.resize(len + LINE, 0);
+    let start = table.as_ptr().align_offset(4 * LINE).min(LINE);
+    &mut table[start..][..len]
+}
+
+/// Adds positions from `from` on to an empty table or one with those before.
+fn add<const WAYS: usize>(table: &mut [u32], s: &[u8], l: &mut Linked, to: usize) {
+    let mut f = Finder::<WAYS> {
+        s: Bytes(s),
+        end: s.len(),
+        rows: table.as_chunks_mut().0,
+        log: l.log,
+        pos_bits: l.pos_bits,
+        ahead: Default::default(),
+        next: l.next,
+    };
+    while f.next < to {
+        // SAFETY: the caller has 8 bytes at each position.
+        unsafe { f.insert(f.hash(f.next)) };
+    }
+    l.next = f.next;
+}
+
 impl Rows {
+    /// See `Parser::link`. There are `1 << log` rows of `ways`.
+    pub(crate) fn link(&mut self, log: u32, ways: u32, pos_bits: u32) {
+        let mut l = Linked {
+            log,
+            pos_bits,
+            next: 0,
+        };
+        self.table.clear();
+        let table = aligned(&mut self.table, (ways as usize) << log);
+        let (text, to) = (dict::text(), dict::LEN - 8);
+        match ways {
+            4 => add::<4>(table, text, &mut l, to),
+            8 => add::<8>(table, text, &mut l, to),
+            16 => add::<16>(table, text, &mut l, to),
+            _ => add::<32>(table, text, &mut l, to),
+        }
+        self.linked = Some(l);
+    }
+
+    /// See `Parser::slide`.
+    pub(crate) fn slide(&mut self, by: usize) {
+        let Some(l) = &mut self.linked else {
+            return;
+        };
+        l.next = l.next.saturating_sub(by);
+        for e in &mut self.table {
+            *e = slid(*e, by as u32, l.pos_bits);
+        }
+    }
+
     /// Parses a block with rows of `WAYS` positions, `1 << log` of them. A
     /// match gives way to a better one that starts up to `lazy` bytes later.
     #[inline(always)]
     pub(crate) fn run<const WAYS: usize>(&mut self, out: &mut Sink, log: u32, lazy: usize) {
         const { assert!(WAYS.is_power_of_two() && WAYS <= 32) };
         debug_assert!(lazy < MIN_LEN);
-        let s = Bytes(out.src);
-        let n = s.0.len();
+        let (s, n) = (Bytes(out.text), out.src.len());
         // Room after the last search for the lazy steps, the hashes read
         // ahead and the vectors compared.
-        let limit = n.saturating_sub(END + AHEAD + 40);
+        const { assert!(MIN_LEN <= 4 && AHEAD + 40 <= ROOM) };
+        let limit = match s.0.len() > n {
+            true => n.saturating_sub(MIN_LEN - 1),
+            false => n.saturating_sub(END + AHEAD + 40),
+        };
         // Every recent offset is valid from here on.
         let from = out.at();
         let mut i = from.max(FIRST_REPS[2] as usize);
@@ -269,40 +344,37 @@ impl Rows {
             return;
         }
         let pos_bits = match from {
+            _ if self.linked.is_some() => self.linked.map_or(0, |l| l.pos_bits),
             0 => usize::BITS - (n - 1).leading_zeros(),
             _ => usize::BITS - (dict::LEN + dict::MOST - 1).leading_zeros(),
         };
         // Fewer rows for a short block, so that clearing them stays cheap.
         let most = if from > 0 { AFTER_LOG } else { pos_bits };
-        let log = log.min(most.saturating_sub(WAYS.ilog2()).max(4));
-        // Rows start where cache lines do.
-        let len = WAYS << log;
+        let log = match &self.linked {
+            Some(l) => l.log,
+            None => log.min(most.saturating_sub(WAYS.ilog2()).max(4)),
+        };
         if from == 0 {
-            self.0.clear();
+            self.table.clear();
         }
-        self.0.resize(len + LINE, 0);
-        let start = self.0.as_ptr().align_offset(4 * LINE).min(LINE);
-        let table = &mut self.0[start..][..len];
-        if from > 0 {
+        let table = aligned(&mut self.table, WAYS << log);
+        if let Some(l) = &mut self.linked {
+            add::<WAYS>(table, s.0, l, from);
+        } else if from > 0 {
             table.copy_from_slice(AFTER[WAYS.ilog2() as usize - 2].get(|text| {
-                let mut table = vec![0; len];
-                let mut f = Finder::<WAYS> {
-                    s: Bytes(text),
-                    rows: table.as_chunks_mut().0,
+                let mut table = vec![0; WAYS << log];
+                let mut l = Linked {
                     log,
                     pos_bits,
-                    ahead: Default::default(),
                     next: 0,
                 };
-                for i in 0..text.len() - 8 {
-                    // SAFETY: there are 8 bytes at `i`.
-                    unsafe { f.insert(f.hash(i)) };
-                }
+                add::<WAYS>(&mut table, text, &mut l, text.len() - 8);
                 table
             }));
         }
         let mut f = Finder::<WAYS> {
             s,
+            end: n,
             rows: table.as_chunks_mut().0,
             log,
             pos_bits,
@@ -326,7 +398,7 @@ impl Rows {
                 let mut at = i;
                 let mut j = i;
                 // Each that is better may lead to one more, up to the last.
-                while j < at + lazy && j < limit + lazy {
+                while j < at + lazy && j < limit - 1 + lazy {
                     j += 1;
                     let later = f.find(j, reps, best.score + LATER[(j > at + 1) as usize]);
                     if later.len > 0 {
@@ -343,11 +415,15 @@ impl Rows {
                     if s.u32(i) != s.u32(i - r) {
                         break;
                     }
-                    let len = 4 + s.common(i + 4 - r, i + 4);
+                    let len = (4 + s.common(i + 4 - r, i + 4)).min(n - i);
                     out.seq_second(i, len);
                     i += len;
                 }
             }
+        }
+        if let Some(l) = &mut self.linked {
+            // The last hashes took in what is after the block.
+            l.next = f.next.min(n - 7);
         }
     }
 }

@@ -31,10 +31,13 @@
 //! again. The first match of a chunk has a new one. Length bytes are as in the
 //! chunks of other levels.
 
+use crate::dict;
 use crate::lz::{FIRST_REPS, FLAG_NEAR, FLAG_SMALL, LONG, SMALLER, copy32, split_long};
 use crate::parse::Bytes;
 use crate::varint;
 use std::mem::MaybeUninit;
+use std::ops::Range;
+use std::sync::OnceLock;
 
 /// The table has `1 << LOG` entries.
 const LOG: u32 = 14;
@@ -130,6 +133,8 @@ struct Table([u16; 1 << LOG]);
 /// Compresses blocks. Keep one per thread to reuse its buffers.
 pub(crate) struct Encoder {
     table: Box<Table>,
+    /// For blocks that follow each other, where the base is.
+    base: usize,
     chunk: Chunk,
     fast_x86: bool,
 }
@@ -164,6 +169,7 @@ impl Encoder {
     pub(crate) fn new() -> Self {
         Encoder {
             table: Box::new(Table([0; 1 << LOG])),
+            base: 0,
             chunk: Chunk {
                 n_lits: 0,
                 cmds: vec![0; MAX_SEQS].into(),
@@ -190,25 +196,83 @@ impl Encoder {
     /// Appends the coded block for `src` to `dst`. Returns false, leaving
     /// `dst` as it was, if the block does not shrink.
     pub(crate) fn encode(&mut self, dst: &mut Vec<u8>, src: &[u8]) -> bool {
-        if src.len() <= SHORT {
-            self.encode_with::<SHORT_LOG, OF_PIECE>(dst, src)
-        } else if src.len() <= PIECE {
-            self.encode_with::<LOG, OF_PIECE>(dst, src)
-        } else {
-            self.encode_with::<LOG, OF>(dst, src)
+        if src.len() < 64 {
+            return false;
         }
+        let first = FIRST as u16 - 1;
+        self.base = 0;
+        if src.len() <= SHORT {
+            self.table.0[..1 << SHORT_LOG].fill(first);
+            self.encode_with::<SHORT_LOG, OF_PIECE>(dst, src, 0..src.len())
+        } else if src.len() <= PIECE {
+            self.table.0.fill(first);
+            self.encode_with::<LOG, OF_PIECE>(dst, src, 0..src.len())
+        } else {
+            self.table.0.fill(first);
+            self.encode_with::<LOG, OF>(dst, src, 0..src.len())
+        }
+    }
+
+    /// Gets ready for blocks that follow each other, the first of which comes
+    /// after the dictionary.
+    pub(crate) fn link(&mut self) {
+        static TABLE: OnceLock<Box<Table>> = OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            let mut e = Encoder::new();
+            e.table.0.fill(FIRST as u16 - 1);
+            e.add(dict::text(), FIRST as usize, dict::LEN);
+            e.table
+        });
+        self.table.0.copy_from_slice(&table.0);
+        self.base = 0;
+    }
+
+    /// The same as [`encode`](Self::encode) for a block that may refer to what is
+    /// before it: the dictionary, or the blocks up to here. `text` has at least eight
+    /// bytes more after it.
+    pub(crate) fn encode_linked(
+        &mut self,
+        dst: &mut Vec<u8>,
+        text: &[u8],
+        block: Range<usize>,
+    ) -> bool {
+        // The last hashes of the block before took in what was after it.
+        self.add(text, block.start - 7, block.start);
+        self.encode_with::<LOG, OF_PIECE>(dst, text, block)
+    }
+
+    /// Adds the positions in `from..to` to the table.
+    fn add(&mut self, src: &[u8], from: usize, to: usize) {
+        for i in from..to {
+            let Some(v) = src.get(i..i + 8) else { break };
+            // The base is at most `LIMIT` before the end of the last block.
+            let pos = (i - self.base) as u16;
+            self.table.0[hash::<LOG, OF_PIECE>(u64::from_le_bytes(v.try_into().unwrap()))] = pos;
+        }
+    }
+
+    /// What was at `by` in the text before is at its start now.
+    pub(crate) fn slide(&mut self, by: usize) {
+        // There are eight bytes in front of the base.
+        let least = by + 8;
+        if by > 0 && self.base < least {
+            move_base(&mut self.table.0, (least - self.base) as isize);
+            self.base = least;
+        }
+        self.base -= by;
     }
 
     fn encode_with<const BITS: u32, const OF: u32>(
         &mut self,
         dst: &mut Vec<u8>,
-        src: &[u8],
+        text: &[u8],
+        block: Range<usize>,
     ) -> bool {
         match self.fast_x86 {
             // SAFETY: `fast_x86` is set only on CPUs with these features.
             #[cfg(target_arch = "x86_64")]
-            true => unsafe { self.encode_x86::<BITS, OF>(dst, src) },
-            _ => self.encode_any::<Plain, BITS, OF>(dst, src),
+            true => unsafe { self.encode_x86::<BITS, OF>(dst, text, block) },
+            _ => self.encode_any::<Plain, BITS, OF>(dst, text, block),
         }
     }
 
@@ -221,45 +285,47 @@ impl Encoder {
     unsafe fn encode_x86<const BITS: u32, const OF: u32>(
         &mut self,
         dst: &mut Vec<u8>,
-        src: &[u8],
+        text: &[u8],
+        block: Range<usize>,
     ) -> bool {
-        self.encode_any::<x86::V3, BITS, OF>(dst, src)
+        self.encode_any::<x86::V3, BITS, OF>(dst, text, block)
     }
 
-    /// The coder, for a table of `1 << BITS` entries and hashes of `OF` bits.
+    /// The coder, for a table of `1 << BITS` entries and hashes
+    /// of `OF` bits.
     #[inline(always)]
     fn encode_any<K: Kernel, const BITS: u32, const OF: u32>(
         &mut self,
         dst: &mut Vec<u8>,
-        src: &[u8],
+        text: &[u8],
+        block: Range<usize>,
     ) -> bool {
-        if src.len() < 64 {
-            return false;
-        }
-        self.table.0[..1 << BITS].fill(FIRST as u16 - 1);
+        let (src, from) = (&text[..block.end], block.start);
+        let first = (from - self.base) as isize;
         let mut at = Place {
-            base: 0,
-            pos: FIRST,
-            from: 0,
+            base: self.base,
+            pos: first.max(FIRST),
+            from: first,
             last: -(FIRST_REPS[0] as isize),
             second: -(FIRST_REPS[1] as isize),
         };
         // The blocks that shrink are never longer than `src`, and literals are
         // written before it is known that they stay below that.
-        dst.reserve(src.len());
+        let raw = src.len() - from;
+        dst.reserve(raw);
         let start = dst.len();
         // The input up to here is in `dst`. Always in fewer bytes, so `dst`
         // needs no more room than the input takes.
-        let mut done = 0;
-        let mut chunk = 0;
+        let mut done = from;
+        let mut chunk = from;
         while chunk < src.len() {
             let mut end = (chunk + STOP).min(src.len());
             self.chunk.clear(at.last);
             // Where the literals go if the chunk is worth it. That is up to
             // two heads further on than they are in the input.
             let ahead = plain_size(chunk - done) + HEAD;
-            debug_assert!(dst.len() - start + ahead <= chunk + 2 * HEAD);
-            let room = (start + src.len() - dst.len()).saturating_sub(ahead);
+            debug_assert!(dst.len() - start + ahead <= chunk - from + 2 * HEAD);
+            let room = (start + raw - dst.len()).saturating_sub(ahead);
             let lits = dst.as_mut_ptr().wrapping_add(dst.len() + ahead);
             let stop = end.min(src.len().saturating_sub(PAST));
             // SAFETY: `dst` has room for as many bytes as the input takes, and
@@ -268,12 +334,12 @@ impl Encoder {
             unsafe { self.search::<K, BITS, OF>(src, &mut at, stop, lits) };
             if end == src.len() {
                 let lits = dst.spare_capacity_mut().get_mut(ahead..ahead + room);
-                self.search_end::<BITS, OF>(src, &mut at, lits.unwrap_or(&mut []));
+                self.search_end::<BITS, OF>(text, src.len(), &mut at, lits.unwrap_or(&mut []));
             }
-            let from = (at.base as isize + at.from) as usize;
+            let last = (at.base as isize + at.from) as usize;
             // The last match may have gone past the end.
-            end = end.max(from);
-            let rest = &src[from..end];
+            end = end.max(last);
+            let rest = &src[last..end];
             if self.chunk.n_seqs > 0
                 && plain_size(chunk - done) + self.chunk.size(rest.len()) < end - done
             {
@@ -288,8 +354,9 @@ impl Encoder {
             at.pos = at.pos.max(at.from);
             chunk = end;
         }
+        self.base = at.base;
         let rest = &src[done..];
-        if dst.len() - start + plain_size(rest.len()) >= src.len() {
+        if dst.len() - start + plain_size(rest.len()) >= raw {
             dst.truncate(start);
             return false;
         }
@@ -470,19 +537,21 @@ impl Encoder {
     }
 
     /// Finds the last matches, where [`search`](Self::search) has no room.
-    /// Every step is checked. `lits` is where the chunk's literals go. If it
+    /// Every step is checked. The block ends at `end`, and if `src` goes on after that,
+    /// a match may start up to [`MIN`] bytes before it. `lits` is where the chunk's literals go. If it
     /// gets full the chunk is not worth it.
     #[inline(never)]
     fn search_end<const BITS: u32, const OF: u32>(
         &mut self,
         src: &[u8],
+        end: usize,
         at: &mut Place,
         lits: &mut [MaybeUninit<u8>],
     ) {
         let text = Bytes(src);
         let mut pos = at.base + at.pos as usize;
         let mut from = (at.base as isize + at.from) as usize;
-        while let Some(v) = src.get(pos..pos + 8) {
+        while let Some(v) = src.get(pos..pos + 8).filter(|_| pos + MIN <= end) {
             let h = hash::<BITS, OF>(u64::from_le_bytes(v.try_into().unwrap()));
             let e = &mut self.table.0[h];
             let cand = at.base + *e as usize;
@@ -497,7 +566,7 @@ impl Encoder {
             };
             let off = offs[i];
             let back = text.common_before(pos, off, from);
-            let n = text.common(pos - off, pos);
+            let n = text.common(pos - off, pos).min(end - pos);
             let some = &src[from..pos - back];
             let Some(to) = lits.get_mut(self.chunk.n_lits..self.chunk.n_lits + some.len()) else {
                 break;
@@ -518,7 +587,7 @@ impl Encoder {
     }
 }
 
-/// Moves all positions in the table back by `by`, a multiple of [`STEP`].
+/// Moves all positions in the table back by `by`.
 /// Those that the base has passed become the base.
 #[inline(always)]
 fn move_base(table: &mut [u16; 1 << LOG], by: isize) {

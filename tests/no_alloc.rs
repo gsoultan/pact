@@ -6,6 +6,7 @@
 //! process, so this has its own test binary with a single test.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -129,5 +130,42 @@ fn warm_contexts_do_not_allocate() {
             assert_eq!(packed - before, 0, "compress, level {level} input {i}");
             assert_eq!(after - packed, 0, "decompress, level {level} input {i}");
         }
+        messages_do_not_allocate(level, &inputs);
+    }
+}
+
+/// Messages on one connection that refer to those before them. Both sides are warm
+/// once they have seen as much as they remember, and half as much again, or one
+/// frame before this one.
+fn messages_do_not_allocate(level: u32, inputs: &[Vec<u8>]) {
+    let all = inputs.iter().flat_map(|s| s.chunks(5000));
+    let most = if level < 8 { usize::MAX } else { 60 };
+    let messages: Vec<&[u8]> = all.take(most).collect();
+    let total: usize = messages.iter().map(|m| m.len()).sum();
+    let room = Vec::with_capacity(4 * total + 1000);
+    let mut e = pressa::stream::Encoder::new(room, level).history(16);
+    for frame in 0..2 {
+        for (i, m) in messages.iter().enumerate() {
+            let before = CALLS.load(Relaxed);
+            e.write_all(m).unwrap();
+            e.flush().unwrap();
+            let n = CALLS.load(Relaxed) - before;
+            assert!(frame == 0 || n == 0, "level {level} message {i}: {n}");
+        }
+        e.end_frame().unwrap();
+    }
+    let frames = e.finish().unwrap();
+    let mut d = pressa::stream::Decoder::new(&frames[..]);
+    let mut out = [0; 5000];
+    for frame in 0..2 {
+        for (i, m) in messages.iter().enumerate() {
+            let before = CALLS.load(Relaxed);
+            d.read_exact(&mut out[..m.len()]).unwrap();
+            let n = CALLS.load(Relaxed) - before;
+            assert!(out[..m.len()] == **m);
+            assert!(frame == 0 || n == 0, "level {level} message {i}: {n}");
+        }
+        assert_eq!(d.read(&mut out).unwrap(), 0);
+        assert!(d.next_frame());
     }
 }

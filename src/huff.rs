@@ -29,15 +29,19 @@
 //! so that the decoder meets its most significant bit first.
 
 use crate::fixed::Fixed;
+use crate::learnt::{CLASS, CLASSES, FIRST_CLASS};
 use crate::{Error, varint};
 use std::hint::select_unpredictable;
 
 pub(crate) const MODE_RAW: u8 = 0;
-const MODE_RLE: u8 = 1;
+pub(crate) const MODE_RLE: u8 = 1;
 const MODE_HUFF: u8 = 2;
 pub(crate) const MODE_REPEAT: u8 = 3;
 pub(crate) const MODE_FIXED: u8 = 4;
 pub(crate) const MODE_AFTER: u8 = 5;
+/// Only for the literals of blocks that follow each other: the codes that both
+/// sides have learnt; see `learnt`.
+pub(crate) const MODE_LEARNT: u8 = 3;
 
 /// Longest code, in bits.
 pub(crate) const MAX_LEN: u32 = 11;
@@ -69,12 +73,16 @@ const PER_REFILL: usize = 5;
 const CODES: usize = 4;
 const KINDS: usize = 8;
 const KIND: u32 = 5;
+const _: () = assert!(CLASSES == CODES);
 /// The largest section, which bounds a stream length to 16 bits.
 pub(crate) const MAX_SECTION: usize = 1 << 18;
 
 /// Code lengths for `counts`, none above `MAX`. Returns the total size of the
 /// coded symbols in bits. At least two symbols must be present.
-fn code_lengths<const N: usize, const MAX: usize>(counts: &[u32; N], lens: &mut [u8; N]) -> u64 {
+pub(crate) fn code_lengths<const N: usize, const MAX: usize>(
+    counts: &[u32; N],
+    lens: &mut [u8; N],
+) -> u64 {
     const { assert!(N <= 256 && N <= 1 << MAX && MAX < 16) };
     // Present symbols sorted by count, as count << 8 | symbol, and two that
     // weigh more than any other node.
@@ -85,6 +93,131 @@ fn code_lengths<const N: usize, const MAX: usize>(counts: &[u32; N], lens: &mut 
         n += (c > 0) as usize;
     }
     leaf[..n].sort_unstable();
+    let per_len = lengths_for::<MAX>(&mut leaf, n, 0);
+    // The rarest symbols get the longest codes.
+    lens.fill(0);
+    let mut bits = 0;
+    let mut rest = &leaf[..n];
+    for l in (1..=MAX).rev() {
+        let these;
+        (these, rest) = rest.split_at(per_len[l] as usize);
+        for &x in these {
+            lens[(x & 255) as usize] = l as u8;
+            bits += (x >> 8) * l as u32;
+        }
+    }
+    bits as u64
+}
+
+/// A code with all symbols in the order of their counts, and then of their
+/// numbers.
+pub(crate) struct Sorted {
+    syms: [u8; 256],
+    /// How many have each length. The first have the longest.
+    per_len: [u32; 16],
+}
+
+impl Sorted {
+    /// The code for these counts, which are all above 0. Most are 1, and only one
+    /// may be above 2^16.
+    #[inline(always)]
+    pub(crate) fn new(counts: &[u32; 256]) -> Self {
+        let mut leaf = [0u32; 256 + 2];
+        let mut more = [0u32; 256];
+        let (mut ones, mut n) = (0, 0);
+        for (s, &c) in counts.iter().enumerate() {
+            let x = c << 8 | s as u32;
+            leaf[ones] = x;
+            more[n] = x;
+            ones += (c == 1) as usize;
+            n += (c != 1) as usize;
+        }
+        // They are in the order of symbols. Two rounds put them in that of counts,
+        // without a branch that is hard to predict.
+        let key = |x: u32, round: u32| (x >> 8).min(0xFFFF) as usize >> (8 * round) & 255;
+        let mut from = [[0u8; 256]; 2];
+        for &x in &more[..n] {
+            for (round, from) in from.iter_mut().enumerate() {
+                // At most 256 are the same, and then it does not matter.
+                from[key(x, round as u32)] = from[key(x, round as u32)].wrapping_add(1);
+            }
+        }
+        for from in &mut from {
+            let mut at = 0u8;
+            for f in from {
+                at = at.wrapping_add(std::mem::replace(f, at));
+            }
+        }
+        let mut once = [0u32; 256];
+        for &x in &more[..n] {
+            let to = &mut from[0][key(x, 0)];
+            once[*to as usize] = x;
+            *to = to.wrapping_add(1);
+        }
+        for &x in &once[..n] {
+            let to = &mut from[1][key(x, 1)];
+            leaf[ones + *to as usize] = x;
+            *to = to.wrapping_add(1);
+        }
+        let per_len = lengths_for::<{ MAX_LEN as usize }>(&mut leaf, 256, ones / 2);
+        Sorted {
+            syms: std::array::from_fn(|i| leaf[i] as u8),
+            per_len,
+        }
+    }
+
+    /// The code that [`canonical`] makes for these lengths, none of which is 0.
+    pub(crate) fn from_lengths(lens: &[u8; 256]) -> Self {
+        let mut c = Sorted {
+            syms: [0; 256],
+            per_len: [0; 16],
+        };
+        let mut n = 0;
+        for l in (1..=MAX_LEN as u8).rev() {
+            for s in (0..256).filter(|&s| lens[s] == l) {
+                c.syms[n] = s as u8;
+                n += 1;
+            }
+            c.per_len[l as usize] = lens.iter().filter(|&&x| x == l).count() as u32;
+        }
+        c
+    }
+
+    /// The code in the top bits for each symbol, with its length in the low byte.
+    pub(crate) fn codes(&self, codes: &mut [u64; 256]) {
+        let (mut at, mut syms) = (0u64, &self.syms[..]);
+        for l in (1..=MAX_LEN as usize).rev() {
+            let these;
+            (these, syms) = syms.split_at(self.per_len[l] as usize);
+            for &s in these {
+                codes[s as usize] = at | l as u64;
+                at = at.wrapping_add(1 << (64 - l));
+            }
+        }
+    }
+
+    /// The table for it; see [`Lengths::fill`].
+    #[inline(always)]
+    pub(crate) fn fill(&self, table: &mut [u16; LUT_SIZE], mark: impl Fn(usize) -> u16) {
+        let (mut rest, mut from) = (&mut table[..], &self.syms[..]);
+        let mut entries = [0; 256];
+        for l in (1..=MAX_LEN as usize).rev() {
+            let these;
+            (these, from) = from.split_at(self.per_len[l] as usize);
+            let entries = &mut entries[..these.len()];
+            for (e, &s) in entries.iter_mut().zip(these) {
+                *e = (s as u16) << 8 | mark(s as usize) | l as u16;
+            }
+            rest = put_all(rest, entries, l);
+        }
+    }
+}
+
+/// How many of the `n` symbols in `leaf`, as `count << 8 | symbol` in order, get a
+/// code of each length. The first get the longest ones. `twos` is how many pairs of
+/// symbols at the front have a count of 1, as far as that is known.
+#[inline(always)]
+fn lengths_for<const MAX: usize>(leaf: &mut [u32; 256 + 2], n: usize, twos: usize) -> [u32; 16] {
     leaf[n..n + 2].fill(u32::MAX);
 
     // The two lightest nodes get a parent until there is only one. They are
@@ -94,8 +227,10 @@ fn code_lengths<const N: usize, const MAX: usize>(counts: &[u32; N], lens: &mut 
     let mut inner = [u32::MAX; 256 + 1];
     // How many inner nodes had parents before each one was made.
     let mut before = [0u8; 256];
-    let (mut li, mut ii) = (0, 0);
-    for next in 0..n - 1 {
+    // Nothing is lighter than two symbols with counts of 1.
+    inner[..twos].fill(2);
+    let (mut li, mut ii) = (2 * twos, 0);
+    for next in twos..n - 1 {
         let (l0, l1) = (leaf[li] >> 8, leaf[li + 1] >> 8);
         let (i0, i1) = (inner[ii], inner[ii + 1]);
         let two_leaves = l1 <= i0;
@@ -146,19 +281,7 @@ fn code_lengths<const N: usize, const MAX: usize>(counts: &[u32; N], lens: &mut 
         per_len[l - 1] += 1;
         over += 1 << (MAX - l);
     }
-    // The rarest symbols get the longest codes.
-    lens.fill(0);
-    let mut bits = 0;
-    let mut rest = &leaf[..n];
-    for l in (1..=MAX).rev() {
-        let these;
-        (these, rest) = rest.split_at(per_len[l] as usize);
-        for &x in these {
-            lens[(x & 255) as usize] = l as u8;
-            bits += (x >> 8) * l as u32;
-        }
-    }
-    bits as u64
+    per_len
 }
 
 /// How many streams a section of `n` symbols has.
@@ -172,7 +295,7 @@ fn streams(n: usize) -> usize {
 
 /// The codes for `lens`, as `canonical` orders them: each in the top bits,
 /// with its length in the low byte. Absent symbols get 0.
-fn assign<const N: usize>(lens: &[u8; N], codes: &mut [u64; N]) {
+pub(crate) fn assign<const N: usize>(lens: &[u8; N], codes: &mut [u64; N]) {
     const { assert!(N.is_multiple_of(4)) };
     // A code follows from the last one of its length. Going through four
     // parts at once, that one is ready in time.
@@ -446,34 +569,40 @@ impl Lengths {
             order[next[l] as usize & 255] = (s << 8) as u16 | mark(s) | l as u16;
             next[l] += 1;
         }
-        /// Each of `from` takes the next `RUN` places.
-        #[inline(always)]
-        fn put<'a, const RUN: usize>(table: &'a mut [u16], from: &[u16]) -> &'a mut [u16] {
-            let (these, rest) = table.split_at_mut(RUN * from.len());
-            for (to, &e) in these.as_chunks_mut::<RUN>().0.iter_mut().zip(from) {
-                *to = [e; RUN];
-            }
-            rest
-        }
         let mut rest = &mut table[..];
         let mut from = &order[..];
         for l in (1..=MAX_LEN as usize).rev() {
             let these;
             (these, from) = from.split_at(self.counts[l] as usize);
-            rest = match l {
-                11 => put::<1>(rest, these),
-                10 => put::<2>(rest, these),
-                9 => put::<4>(rest, these),
-                8 => put::<8>(rest, these),
-                7 => put::<16>(rest, these),
-                6 => put::<32>(rest, these),
-                5 => put::<64>(rest, these),
-                4 => put::<128>(rest, these),
-                3 => put::<256>(rest, these),
-                2 => put::<512>(rest, these),
-                _ => put::<1024>(rest, these),
-            };
+            rest = put_all(rest, these, l);
         }
+    }
+}
+
+/// Each of `from`, which have codes of length `l`, takes the next places of a table
+/// that start with one. Returns what is left of it.
+#[inline(always)]
+fn put_all<'a>(rest: &'a mut [u16], these: &[u16], l: usize) -> &'a mut [u16] {
+    #[inline(always)]
+    fn put<'a, const RUN: usize>(table: &'a mut [u16], from: &[u16]) -> &'a mut [u16] {
+        let (these, rest) = table.split_at_mut(RUN * from.len());
+        for (to, &e) in these.as_chunks_mut::<RUN>().0.iter_mut().zip(from) {
+            *to = [e; RUN];
+        }
+        rest
+    }
+    match l {
+        11 => put::<1>(rest, these),
+        10 => put::<2>(rest, these),
+        9 => put::<4>(rest, these),
+        8 => put::<8>(rest, these),
+        7 => put::<16>(rest, these),
+        6 => put::<32>(rest, these),
+        5 => put::<64>(rest, these),
+        4 => put::<128>(rest, these),
+        3 => put::<256>(rest, these),
+        2 => put::<512>(rest, these),
+        _ => put::<1024>(rest, these),
     }
 }
 
@@ -952,6 +1081,117 @@ impl Encoder {
     }
 }
 
+impl Encoder {
+    /// Appends a section for literals that goes up to the end of what it is in, so
+    /// that it says less: there is no mode, which is returned, and no length for
+    /// the last of one or two streams. `learnt` are the codes for
+    /// [`MODE_LEARNT`], by class. A new code must save `gain` bytes. With `V3`,
+    /// for CPUs with AVX2.
+    ///
+    /// # Safety
+    /// The CPU must have what `V3` says.
+    #[inline(always)]
+    pub(crate) unsafe fn encode_open<const V3: bool>(
+        &mut self,
+        dst: &mut Vec<u8>,
+        syms: &[u8],
+        learnt: Option<&[[u64; 256]; CODES]>,
+        gain: usize,
+    ) -> u8 {
+        let n = syms.len();
+        debug_assert!(n <= MAX_SECTION);
+        if n > 1 && syms.iter().all(|&s| s == syms[0]) {
+            dst.push(syms[0]);
+            return MODE_RLE;
+        }
+        let streams = streams(n);
+        // With sizes and end marks.
+        let size = |bits: u64| {
+            let more = match streams {
+                MANY => 28,
+                FEW => 3,
+                _ => 1,
+            };
+            bits as usize / 8 + more
+        };
+        let (mut best, mut mode) = (n, MODE_RAW);
+        if let Some(codes) = learnt {
+            let code = ByClass(codes);
+            let parts = syms.chunks(n.div_ceil(streams).max(1));
+            let bits = parts.map(|part| code.bits(part)).sum();
+            if size(bits) < n {
+                (best, mode) = (size(bits), MODE_LEARNT);
+            }
+        }
+        let mut head = ([0; 258], 0);
+        if n >= ONLY_FIXED {
+            histogram(syms, &mut self.counts);
+            let least = match n {
+                ..SAMPLE_FROM => least_bits(&self.counts, n),
+                _ => 0,
+            };
+            let kinds = self.counts.iter().map(|&c| (c > 0) as u64).sum::<u64>();
+            if size(least + 64 + 2 * kinds) + gain < best {
+                let bits = code_lengths::<256, { MAX_LEN as usize }>(&self.counts, &mut self.lens);
+                let new = write_lengths(&self.lens);
+                if size(bits) + new.1 + gain < best {
+                    (head, mode) = (new, MODE_HUFF);
+                    assign(&self.lens, &mut self.codes);
+                }
+            }
+        }
+        match mode {
+            MODE_RAW => dst.extend_from_slice(syms),
+            MODE_HUFF => {
+                dst.extend_from_slice(&head.0[..head.1]);
+                // SAFETY: as the caller promises.
+                unsafe { write_open::<V3>(One(&self.codes), dst, syms) };
+            }
+            // SAFETY: as the caller promises.
+            _ => unsafe { write_open::<V3>(ByClass(learnt.unwrap()), dst, syms) },
+        }
+        mode
+    }
+}
+
+/// Appends the streams for `syms`, without the length of the last if there are one
+/// or two. With `V3`, for CPUs with AVX2.
+///
+/// # Safety
+/// The CPU must have what `V3` says.
+#[inline(always)]
+unsafe fn write_open<const V3: bool>(code: impl Code, dst: &mut Vec<u8>, syms: &[u8]) {
+    let n = syms.len();
+    match streams(n) {
+        #[cfg(target_arch = "x86_64")]
+        MANY if V3 => {
+            dst.reserve(eight_room(n));
+            // SAFETY: the caller promises what the CPU has. There is room now,
+            // and there are enough symbols.
+            unsafe { write_eight(code, dst, syms) }
+        }
+        MANY => write_streams::<MANY>(code, dst, syms),
+        FEW => {
+            let at = dst.len();
+            // The first has at most 512 symbols, or 704 bytes.
+            dst.extend_from_slice(&[0; 2]);
+            let (a, b) = syms.split_at(n.div_ceil(2));
+            let mid = write_two(code, dst, [a, b]);
+            let len = mid - at - 2;
+            varint::set(dst, at, len as u64);
+            if len < 0x80 {
+                dst.copy_within(at + 2.., at + 1);
+                dst.truncate(dst.len() - 1);
+            }
+        }
+        _ => {
+            let mid = write_two(code, dst, [syms, &[]]);
+            // Drop the end mark of a stream of nothing.
+            dst.truncate(mid);
+        }
+    }
+}
+
 /// Codes of symbols in a section, each in the top bits with its length in the
 /// low byte.
 trait Code: Copy {
@@ -1013,6 +1253,39 @@ impl Code for After<'_> {
     #[inline(always)]
     fn first(&self, s: u8) -> u64 {
         self.0[0][s as usize]
+    }
+}
+
+/// The code for a literal, by the class of the byte before it.
+#[derive(Clone, Copy)]
+struct ByClass<'a>(&'a [[u64; 256]; CODES]);
+
+impl ByClass<'_> {
+    /// How many bits a stream takes.
+    #[inline(always)]
+    fn bits(&self, stream: &[u8]) -> u64 {
+        let (mut bits, mut class) = (0, FIRST_CLASS);
+        for &s in stream {
+            bits += self.0[class & (CODES - 1)][s as usize] & 63;
+            class = CLASS[s as usize] as usize;
+        }
+        bits
+    }
+}
+
+impl Code for ByClass<'_> {
+    const FIRST: usize = 1;
+
+    #[inline(always)]
+    unsafe fn of(&self, s: *const u8) -> *const u64 {
+        // SAFETY: the caller vouches for both symbols.
+        let (last, s) = unsafe { (*s.sub(1), *s) };
+        &self.0[CLASS[last as usize] as usize & (CODES - 1)][s as usize]
+    }
+
+    #[inline(always)]
+    fn first(&self, s: u8) -> u64 {
+        self.0[FIRST_CLASS][s as usize]
     }
 }
 
@@ -1547,7 +1820,10 @@ impl Bits {
                 self.put(*code.of(s));
             }
             for &s in first {
-                self.put(code.first(s));
+                // As at the end of a group: this may be the fifth.
+                let e = code.first(s);
+                self.acc = self.acc >> (e & 63) | (e & !63);
+                self.n = self.n.wrapping_add(e);
             }
             self.put(1 << 63 | 1);
             self.flush();
@@ -1823,10 +2099,60 @@ impl Decoder {
             }
             _ => return Err(Error::Corrupt),
         }
-        match streams(n) {
-            MANY => self.read_streams::<MANY>(codes, wide, out, src, at),
-            FEW => self.read_streams::<FEW>(codes, wide, out, src, at),
-            _ => self.read_streams::<1>(codes, wide, out, src, at),
+        self.read::<false>(codes, wide, out, src, at)
+    }
+
+    /// Reads the streams of a section. If it is `OPEN`, the last of one or two
+    /// streams has no length and goes up to the end of `src`.
+    #[inline(always)]
+    fn read<const OPEN: bool>(
+        &mut self,
+        codes: Codes,
+        wide: &mut Wide,
+        out: &mut [u8],
+        src: &[u8],
+        at: &mut usize,
+    ) -> Result<(), Error> {
+        match streams(out.len()) {
+            MANY => self.read_streams::<MANY, OPEN>(codes, wide, out, src, at),
+            FEW => self.read_streams::<FEW, OPEN>(codes, wide, out, src, at),
+            _ => self.read_streams::<1, OPEN>(codes, wide, out, src, at),
+        }
+    }
+
+    /// Reads a section from `Encoder::encode_open` that is not raw and goes from
+    /// `p` to the end of `src`. `learnt` are the tables for its codes.
+    pub(crate) fn decode_open(
+        &mut self,
+        mode: u8,
+        out: &mut [u8],
+        src: &[u8],
+        mut p: usize,
+        learnt: &[u16],
+        wide: &mut Wide,
+    ) -> Result<(), Error> {
+        let codes = match mode {
+            _ if out.is_empty() => return Err(Error::Corrupt),
+            MODE_RLE => {
+                out.fill(*src.get(p).ok_or(Error::Corrupt)?);
+                return if p + 1 == src.len() {
+                    Ok(())
+                } else {
+                    Err(Error::Corrupt)
+                };
+            }
+            MODE_HUFF => {
+                p += self.read_code(src.get(p..).ok_or(Error::Corrupt)?)?;
+                Codes::Own
+            }
+            MODE_LEARNT => Codes::Learnt(learnt),
+            _ => return Err(Error::Corrupt),
+        };
+        self.read::<true>(codes, wide, out, src, &mut p)?;
+        if p == src.len() {
+            Ok(())
+        } else {
+            Err(Error::Corrupt)
         }
     }
 
@@ -1879,7 +2205,7 @@ impl Decoder {
         }
     }
 
-    fn read_streams<const S: usize>(
+    fn read_streams<const S: usize, const OPEN: bool>(
         &mut self,
         codes: Codes,
         wide: &mut Wide,
@@ -1902,7 +2228,7 @@ impl Decoder {
             ends[S - 1] = first + all;
         } else {
             let mut p = *at;
-            for end in &mut ends {
+            for end in &mut ends[..if OPEN { S - 1 } else { S }] {
                 let h = src.get(p..).ok_or(Error::Corrupt)?;
                 let (len, k) = varint::get(h).ok_or(Error::Corrupt)?;
                 // No stream of so few symbols is longer.
@@ -1916,6 +2242,9 @@ impl Decoder {
             for end in &mut ends {
                 p += *end;
                 *end = p;
+            }
+            if OPEN {
+                ends[S - 1] = src.len();
             }
         }
         *at = ends[S - 1];
@@ -1964,8 +2293,13 @@ impl Decoder {
                 code = first;
                 wide.after()
             }
+            Codes::Learnt(tables) => {
+                assert!(tables.len() == CODES * LUT_SIZE);
+                code = FIRST_CLASS * LUT_SIZE;
+                tables
+            }
         };
-        let after = matches!(codes, Codes::After(_));
+        let after = matches!(codes, Codes::After(_) | Codes::Learnt(_));
 
         let base = src.as_ptr();
         let out_base = out.as_mut_ptr();
@@ -2072,13 +2406,15 @@ impl Decoder {
 
 /// The code or codes of a section.
 #[derive(Clone, Copy)]
-enum Codes {
+enum Codes<'a> {
     /// The one that the decoder holds.
     Own,
     Fixed(&'static Fixed),
     /// Several, in `Wide::after`, and where there the one for a first symbol
     /// starts.
     After(usize),
+    /// Those of all classes; see `learnt`.
+    Learnt(&'a [u16]),
 }
 
 /// Reads the codes of a mode 5 section. Returns the bytes used and where the code
@@ -2102,6 +2438,36 @@ fn read_codes(src: &[u8], wide: &mut Wide) -> Result<(usize, usize), Error> {
 mod tests {
     use super::*;
     use crate::testrng::Rng;
+
+    /// Both ways to make a code agree.
+    #[test]
+    fn codes_for_all_symbols() {
+        let mut r = Rng::new(31);
+        for case in 0..2000 {
+            let most = 2 << (case % 15);
+            let few = 1 + r.below(256);
+            let mut counts: [u32; 256] = std::array::from_fn(|_| match r.below(256) < few {
+                true => 1 + r.below(most),
+                false => 1,
+            });
+            if case % 3 == 0 {
+                counts[r.below(256) as usize] = 1 << 16 | r.below(1 << 16);
+            }
+            let mut a = [0; 256];
+            code_lengths::<256, { MAX_LEN as usize }>(&counts, &mut a);
+            let code = Sorted::new(&counts);
+            let (mut codes, mut table) = ([0; 256], [0; LUT_SIZE]);
+            code.codes(&mut codes);
+            code.fill(&mut table, |s| (s as u16 & 3) << 6);
+            let b = codes.map(|c| c as u8);
+            assert_eq!(a, b, "{counts:?}");
+            for (s, c) in codes.iter().enumerate() {
+                let (from, l) = ((c >> LUT_SHIFT) as usize, *c as usize & 63);
+                let e = ((s as u16) << 8) | (s as u16 & 3) << 6 | l as u16;
+                assert!(table[from..from + (LUT_SIZE >> l)].iter().all(|&x| x == e));
+            }
+        }
+    }
 
     fn put_lengths(dst: &mut Vec<u8>, lens: &[u8; 256]) {
         let (bytes, n) = write_lengths(lens);
@@ -2589,6 +2955,74 @@ mod tests {
             }
         }
         assert!(fewer > 50 && most == CODES as u16 - 1, "{fewer} {most}");
+    }
+
+    /// The symbols a stream starts with are written last, when up to seven bits still
+    /// wait. All that fit at once may have the longest codes.
+    #[test]
+    fn rare_symbols_start_streams() {
+        let mut r = Rng::new(22);
+        let mut w = Wide::default();
+        let mut decoders = [Decoder::default(), Decoder::default().plain()];
+        // Codes for which most symbols are rare, as `learnt` has them.
+        let mut counts = [1; 256];
+        for c in b'a'..=b'p' {
+            counts[c as usize] = 600;
+        }
+        let code = Sorted::new(&counts);
+        let (mut codes, mut tables) = ([[0; 256]; CODES], vec![0; CODES * LUT_SIZE]);
+        for (codes, table) in codes.iter_mut().zip(tables.as_chunks_mut().0) {
+            code.codes(codes);
+            code.fill(table, |s| (CLASS[s] as u16) << 6);
+        }
+        let mut several = 0;
+        for case in 0..2000 {
+            let n = match case % 3 {
+                0 => 2 + r.below(200) as usize,
+                1 => 200 + r.below(600) as usize,
+                _ => MANY_FROM + r.below(1000 << (case % 7)) as usize,
+            };
+            let mut syms: Vec<u8> = (0..n)
+                .map(|_| b'a' + (r.exp() * 3.0).min(15.0) as u8)
+                .collect();
+            for part in syms.chunks_mut(n.div_ceil(streams(n))) {
+                for s in part.iter_mut().take(6) {
+                    // Half the time of the kind that the others are of.
+                    *s = match case % 2 {
+                        0 => 128 + r.below(128) as u8,
+                        _ => b'q' + r.below(15) as u8,
+                    };
+                }
+            }
+            let mut e = Encoder::default();
+            let mut enc = Vec::new();
+            // SAFETY: this asks nothing of the CPU.
+            let mode = unsafe { e.encode_open::<false>(&mut enc, &syms, Some(&codes), 0) };
+            if crate::cpu::fast_x86() {
+                let mut same = Vec::new();
+                // SAFETY: the CPU has what it takes.
+                let m = unsafe { e.encode_open::<true>(&mut same, &syms, Some(&codes), 0) };
+                assert!(m == mode && same == enc, "{n}");
+            }
+            if mode != MODE_RAW {
+                for d in &mut decoders {
+                    let mut out = vec![0; n];
+                    let done = d.decode_open(mode, &mut out, &enc, 0, &tables, &mut w);
+                    assert!(done.is_ok() && out == syms, "{n} symbols, mode {mode}");
+                }
+            }
+            if n < MANY_FROM {
+                continue;
+            }
+            let (enc, ..) = after(&syms);
+            several += (enc[8] == MODE_AFTER) as u32;
+            for d in &mut decoders {
+                let (mut out, mut at) = (vec![0; n], 8);
+                let done = d.decode(&mut out, n, &enc, &mut at, &mut w);
+                assert!(done.is_ok() && out == syms, "{n} symbols, mode {}", enc[8]);
+            }
+        }
+        assert!(several > 100, "{several}");
     }
 
     /// Damaged sections with several codes: no panic, and both decoders agree.

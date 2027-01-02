@@ -8,7 +8,7 @@
 
 use crate::bwt::Sorter;
 use crate::deepdec;
-use crate::parse::Bytes;
+use crate::parse::{Bytes, ROOM};
 use std::sync::OnceLock;
 
 /// How long the dictionary is.
@@ -37,18 +37,20 @@ pub(crate) struct Window(Vec<u8>);
 impl Window {
     fn text(&mut self) -> &mut Vec<u8> {
         if self.0.is_empty() {
-            self.0.reserve_exact(LEN + MOST);
+            self.0.reserve_exact(LEN + MOST + ROOM);
             self.0.extend_from_slice(text());
         }
         self.0.truncate(LEN);
         &mut self.0
     }
 
-    /// The dictionary with `block` behind it, which has at most [`MOST`] bytes.
+    /// The dictionary with `block` behind it, which has at most [`MOST`] bytes, and
+    /// [`ROOM`] more behind that.
     pub(crate) fn with(&mut self, block: &[u8]) -> &mut [u8] {
         debug_assert!(block.len() <= MOST);
         let text = self.text();
         text.extend_from_slice(block);
+        text.extend_from_slice(&[0; ROOM]);
         text
     }
 

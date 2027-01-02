@@ -73,6 +73,9 @@ pub(crate) struct Parser {
     short: Vec<u32>,
     rows: Rows,
     optimal: Optimal,
+    /// For blocks that follow each other: as a power of two, how far back a block
+    /// may refer. The tables then outlast a block.
+    linked: Option<u32>,
 }
 
 /// The input, read without bounds checks. Parsers keep every position at
@@ -82,6 +85,8 @@ pub(crate) struct Bytes<'a>(pub(crate) &'a [u8]);
 
 /// Parsers look for matches only this far from the end of the block.
 pub(crate) const END: usize = 16;
+/// Where there are so many bytes after the block, some look as far as it goes.
+pub(crate) const ROOM: usize = 64;
 
 impl Bytes<'_> {
     /// # Safety
@@ -129,6 +134,26 @@ impl Bytes<'_> {
             n += 32;
         }
         while b + n < end && self.0[a + n] == self.0[b + n] {
+            n += 1;
+        }
+        n
+    }
+
+    /// Counts equal bytes at `a` and `b`, where `a < b` and `b + most <= len`, up to
+    /// `most`. The first `known` are.
+    #[inline(always)]
+    pub(crate) fn common_up_to(self, a: usize, b: usize, known: usize, most: usize) -> usize {
+        debug_assert!(a < b && known <= most && b + most <= self.0.len());
+        let mut n = known;
+        while n + 8 <= most {
+            // SAFETY: there are eight bytes before `b + most`, and `a < b`.
+            let x = unsafe { self.u64(a + n) ^ self.u64(b + n) };
+            if x != 0 {
+                return n + (x.trailing_zeros() >> 3) as usize;
+            }
+            n += 8;
+        }
+        while n < most && self.0[a + n] == self.0[b + n] {
             n += 1;
         }
         n
@@ -196,6 +221,14 @@ fn hash<const BYTES: u32>(v: u64, log: u32) -> Hash {
         slot: (h >> TAG_BITS) as usize,
         tag: (h as u32) << POS_BITS,
     }
+}
+
+/// A table entry, a position in the low `bits` and a tag, after the text moved by
+/// `by`. Positions that are gone become 0, without a tag.
+#[inline(always)]
+pub(crate) fn slid(e: u32, by: u32, bits: u32) -> u32 {
+    let pos = e & ((1 << bits) - 1);
+    if pos > by { e - by } else { 0 }
 }
 
 /// A table of positions by hash.
@@ -276,6 +309,58 @@ impl Parser {
             short: Vec::new(),
             rows: Rows::default(),
             optimal: Optimal::default(),
+            linked: None,
+        }
+    }
+
+    /// Gets ready for blocks that follow each other, the first of which comes
+    /// after the dictionary, or starts over with those.
+    pub(crate) fn link(&mut self, log: u32) {
+        self.linked = Some(log);
+        match self.plan {
+            Plan::Fast => self.fast.link(log),
+            Plan::Double { long, short } => {
+                let tables = [(&mut self.long, long), (&mut self.short, short)];
+                for (t, log) in tables.map(|(t, most)| (t, most.min(log))) {
+                    t.clear();
+                    t.resize(1 << log, 0);
+                }
+                self.add(Bytes(dict::text()), 1, dict::LEN - 8);
+            }
+            Plan::Lazy {
+                ways, log: most, ..
+            } => {
+                self.rows.link(most.min(log - ways.ilog2()), ways, log + 1);
+            }
+            Plan::Optimal => self.optimal.link(log, 32),
+        }
+    }
+
+    /// What was at `by` in the text before is at its start now.
+    pub(crate) fn slide(&mut self, by: usize) {
+        match self.plan {
+            Plan::Fast => self.fast.slide(by),
+            Plan::Double { .. } => {
+                for e in self.long.iter_mut().chain(&mut self.short) {
+                    *e = slid(*e, by as u32, POS_BITS);
+                }
+            }
+            Plan::Lazy { .. } => self.rows.slide(by),
+            Plan::Optimal => self.optimal.slide(by),
+        }
+    }
+
+    /// Adds `from..to` to the tables of `double`.
+    fn add(&mut self, s: Bytes, from: usize, to: usize) {
+        let (ll, sl) = (self.long.len().ilog2(), self.short.len().ilog2());
+        for i in from..to.min(s.0.len().saturating_sub(7)) {
+            // SAFETY: there are 8 bytes at `i`, and the hashes are for these
+            // tables.
+            unsafe {
+                let v = s.u64(i);
+                Table(&mut self.long).swap(hash::<8>(v, ll), i);
+                Table(&mut self.short).swap(hash::<5>(v, sl), i);
+            }
         }
     }
 
@@ -309,9 +394,20 @@ impl Parser {
     /// starts a byte later and goes on for longer.
     #[inline(always)]
     fn double(&mut self, out: &mut Sink, long: u32, short: u32) {
-        let s = Bytes(out.src);
+        let (s, n) = (Bytes(out.text), out.src.len());
         let from = out.at();
-        let ((ll, mut tl), (sl, mut ts)) = if from > 0 {
+        let linked = self.linked.is_some();
+        if linked {
+            // The last positions of the block before, whose hashes took in what
+            // was after it.
+            self.add(s, from - 8, from);
+        }
+        let ((ll, mut tl), (sl, mut ts)) = if linked {
+            (
+                (self.long.len().ilog2(), Table(&mut self.long)),
+                (self.short.len().ilog2(), Table(&mut self.short)),
+            )
+        } else if from > 0 {
             (
                 after::<8>(&mut self.long, 0),
                 after::<5>(&mut self.short, 1),
@@ -322,7 +418,9 @@ impl Parser {
                 fresh(&mut self.short, short, s.0.len()),
             )
         };
-        let limit = s.0.len() - END;
+        // With room after the block, the last match starts 4 bytes before its end.
+        // One that goes on after that is cut.
+        let limit = if s.0.len() > n { n + 5 } else { n - END };
         let mut i = from.max(1);
         // SAFETY: every read below is at a position under `limit` plus at most
         // 8, or at most the position before one, and every hash is for the
@@ -401,7 +499,7 @@ impl Parser {
                 };
                 let back = s.common_before(at, off, out.at());
                 i = at - back;
-                let ml = ml + back;
+                let ml = ml.min(n - at) + back;
                 out.seq(i, ml, off as u32);
                 let start = i;
                 i += ml;
@@ -420,7 +518,7 @@ impl Parser {
                     if i < r || s.u32(i) != s.u32(i - r) {
                         break;
                     }
-                    let ml = 4 + s.common(i + 4 - r, i + 4);
+                    let ml = (4 + s.common(i + 4 - r, i + 4)).min(n - i);
                     let v = s.u64(i);
                     tl.swap(hash::<8>(v, ll), i);
                     ts.swap(hash::<5>(v, sl), i);

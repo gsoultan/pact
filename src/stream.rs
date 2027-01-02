@@ -27,14 +27,35 @@
 //! For real-time links, call [`Write::flush`] at each message boundary: it
 //! ends the current block so the receiver can decode everything sent so far.
 //! Blocks are independent, so very small flushed blocks compress less well
-//! than full ones.
+//! than full ones. On a connection that lasts, [`Encoder::history`] lets them refer
+//! to those before:
+//!
+//! ```
+//! use std::io::{Read, Write};
+//!
+//! let message = |id: u32| format!(r#"{{"id":{id},"kind":"greeting","text":"hello"}}"#);
+//! let mut enc = pressa::stream::Encoder::new(Vec::new(), 3).history(16);
+//! for id in 0..100 {
+//!     enc.write_all(message(id).as_bytes())?;
+//!     enc.flush()?;
+//! }
+//! let frame = enc.finish()?;
+//! assert!(frame.len() < 100 * 15);
+//!
+//! // On untrusted input, `max_block_log` limits what the sender can ask for.
+//! let mut dec = pressa::stream::Decoder::new(&frame[..]).max_block_log(16);
+//! let mut all = String::new();
+//! dec.read_to_string(&mut all)?;
+//! assert!(all.starts_with(&message(0)) && all.ends_with(&message(99)));
+//! # Ok::<(), std::io::Error>(())
+//! ```
 
 use std::io::{self, Read, Write};
 
 use crate::{
     BLOCK_HEADER_LEN, BlockInfo, BlockRef, Dec, END_MARK, Engine, Error, HEAD, HEADER_LEN, Header,
-    MAX_BLOCK_LOG, block_log_for, decode_block, lengths, level_or_default, parse_block_header,
-    write_blocks,
+    MAX_BLOCK_LOG, MAX_HISTORY_LOG, MIN_BLOCK_LOG, MIN_HISTORY_LOG, block_log_for, decode_block,
+    lengths, level_or_default, linked, parse_block_header, write_blocks,
 };
 
 fn invalid(e: Error) -> io::Error {
@@ -53,7 +74,7 @@ fn invalid(e: Error) -> io::Error {
 /// have a hole in it.
 pub struct Encoder<W: Write> {
     w: W,
-    enc: Engine,
+    enc: Coder,
     level: u32,
     checksum: bool,
     block_log: u32,
@@ -66,6 +87,13 @@ pub struct Encoder<W: Write> {
     out: Vec<u8>,
 }
 
+/// What makes the blocks.
+enum Coder {
+    Alone(Box<Engine>),
+    /// Each may refer to those before it. This gathers the next block, too.
+    Linked(Box<linked::Encoder>, u32),
+}
+
 impl<W: Write> Encoder<W> {
     /// An encoder for a level from 1 to [`crate::MAX_LEVEL`] (0 for the
     /// default), with checksums on and the level's own block size (see
@@ -74,7 +102,7 @@ impl<W: Write> Encoder<W> {
         let level = level_or_default(level);
         Encoder {
             w,
-            enc: Engine::new(level),
+            enc: Coder::Alone(Box::new(Engine::new(level))),
             level,
             checksum: true,
             block_log: block_log_for(level, 0),
@@ -102,6 +130,34 @@ impl<W: Write> Encoder<W> {
     pub fn block_log(mut self, log: u32) -> Self {
         if !self.started {
             self.block_log = block_log_for(self.level, log);
+        }
+        self
+    }
+
+    /// Lets every block refer to the last `1 << log` bytes before it, 16 to 22 (odd
+    /// numbers are rounded up), and to what the blocks so far have taught. Messages
+    /// on one connection are much alike, so with this they get much smaller. Both
+    /// sides remember as much, and somewhat more, for as long as the frame goes on.
+    /// Blocks have 64 KiB at most. They can no longer be decoded on several threads.
+    /// Level 1 always takes 16. 0 makes blocks independent again. Takes effect only before the first write.
+    pub fn history(mut self, log: u32) -> Self {
+        if !self.started {
+            self.enc = match log {
+                0 => Coder::Alone(Box::new(Engine::new(self.level))),
+                _ => {
+                    // Level 1 looks no further back than that.
+                    let log = if self.level == 1 {
+                        MIN_HISTORY_LOG
+                    } else {
+                        log
+                    };
+                    let log = log
+                        .clamp(MIN_HISTORY_LOG, MAX_HISTORY_LOG)
+                        .next_multiple_of(2);
+                    let e = linked::Encoder::new(self.level, log);
+                    Coder::Linked(Box::new(e), log)
+                }
+            };
         }
         self
     }
@@ -135,7 +191,14 @@ impl<W: Write> Encoder<W> {
     fn header(&self) -> Header {
         Header {
             checksum: self.checksum,
-            block_log: self.block_log,
+            block_log: match self.enc {
+                Coder::Alone(_) => self.block_log,
+                Coder::Linked(..) => MIN_BLOCK_LOG,
+            },
+            history: match self.enc {
+                Coder::Alone(_) => None,
+                Coder::Linked(_, log) => Some(log),
+            },
             size: self.pledged,
         }
     }
@@ -165,13 +228,26 @@ impl<W: Write> Encoder<W> {
     fn emit(&mut self, raw: &[u8], done: u64) -> io::Result<()> {
         self.out.clear();
         let h = self.header();
-        write_blocks(&mut self.enc, raw, &mut self.out, self.checksum, |p| {
-            h.block(done + p as u64)
-        });
+        if let Coder::Alone(e) = &mut self.enc {
+            write_blocks(e, raw, &mut self.out, self.checksum, |p| {
+                h.block(done + p as u64)
+            });
+        }
         self.send()
     }
 
     fn emit_buffered(&mut self) -> io::Result<()> {
+        let h = self.header();
+        if let Coder::Linked(e, _) = &mut self.enc {
+            let n = e.block().len();
+            if n == 0 {
+                return Ok(());
+            }
+            self.out.clear();
+            let expected = h.block(self.consumed - n as u64);
+            e.put(&mut self.out, self.checksum, expected);
+            return self.send();
+        }
         if self.buf.is_empty() {
             return Ok(());
         }
@@ -213,6 +289,9 @@ impl<W: Write> Encoder<W> {
         self.pledged = None;
         self.started = false;
         self.consumed = 0;
+        if let Coder::Linked(e, _) = &mut self.enc {
+            e.reset();
+        }
         self.w.flush()
     }
 }
@@ -227,6 +306,14 @@ impl<W: Write> Write for Encoder<W> {
                 io::ErrorKind::InvalidInput,
                 "pressa: more bytes written than pledged",
             ));
+        }
+        if let Coder::Linked(e, _) = &mut self.enc {
+            let n = e.add(data);
+            self.consumed += n as u64;
+            if e.block().len() == linked::MOST {
+                self.emit_buffered()?;
+            }
+            return Ok(n);
         }
         let block = 1 << self.block_log;
         if self.buf.is_empty() && data.len() >= block {
@@ -304,7 +391,8 @@ impl<R: Read> Decoder<R> {
         }
     }
 
-    /// Refuses frames whose blocks may exceed `1 << log` bytes. Use it on
+    /// Refuses frames whose blocks may exceed `1 << log` bytes, or may refer to more
+    /// than that before them. Use it on
     /// untrusted input to cap memory; the default allows the format's
     /// largest, 26.
     pub fn max_block_log(mut self, log: u32) -> Self {
@@ -351,7 +439,9 @@ impl<R: Read> Decoder<R> {
     /// Reads a number a byte at a time. Returns the end of `buf` after it.
     fn number(r: &mut R, buf: &mut [u8], mut at: usize) -> io::Result<usize> {
         loop {
-            let b = buf.get_mut(at..at + 1).ok_or(invalid(Error::Corrupt))?;
+            let b = buf
+                .get_mut(at..at + 1)
+                .ok_or_else(|| invalid(Error::Corrupt))?;
             r.read_exact(b)?;
             at += 1;
             if b[0] < 0x80 {
@@ -370,9 +460,10 @@ impl<R: Read> Decoder<R> {
             Self::number(&mut self.r, &mut h, HEAD)?;
         }
         let (header, _) = Header::parse(&h).map_err(invalid)?;
-        if header.block_log > self.max_block_log {
+        if header.block_log.max(header.history.unwrap_or(0)) > self.max_block_log {
             return Err(invalid(Error::Corrupt));
         }
+        self.dec.start(&header);
         self.header = header;
         self.started = true;
         self.broken = false;
@@ -399,7 +490,8 @@ impl<R: Read> Decoder<R> {
             at = Self::number(&mut self.r, &mut h, at)?;
         }
         let expected = self.header.block(self.produced);
-        let (info, _) = parse_block_header(&h[..at], expected).map_err(invalid)?;
+        let linked = self.header.history.is_some();
+        let (info, _) = parse_block_header(&h[..at], expected, linked).map_err(invalid)?;
         let (_, _, cl) = info;
         if self.body.len() < cl {
             self.body.resize(cl, 0);
@@ -799,5 +891,78 @@ mod tests {
         Decoder::new(&frame[..]).read_to_end(&mut out).unwrap();
         assert!(out == src);
         assert!(decompress(&frame, &Options::default()).unwrap() == src);
+    }
+
+    /// Blocks that refer to those before them, in any chunking, in frames that
+    /// follow each other.
+    #[test]
+    fn history_round_trips() {
+        for level in [1, 2, 5, 8, 9, 10] {
+            let src = sample(if level < 8 { 400_000 } else { 90_000 });
+            for (log, pledge, chunk) in [(16, false, 3001), (17, true, 100_000), (22, true, 999)] {
+                let mut e = Encoder::new(Vec::new(), level).history(log);
+                if pledge {
+                    e = e.pledged_size(src.len() as u64);
+                }
+                for c in src.chunks(chunk) {
+                    e.write_all(c).unwrap();
+                    e.flush().unwrap();
+                }
+                e.end_frame().unwrap();
+                let one = e.get_ref().len();
+                for c in src.chunks(chunk) {
+                    e.write_all(c).unwrap();
+                }
+                let frames = e.finish().unwrap();
+                let frame = &frames[..one];
+                let mut d = Decoder::new(&frames[..]);
+                for _ in 0..2 {
+                    let mut out = Vec::new();
+                    d.read_to_end(&mut out).unwrap();
+                    assert!(out == src, "level {level} log {log}");
+                    assert!(d.next_frame());
+                }
+                for threads in [1, 4] {
+                    let o = Options {
+                        threads,
+                        ..Options::default()
+                    };
+                    assert!(decompress(frame, &o).unwrap() == src);
+                }
+                // The memory it takes is the receiver's choice.
+                let log = if level == 1 { 16 } else { log + log % 2 };
+                for (most, ok) in [(log, true), (log - 1, false)] {
+                    if most >= MIN_BLOCK_LOG {
+                        let mut d = Decoder::new(frame).max_block_log(most);
+                        assert_eq!(d.read(&mut [0; 10]).is_ok(), ok);
+                    }
+                }
+                // Less than all of it is an error, not an end.
+                let mut d = Decoder::new(&frame[..one - 1]);
+                assert!(d.read_to_end(&mut Vec::new()).is_err() || pledge);
+            }
+        }
+    }
+
+    /// What the messages before have taught makes the next ones shorter.
+    #[test]
+    fn history_helps() {
+        let messages: Vec<String> = (0..300)
+            .map(|i| {
+                let (a, b) = (i * 7919 % 1000, i * 104_729 % 97);
+                format!("{{\"id\":{i},\"user\":\"u{a}\",\"ratio\":0.{b},\"state\":\"kept\"}}")
+            })
+            .collect();
+        let size = |level, log| {
+            let mut e = Encoder::new(Vec::new(), level).history(log);
+            for m in &messages {
+                e.write_all(m.as_bytes()).unwrap();
+                e.flush().unwrap();
+            }
+            e.finish().unwrap().len()
+        };
+        for level in 1..=10 {
+            assert!(size(level, 16) * 2 < size(level, 0), "level {level}");
+        }
     }
 }
