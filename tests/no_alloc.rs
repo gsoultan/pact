@@ -131,6 +131,7 @@ fn warm_contexts_do_not_allocate() {
             assert_eq!(after - packed, 0, "decompress, level {level} input {i}");
         }
         messages_do_not_allocate(level, &inputs);
+        patches_do_not_allocate(level);
     }
 }
 
@@ -167,5 +168,32 @@ fn messages_do_not_allocate(level: u32, inputs: &[Vec<u8>]) {
         }
         assert_eq!(d.read(&mut out).unwrap(), 0);
         assert!(d.next_frame());
+    }
+}
+
+/// Patches, once there was one between versions as long and as different.
+fn patches_do_not_allocate(level: u32) {
+    let text = sample(3);
+    let mut edited = text.clone();
+    edited.splice(70_000..90_000, sample(4).drain(..30_000));
+    edited.drain(5000..5100);
+    let code = program(text.len());
+    let mut moved = code.clone();
+    moved.splice(9000..9000, noise(5, 64));
+    moved.chunks_mut(100).for_each(|c| c[0] ^= 1);
+    let pairs = [[text, edited], [code, moved]];
+    let mut e = pressa::patch::Encoder::new(level);
+    let mut d = pressa::patch::Decoder::new();
+    let (mut patch, mut out) = (Vec::with_capacity(1 << 20), vec![0; 1 << 20]);
+    for round in 0..2 {
+        for [old, new] in &pairs {
+            patch.clear();
+            let before = CALLS.load(Relaxed);
+            e.encode_into(old, new, &mut patch);
+            let n = d.decode_to_slice(old, &patch, &mut out).unwrap();
+            let calls = CALLS.load(Relaxed) - before;
+            assert!(out[..n] == new[..]);
+            assert!(round == 0 || calls == 0, "level {level}: {calls}");
+        }
     }
 }

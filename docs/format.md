@@ -8,7 +8,7 @@ change before v1.0.
 | Field        | Size | Meaning                                             |
 |--------------|------|-----------------------------------------------------|
 | magic        | 3    | `PAC`                                               |
-| descriptor   | 1    | bit 0: blocks carry a CRC-32C; bit 1: content size unknown; bits 2-5: log2 of the largest raw block, less 16, at most 10, or 11 to 14 for [blocks that follow each other](#blocks-that-follow-each-other); bits 6-7: `3`, the version |
+| descriptor   | 1    | bit 0: blocks carry a CRC-32C; bit 1: content size unknown; bits 2-5: log2 of the largest raw block, less 16, at most 10, or 11 to 14 for [blocks that follow each other](#blocks-that-follow-each-other), or 15 for [patches](#patches), which go on in another way; bits 6-7: `3`, the version |
 | content size | 1-10 | varint, the bytes the frame decompresses to; not there with bit 1 |
 | blocks       | ...  | zero or more blocks                                 |
 | end          | 1    | `0xFF`, only with bit 1                             |
@@ -895,3 +895,121 @@ weights first go back to what they were after the dictionary.
 text, including blocks of other types: from every position `p` in the text from 5 on,
 the slot for the five bytes before it is set to `p`. In a block that starts at `b`, a
 slot says nothing if its place is before `b - R + 32`.
+
+## Patches
+
+A patch says what a new version of a file is, for who has an old one. It begins like a
+frame, with `PAC` and a descriptor whose bits 2-5 are 15 and bit 1 is 0. Then come:
+
+| Field      | Size | Meaning |
+|------------|------|---------|
+| new size   | 1-10 | varint, the length of the new version |
+| old size   | 1-10 | varint, the length of the old one |
+| flags      | 1    | bit 0: addresses are [predicted](#predicted-addresses); bit 1: the rest is in blocks that [follow the old version](#the-rest); bit 2: some of those may be mix blocks; bits 3-7: `L` less 16 |
+| copies     | 1-   | varint, how many copies there are, at most the new size / 16 |
+| places     | ...  | a list |
+| edits      | 1-   | varint, how many edits there are |
+| runs       | ...  | a list |
+| values     | ...  | a list |
+| rest       | ...  | blocks with the bytes that are in no copy |
+| crc        | 4    | CRC-32C of the new version, if bit 0 of the descriptor is set |
+
+`L` is at most 24 without bit 1 of the flags, and one of 16, 18, 20 and 22 with it.
+
+A list is a varint with its length, which is at most the new size plus 64, and then
+blocks as in a frame, each with all that is left of the list or 2^22 bytes, without a
+checksum. They are never of the kinds that follow others.
+
+**Places.** A copy is at least 16 bytes of the new version that are nearly the same as
+some of the old one. They are in the order of the new version and do not overlap. The
+list has three numbers for each copy, all varints: first for all of them how far the copy
+starts after the end of the one before, or after the start of the new version. Then for
+all of them the length less 16. Then for all of them how far the place in the old version
+is from the end of the one that the copy before had, or from 0, as `2d` if that is `d >= 0`
+and `-2d - 1` if it is less.
+
+**Edits.** All bytes in copies, in order, are first what the old version has there, or
+what is predicted. An edit says that after some bytes that are right, some are not. The
+runs have two varints for each: how many bytes are right since the last edit, and how
+many are not, less 1. The values have a byte for each of those, to be added modulo 256.
+What comes after the last edit is right.
+
+### Predicted addresses
+
+With bit 0 of the flags, some of the four-byte words in copies are not the old ones, but
+what they should be if what they point at moved as others did. Both sides learn from what
+each word turned out to be after the edits, so the edits have to be applied on the way.
+All numbers are taken modulo 2^32, and `|x|` is that of a signed number.
+
+There are four tables. `exact` has 2^18 slots, `near` and `words` have 2^14. Each slot has
+a key and a number, and all are 0 at first. The slot for a key is the top bits of `key *
+0x9E3779B1`. A slot says something only if it has the key that is asked for. `sure` has
+two numbers for each of 2^12 kinds of instruction, and `sureword` one for each value of
+the byte `changed`. Those, `changed` and `credit` are 0 at first.
+
+For each copy, with `old` and `new` for where it starts in both and `n` for its length,
+`j` goes up from 0 as long as `j + 4 <= n`. `w` is the old word at `old + j`.
+
+1. If `old + j` is a multiple of 4:
+   - If a word is waiting, it is [noted](#noting-a-word), and waits no more.
+   - If `256 <= |w| < 2^28`: `by` is what `words` has for the key `w >> 14`, or 0. The word
+     is trusted if `by` is not 0 and `sureword[changed] > 3`. If it is trusted and
+     `credit > 0`, the word is predicted to be `w + by`, it is noted right away, `j` grows by 4
+     and this starts over. Otherwise it waits.
+   - Else `changed` is shifted left by 1.
+2. If `j >= 2`, `a` and `b` are the old bytes at `old + j - 2` and `old + j - 1`. The kind is
+   `2^11 + ((b & 0x38) << 5) + a` if `b & 0xC7` is 5, or else `b` if `b` is `E8` or `E9`, or
+   if `a` is `0F` and `b & 0xF0` is `80`. If there is a kind, `w` is not 0 and the target `t =
+   old + j + 4 + w` is less than the old size and a quarter of it, rounded down:
+   - There are two guesses, if the tables have them: `exact` for the key `t` and `near` for
+     the key `t >> 10`. Each says how far `t` moved, so the word should be `w` plus that,
+     less `new - old`.
+   - The word is predicted by the guess whose number in `sure` for the kind is higher, if
+     that is more than 0. If they are equal it is `exact`. If neither is, it stays `w`.
+   - The number in `sure` of each guess there was changes: if the guess was right, by 4, or
+     1 if the word is still `w`; if it was wrong, by -3, or -8 if the word is still `w`. It
+     stays within -60 to 60.
+   - `is - w + (new - old)` is how far `t` moved, where `is` is what the word is. If its
+     `|x| < 2^24`, both tables take it in under those keys.
+   - If the prediction was right and the word is not `w`, `credit` falls by 2, but not below
+     -40.
+   - `j` grows by 4 and this starts over.
+3. `j` grows by 1.
+
+After that, a word that is still waiting is noted.
+
+#### Noting a word
+
+`moved` is what the word is now less `w`.
+
+- If `by` is not 0, `sureword[changed]` grows by 3 if `moved` is `by`, or else falls by 1, or
+  4 if `moved` is 0. It stays within -60 to 60.
+- If the word was trusted, `credit` grows by 2 if `moved` is `by`, or else falls by 1, or 3
+  if `moved` is 0. It stays within -40 to 40.
+- If `|moved| < 2^24`, `words` takes it in under `w >> 14`, and `changed` is shifted left by
+  1, with 1 added if `moved` is not 0. Else `changed` is only shifted.
+
+### The rest
+
+The bytes in no copy are put together in order, and cut into blocks of 2^`L` bytes, or what
+is left. Without bit 1 of the flags, these are blocks as in a frame, and each of those
+may be shorter.
+
+With bit 1 they are like [blocks that follow each other](#blocks-that-follow-each-other)
+with a reach of 2^`L` and 65,536 bytes each, or what is left. But the text has parts of
+the old version, too: before each block come those that are around what the block
+replaces, and no block holds them. A gap is what is before, between or after the copies. For each
+gap that has at least 8 bytes and starts in the block, even if it goes on in the next one:
+
+- `f` is where the copy before the gap ends in the old version, or 0, and `t` is where the
+  copy after it starts there, or the old size.
+- `m` is the length of the gap. What it replaced is `min(t - f, 4m + 1024)` bytes long if
+  `t > f`, and else `m + floor(m / 2)`.
+- The part goes from `f - 128` to `f` plus that length plus 128, but not past either end of
+  the old version.
+- All parts for a block have at most 16 times as many bytes as the block. The one that
+  would go beyond ends there, and there are no more after it.
+
+With bit 2 of the flags, the model of mix blocks learns from these parts, too, as it
+would from mix blocks with that content. For that, the parts for one block are taken
+together and cut into pieces of 65,536 bytes. A block of type 78 makes it start over.

@@ -648,6 +648,12 @@ impl LinkedEncoder {
         self.model.slide(by);
     }
 
+    /// Learns from `text[from..]`, which the decoder has, as if it had been coded.
+    pub(crate) fn learn(&mut self, text: &mut [u8], from: usize, reach: usize) {
+        let least = least(from, reach);
+        (self.model).code(text, from, least, &mut Learn, self.fast_x86);
+    }
+
     /// Appends the coded block for `text[from..]`, which may refer to `reach` bytes
     /// before it, to `dst`.
     pub(crate) fn encode(
@@ -760,6 +766,12 @@ impl LinkedDecoder {
     /// Takes note of the block `text[from..]`, which had no body of this kind.
     pub(crate) fn note(&mut self, text: &[u8], from: usize) {
         self.model.note(text, from);
+    }
+
+    /// See [`LinkedEncoder::learn`].
+    pub(crate) fn learn(&mut self, text: &mut [u8], from: usize, reach: usize) {
+        let least = least(from, reach);
+        (self.model).code(text, from, least, &mut Learn, self.fast_x86);
     }
 
     /// Decodes the block `src` into `text[from..]`. See [`LinkedEncoder::encode`].

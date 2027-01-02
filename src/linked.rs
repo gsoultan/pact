@@ -137,6 +137,22 @@ impl Coder {
         less.then_some(BLOCK_LZ | AFTER)
     }
 
+    /// Learns from `text[from..]`, less the last [`ROOM`] bytes, which the decoder has.
+    fn learn(&mut self, scratch: &mut Vec<u8>, text: &mut [u8], from: usize, reach: usize) {
+        let end = text.len() - ROOM;
+        match self {
+            // What it would write is of no use, but on the way it finds all places.
+            Coder::Lz(e) => {
+                let at = scratch.len();
+                if e.encode_with_room(scratch, text, from..end, usize::MAX / 2) {
+                    scratch.truncate(at);
+                }
+            }
+            Coder::Mix(e) => e.learn(&mut text[..end], from, reach),
+            Coder::Near(_) => unreachable!("not made for patches"),
+        }
+    }
+
     fn slide(&mut self, by: usize) {
         match self {
             Coder::Near(e) => e.slide(by),
@@ -159,13 +175,19 @@ impl Encoder {
 
     /// The same without the code for newer CPUs.
     #[cfg(test)]
-    fn plain(mut self) -> Self {
+    pub(crate) fn plain(mut self) -> Self {
         self.coder = match self.coder {
             Coder::Near(e) => Coder::Near(e.plain()),
             Coder::Lz(e) => Coder::Lz(Box::new(e.plain())),
             Coder::Mix(e) => Coder::Mix(Box::new(e.plain())),
         };
         self
+    }
+
+    /// The same for blocks that may refer to others `1 << log` bytes back.
+    pub(crate) fn reset_to(&mut self, log: u32) {
+        self.log = log;
+        self.reset();
     }
 
     /// Gets ready for the next frame.
@@ -233,6 +255,26 @@ impl Encoder {
             dst.extend_from_slice(&h.buf[from..]);
         }
         put_checksum(dst, &h.buf[from..], checksum);
+        self.advance();
+    }
+
+    /// Takes in text that the decoder has, too. There must be no block being gathered.
+    /// `scratch` is as before then.
+    pub(crate) fn learn(&mut self, text: &[u8], scratch: &mut Vec<u8>) {
+        for part in text.chunks(MOST) {
+            self.add(part);
+            let h = &mut self.history;
+            let n = h.buf.len();
+            h.buf.extend_from_slice(&[0; ROOM]);
+            (self.coder).learn(scratch, &mut h.buf, h.at, 1 << self.log);
+            h.buf.truncate(n);
+            self.advance();
+        }
+    }
+
+    /// Goes on after the block.
+    fn advance(&mut self) {
+        let h = &mut self.history;
         h.at = h.buf.len();
         if h.at + MOST + ROOM > h.most {
             let by = h.slide(h.most);
@@ -272,7 +314,7 @@ impl Decoder {
 
     /// The same without the code for newer CPUs.
     #[cfg(test)]
-    fn plain(mut self) -> Self {
+    pub(crate) fn plain(mut self) -> Self {
         *self.lz = std::mem::take(&mut *self.lz).plain();
         self.mix = Some(Box::new(mix::LinkedDecoder::new(dict::text()).plain()));
         self
@@ -316,6 +358,22 @@ impl Decoder {
             self.buf.resize(end, 0);
         }
         &mut self.buf[self.at..self.at + n]
+    }
+
+    /// Takes in text that the encoder has, too. `mix` is whether mix blocks come after it.
+    pub(crate) fn learn(&mut self, text: &[u8], mix: bool) {
+        for part in text.chunks(MOST) {
+            self.room(part.len()).copy_from_slice(part);
+            let end = self.at + part.len();
+            if mix {
+                let text = &mut self.buf[..end];
+                let at = self.at;
+                let mix = (self.mix)
+                    .get_or_insert_with(|| Box::new(mix::LinkedDecoder::new(&text[..at])));
+                mix.learn(text, at, self.reach);
+            }
+            self.at = end;
+        }
     }
 
     /// The content of the next block. After an error there is no going on.
