@@ -5,8 +5,10 @@ Its goal is to beat today's best general-purpose codecs on the ratio and
 speed trade-off, while keeping CPU and memory low. It is also meant to serve
 real-time uses, such as screen sharing in Argus.
 
-**Status: v0.3 work in progress.** The format can still change. The numbers
-below are honest, including the ones pressa loses.
+**Status: 0.1.0, format version 3.** The format can still change before 1.0, and
+a new version may not read files made by an older one. Keep the originals, or
+the version that made the files. The numbers below are honest, including the
+ones pressa loses.
 
 Measured with one thread on five sets of data: the Silesia corpus, a program,
 source code, JSON and logs:
@@ -31,9 +33,15 @@ It does not win everywhere. See [Where pressa loses](#where-pressa-loses).
 
 ## Use
 
+### Library
+
+pressa needs Rust 1.88 or newer.
+
 ```toml
 [dependencies]
-pressa = { git = "https://github.com/gsoultan/pressa" }
+pressa = "0.1"
+# or the newest code:
+# pressa = { git = "https://github.com/gsoultan/pressa" }
 ```
 
 ```rust
@@ -47,8 +55,13 @@ let mut c = pressa::Compressor::new(3);
 let mut frame = Vec::with_capacity(pressa::compress_bound(data.len()));
 c.compress_into(&data, &mut frame);
 let mut d = pressa::Decompressor::new();
+let mut out = vec![0; pressa::content_size(&frame)? as usize];
 let n = d.decompress_to_slice(&frame, &mut out)?;
 ```
+
+`decompress` refuses to produce more than 1 GiB, so a small hostile frame cannot
+take all the memory. Set `max_output` in `Options` to change that. `Options` also has
+`threads`, `checksum` and `block_log`, which sets the block size.
 
 Streaming, for network transfer, pipes or data too large to hold in
 memory, wraps any `std::io::Write` or `Read` and keeps one block in memory:
@@ -72,15 +85,33 @@ one frame after another on a long-lived connection, reusing the buffers.
 receiver use. Streamed frames are ordinary frames, so `pressa::decompress`
 reads them too.
 
+### Command line
+
 ```sh
-cargo install pressa
+cargo install pressa      # or: cargo install --git https://github.com/gsoultan/pressa pressa
 pressa -l 3 file          # writes file.pressa
 pressa -d file.pressa     # writes file
 tar c dir | pressa - | ssh host 'pressa -d - | tar x'   # streams, like gzip
 ```
 
-pressa used to be called pact. Frames of that time began with `PACT`. They had
-longer headers, and this version does not read them.
+| Option | Meaning |
+|---|---|
+| `-l level` | 1 to 10; 3 if not given |
+| `-d` | decompress |
+| `-T threads` | threads to use; all cores if not given. Streams always use one |
+| `-o out` | the file to write |
+| `-` as the file | read standard input, and write standard output unless `-o` is given |
+
+pressa keeps the input file, and replaces the output file if there is one. It has
+no limit of 1 GiB.
+
+### Older files
+
+This version reads only format version 3. Files that begin with
+`PACT` are older, from when the project was called pact or shortly after, and
+need the version that made them.
+
+### Levels
 
 Levels 1 (fastest) to 8 decompress at 1.3 to 7.5 GB/s per core. Level 9 is for
 files that are kept, and decompresses at 0.5 to 1.7 GB/s. Level 10 makes the
@@ -93,7 +124,8 @@ Blocks are independent, so the one-off functions use every core. They are 4 MiB
 at levels 1 to 4, 8 MiB at 5, 16 MiB at 6 and 7, and up to 64 MiB from 8 on,
 unless `block_log` says otherwise. Each block carries a CRC-32C unless turned
 off. The frame header stores the content size, so a reader can size its buffer
-exactly.
+exactly. A streamed frame only does so if the sender gave the size with
+`pledged_size`.
 
 **Memory.** A context keeps its memory between calls, and a warm one allocates
 nothing in either direction; a test with a counting allocator checks that at
@@ -123,8 +155,8 @@ and 740 MB at 22. lz4 needs only 16 KB.
 That is all on top of the input and output, which the caller owns; the streaming
 types also hold one block of each. From level 4 on, smaller blocks take less.
 
-**Safety.** The hot loops of the LZ engine, of level 9 and of the filter for
-programs use `unsafe` for unaligned loads and stores without bounds checks, and
+**Safety.** The hot loops of the LZ engine, of levels 9 and 10 and of the filter
+for programs use `unsafe` for unaligned loads and stores without bounds checks, and
 for code compiled for AVX2 and BMI2, which is picked at run time and has a
 portable twin that gives the same result. Each block of it states why it is in
 bounds. The LZ decoder checks the sums of each
@@ -373,14 +405,16 @@ screens.
 ## Development
 
 ```sh
-cargo test
+cargo test --workspace                 # pressa and pressa-screen
+cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
 cargo +nightly fuzz run decompress     # needs cargo-fuzz, run from fuzz/
 cargo run --release --example pressabench -- -levels 1,3,5 /path/to/silesia.tar
 ```
 
 To release a crate, set `version` in its `Cargo.toml`, merge to `main`, then push
 a matching tag. The `release` workflow tests that commit and publishes the crate
-to crates.io:
+to crates.io. It needs a crates.io token in the repository secret
+`CARGO_REGISTRY_TOKEN`:
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0                              # pressa
